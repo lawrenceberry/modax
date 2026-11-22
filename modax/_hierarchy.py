@@ -99,7 +99,7 @@ from modax._sensitivity import (
     make_tangent,
     own_params,
 )
-from modax._sparse_direct import sparse_direct_solver_for
+from modax._sparse_direct import masked_solver_for, sparse_direct_solver_for
 from modax._sparsity import (
     Pattern,
     Sparsity,
@@ -112,6 +112,77 @@ if TYPE_CHECKING:
     from modax._split import SplitHierarchy
 
 # --- the user's description -----------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class Regimes:
+    """Approximations a block's trajectories pass through, each holding some states still.
+
+    Approximation ``b`` is on for a trajectory when bit ``b`` of its regime
+    word is set. The block's right-hand side then returns zero for the
+    states ``masked[b]`` and reads none of them elsewhere. Every step, each
+    lane reports its word (``wish``) and the warp takes the bits all of its
+    lanes about to step have set. The kernel writes that word to column
+    ``column`` of the parameter row, where the right-hand side reads it and
+    skips the work of the settled states, and the factorisation and the
+    triangular solves leave their rows and columns out. With no bit set the
+    step is the full one, so a lane's own approximations must not depend
+    on the warp's word, only what it skips.
+
+    Only the hierarchy's final block takes regimes, with Rodas5P, a sparsity
+    pattern and no sensitivities.
+
+    Args:
+        column: The parameter column the kernel writes the warp's word to.
+        wish: ``wish(y, t, p[, q]) -> float``, the lane's regime word. A bit
+            it sets must hold over the step that starts at ``t``.
+        masked: Per bit, the block's indices of the states that hold still.
+    """
+
+    column: int
+    wish: Callable[..., float]
+    masked: tuple[tuple[int, ...], ...]
+    # The words a warp may take, 0 among them: the kernel compiles a
+    # factorisation, solves and stage sums for each, so name only the
+    # combinations that occur. ``None`` allows every combination. A warp
+    # whose lanes agree on a word outside the list takes the listed word
+    # with the most of its bits.
+    words: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        masked = tuple(tuple(int(i) for i in bit) for bit in self.masked)
+        if not 1 <= len(masked) <= 4:
+            raise ValueError("regimes take one to four approximations")
+        object.__setattr__(self, "masked", masked)
+        words = (
+            tuple(range(1 << len(masked)))
+            if self.words is None
+            else tuple(sorted({int(x) for x in self.words} | {0}))
+        )
+        if words[-1] >= 1 << len(masked):
+            raise ValueError("a regime word sets a bit no approximation has")
+        object.__setattr__(self, "words", words)
+
+    @property
+    def masks(self) -> tuple[frozenset[int], ...]:
+        """The settled states of every allowed word, in the order of ``words``."""
+        assert self.words is not None
+        return tuple(
+            frozenset(
+                i for b, bit in enumerate(self.masked) if word >> b & 1 for i in bit
+            )
+            for word in self.words
+        )
+
+    @property
+    def variant(self) -> tuple[int, ...]:
+        """For every raw word, the index in ``words`` of the variant a warp takes."""
+        assert self.words is not None
+        out = []
+        for raw in range(1 << len(self.masked)):
+            subsets = [i for i, word in enumerate(self.words) if word & ~raw == 0]
+            out.append(max(subsets, key=lambda i: bin(self.words[i]).count("1")))  # ty: ignore[not-subscriptable]
+        return tuple(out)
 
 
 @dataclass(frozen=True, eq=False)
@@ -159,6 +230,8 @@ class Block:
     # kernel calls it without a generated wrapper. The pattern split generates
     # such a right-hand side straight from the user's ``ode_fn``.
     reads_from_params: bool = False
+    # The approximations its trajectories pass through (:class:`Regimes`).
+    regimes: Regimes | None = None
 
     def __post_init__(self) -> None:
         if self.n <= 0:
@@ -1272,6 +1345,19 @@ def _block_functions(
         slots = _Dense()
     else:
         solver = sparse_direct_solver_for(bp.pattern, meth.ordering, "never")
+        if has_regimes(bp, meth):
+            assert bp.block.regimes is not None
+            masked = masked_solver_for(
+                bp.pattern,
+                bp.block.regimes.masks,
+                meth.ordering,
+                "never",
+            )
+            if masked is None:
+                raise NotImplementedError(
+                    "regimes need a factorisation small enough to unroll"
+                )
+            solver = masked
         structure = solver.compressed
         factorize, solve_local = solver.factorize_local, solver.solve_local
         ipiv_size = solver.ipiv_size
@@ -1295,23 +1381,84 @@ def _block_functions(
         def clear(lu):
             pass
 
-    jac = R._make_literal_seed_jacobian(
-        n_vars=n,
-        n_params=P_LOCAL,
-        n_colours=structure.n_colours,
-        store_table=store,
-        namespace=dict(
-            cuda=cuda,
-            float64=types.float64,
-            tangent_of=tangent,
-            colour_seeds=structure.seed_table(P_LOCAL),
-            clear_matrix=clear,
-            lu_dtype=lu_dtype,
-        ),
-        inline="never",
-        batch=structure.n_colours + 1 + n_reads,
-        coupling=n_reads,
+    REGIME_JAC = has_regimes(bp, meth) and not (
+        bp.pattern is None or (not bp.sink and n <= options.split_max_driver)
     )
+    if REGIME_JAC:
+        regimes = bp.block.regimes
+        assert regimes is not None and bp.pattern is not None
+        # Regime 0 keeps the block's colouring. A regime with settled states
+        # colours the moving columns of the moving rows, on fewer sweeps, with
+        # its seed rows after the block's own in the table.
+        width = max(n, P_LOCAL)
+        seeds = [structure.seed_table(P_LOCAL)]
+        zero_row = structure.n_colours
+        variants: list[tuple[list[int], list[list[tuple[int, int]]]]] = []
+        next_row = structure.n_colours + 1
+        for mask in regimes.masks:
+            moving = [i for i in range(n) if i not in mask]
+            if not mask:
+                colour, n_col = structure.colour, structure.n_colours
+                rows = list(range(n_col))
+            else:
+                place = {i: q for q, i in enumerate(moving)}
+                sub = colour_sparsity(
+                    tuple(
+                        tuple(place[c] for c in bp.pattern[i] if c in place)
+                        for i in moving
+                    )
+                )
+                colour = {i: sub.colour[place[i]] for i in moving}
+                n_col = sub.n_colours
+                rows = list(range(next_row, next_row + n_col))
+                next_row += n_col
+                table = np.zeros((n_col, width))
+                for i in moving:
+                    table[colour[i], i] = 1.0
+                seeds.append(table)
+            stores: list[list[tuple[int, int]]] = [[] for _ in range(n_col)]
+            for row in moving:
+                for col in bp.pattern[row]:
+                    if col not in mask:
+                        stores[colour[col]].append((row, slots.slot(row, col)))
+            variants.append((rows, stores))
+        jac = R._make_regime_jacobian(
+            n_vars=n,
+            n_params=P_LOCAL,
+            zero_row=zero_row,
+            variants=variants,
+            column=int(regimes.column),
+            words=regimes.words,
+            namespace=dict(
+                cuda=cuda,
+                float64=types.float64,
+                tangent_of=tangent,
+                colour_seeds=np.concatenate(seeds),
+                clear_matrix=clear,
+                lu_dtype=lu_dtype,
+            ),
+            inline="never",
+            batch=structure.n_colours + 1 + n_reads,
+            coupling=n_reads,
+        )
+    if not REGIME_JAC:
+        jac = R._make_literal_seed_jacobian(
+            n_vars=n,
+            n_params=P_LOCAL,
+            n_colours=structure.n_colours,
+            store_table=store,
+            namespace=dict(
+                cuda=cuda,
+                float64=types.float64,
+                tangent_of=tangent,
+                colour_seeds=structure.seed_table(P_LOCAL),
+                clear_matrix=clear,
+                lu_dtype=lu_dtype,
+            ),
+            inline="never",
+            batch=structure.n_colours + 1 + n_reads,
+            coupling=n_reads,
+        )
 
     AUTO = meth.kind == "auto"
     if AUTO:
@@ -1549,6 +1696,71 @@ def _block_functions(
 
     s0, s1, s2, s3, s4, s5, s6, s7 = (make_stage(s) for s in range(8))
     a0, a1, a2, a3, a4 = (make_advance(s) for s in range(5))
+    if has_regimes(bp, meth):
+        # The stage sums again, over the moving states of the warp's regime
+        # only (ipiv[0]): one copy of each loop per regime, its bounds
+        # literal. A settled state's stage values stay zero, which the kernel
+        # sets when the regime changes, and its right-hand side entry is
+        # never read by the regime's solve.
+        regimes = bp.block.regimes
+        assert regimes is not None
+
+        def runs(mask) -> list[tuple[int, int]]:
+            out: list[tuple[int, int]] = []
+            for i in range(n):
+                if i in mask:
+                    continue
+                if out and out[-1][1] == i:
+                    out[-1] = (out[-1][0], i + 1)
+                else:
+                    out.append((i, i + 1))
+            return out
+
+        def per_regime(body: str) -> list[str]:
+            lines = ["    reg = ipiv[0]"]
+            for word, mask in enumerate(regimes.masks):
+                lines.append(f"    if reg == {word}:")
+                for lo, hi in runs(mask):
+                    lines += [
+                        f"        for j in range({lo}, {hi}):",
+                        f"            {body}",
+                    ]
+                if not runs(mask):
+                    lines.append("        pass")
+            return lines
+
+        args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
+        solved = []
+        for st in range(8):
+            copy = compile_device_source(
+                "stage_solve",
+                [
+                    "def stage_solve(lu, ipiv, rhs_buf, k_stages):",
+                    "    solve_local(lu, ipiv, rhs_buf)",
+                    *per_regime(f"k_stages[{st}, j] = float64(rhs_buf[j])"),
+                ],
+                dict(solve_local=solve_local, float64=np.float64),
+            )
+            total = "work[j]"
+            if d_row[st] != 0.0:
+                total += f" + dt_use * {d_row[st]!r} * dT[j]"
+            if st > 0:
+                acc = " + ".join(
+                    f"{c_rows[st][k]!r} * k_stages[{k}, j]" for k in range(st)
+                )
+                total += f" + ({acc}) * inv_dt"
+            solved.append(
+                compile_device_source(
+                    "stage",
+                    [
+                        f"def stage({args}):",
+                        *per_regime(f"rhs_buf[j] = lu_dtype({total})"),
+                        "    stage_solve(lu, ipiv, rhs_buf, k_stages)",
+                    ],
+                    dict(stage_solve=copy, lu_dtype=lu_dtype),
+                )
+            )
+        s0, s1, s2, s3, s4, s5, s6, s7 = solved
 
     # The step is one loop over the stages with the block's right-hand side
     # called at one place in it: unrolled into eight call sites, numba copied
@@ -1972,6 +2184,17 @@ def _block_functions(
     return add_outputs(functions)
 
 
+def has_regimes(bp: _BlockPlan, meth: _Method) -> bool:
+    """Whether the kernel votes on ``bp``'s regimes: the final block, Rodas5P, a pattern, no sensitivities."""
+    return (
+        bp.block.regimes is not None
+        and bp.sink
+        and meth.kind == "rodas"
+        and bp.ns == 0
+        and bp.pattern is not None
+    )
+
+
 def _hermite_writer(plan: _Plan, u: int, b: int) -> MLIRDispatcher:
     """Write upstream ``u``'s Hermite block for reader ``b``'s step into ``p_local`` and ``hseed_b``."""
     up, rp = plan.blocks[u], plan.blocks[b]
@@ -2226,6 +2449,9 @@ def _emit_kernel(
             w(1, f"jok_{b} = {first}")
         if meth.explicit and bp.sink:
             w(1, f"tok_{b} = False  # whether tk_{b}[0] holds f(t, y)")
+        if has_regimes(bp, meth):
+            w(1, "wish_s = 0")
+            w(1, "reg_prev = 0")
         if not bp.sink:
             w(1, f"inh_{b} = 0.0")
             w(1, f"nn_{b} = 1")
@@ -2780,21 +3006,72 @@ def _emit_kernel(
     w(2, f"srdy = {ready}")
     if sm.kind == "auto":
         auto_vote(s, "srdy", 2)
-    w(2, "if not srdy:")
-    w(
-        3,
-        "continue  # this lane is done, or out of steps before its upstream could move",
-    )
-    w(2, f"dt_use = dt_{s}")
-    w(2, "clamped = False")
+    REG = has_regimes(S, sm)
+    # A block with regimes reads its upstream before the warp votes, since a
+    # lane's wish reads it: the step's set-up moves under the guard.
+    g = 2
+    if REG:
+        w(2, "dt_use = 1e-30")
+        w(2, "clamped = False")
+        w(2, "t_end = t")
+        w(2, "if srdy:")
+        g = 3
+    else:
+        w(2, "if not srdy:")
+        w(
+            3,
+            "continue  # this lane is done, or out of steps before its upstream could move",
+        )
+    w(g, f"dt_use = dt_{s}")
+    w(g, "clamped = False")
     for u in S.reads:
-        w(2, f"if dt_use > nt_{u}[nn_{u} - 1] - t:")
-        w(3, f"dt_use = nt_{u}[nn_{u} - 1] - t")
-        w(3, "clamped = True")
-    w(2, "if dt_use < 1e-30:")
-    w(3, "dt_use = 1e-30")
-    w(2, "t_end = t + dt_use")
-    read_upstream(s, "t", "dt_use", 2)
+        w(g, f"if dt_use > nt_{u}[nn_{u} - 1] - t:")
+        w(g + 1, f"dt_use = nt_{u}[nn_{u} - 1] - t")
+        w(g + 1, "clamped = True")
+    w(g, "if dt_use < 1e-30:")
+    w(g + 1, "dt_use = 1e-30")
+    w(g, "t_end = t + dt_use")
+    read_upstream(s, "t", "dt_use", g)
+    if REG:
+        regimes = S.block.regimes
+        assert regimes is not None
+        n_bits = len(regimes.masked)
+        w(
+            3,
+            "# the approximations this lane is in over the step (the wish may read the",
+        )
+        w(
+            3,
+            "# step size from the regime column, which holds it until the word is set)",
+        )
+        w(3, f"p_local[{int(regimes.column)}] = dt_use")
+        w(
+            3,
+            f"wish_s = int(wish_{s}(y_{s}, t, p_local) + 0.5) & int(wish_{s}(y_{s}, t_end, p_local) + 0.5)",
+        )
+        w(2, "# the warp's regime: the approximations every lane about to step is in")
+        w(2, "reg = 0")
+        for bit in range(n_bits):
+            w(
+                2,
+                f"if not cuda.any_sync(lane_mask, srdy and ((wish_s >> {bit}) & 1) == 0):",
+            )
+            w(3, f"reg += {1 << bit}")
+        w(2, "if not srdy:")
+        w(
+            3,
+            "continue  # this lane is done, or out of steps before its upstream could move",
+        )
+        w(2, "# the right-hand side reads the word from the row, the solver from ipiv")
+        w(2, f"reg = REGVAR_{s}[reg]  # the variant compiled for the word")
+        w(2, f"p_local[{int(regimes.column)}] = float(REGWORD_{s}[reg])")
+        w(2, f"ipiv_{s}[0] = reg")
+        w(2, "if reg != reg_prev:")
+        w(3, "# the stage values of the states that settle now are zero from here on")
+        w(3, f"for jj in range({S.n}):")
+        w(4, "for st in range(8):")
+        w(5, f"k_{s}[st, jj] = 0.0")
+        w(3, "reg_prev = reg")
 
     def attempt_sink(kind: str, ind: int) -> None:
         if kind == "r":
@@ -3112,6 +3389,16 @@ def make_hierarchy_kernel(
     for bp in plan.blocks:
         b = bp.b
         namespace.update(_block_functions(plan, bp, options, R, methods[b]))
+        if has_regimes(bp, methods[b]):
+            regimes = bp.block.regimes
+            assert regimes is not None
+            namespace[f"REGVAR_{b}"] = regimes.variant
+            namespace[f"REGWORD_{b}"] = tuple(regimes.words)  # ty: ignore[invalid-argument-type]
+            namespace[f"wish_{b}"] = (
+                as_cuda_device(regimes.wish)
+                if not bp.reads or bp.block.reads_from_params
+                else _wrap(plan, bp, "wish", "user_wish", regimes.wish, 1)
+            )
         if not bp.sink:
             namespace[f"dense_y_{b}"] = dense_eval_fn(bp.size)
             namespace[f"dense_q_{b}"] = dense_eval_fn(bp.mq) if bp.m else None

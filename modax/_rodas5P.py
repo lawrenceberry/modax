@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Sequence
 from typing import (
     Any,
     Callable,
@@ -283,6 +284,87 @@ def _make_literal_seed_jacobian(
             lines.append(f"    tangent_of(block, y_local, t, p_row, {dirs})")
             for k, direction in enumerate(group):
                 lines += stores(direction, lambda row, k=k: f"block[{k}, {row}]")
+    return compile_device_source(
+        "write_negated_jacobian", lines, namespace, inline=inline
+    )
+
+
+def _make_regime_jacobian(
+    *,
+    n_vars: int,
+    n_params: int,
+    zero_row: int,
+    variants: Sequence[tuple[Sequence[int], Sequence[Sequence[tuple[int, int]]]]],
+    column: int,
+    words: Sequence[int],
+    namespace: dict[str, object],
+    inline: str = "always",
+    batch: int | None = None,
+    coupling: int = 0,
+) -> MLIRDispatcher:
+    """The Jacobian writer of :func:`_make_literal_seed_jacobian`, with one set of sweeps per regime.
+
+    ``variants[r]`` is ``(seed rows, stores)`` of regime ``r``: the rows of
+    the seed table its colours are, and per colour the ``(row, slot)`` pairs
+    its sweep fills. A regime that holds states still colours the moving
+    columns only, so it needs fewer sweeps. Every regime's directions go in
+    batches of the one width regime 0 settles, so Enzyme still lowers the
+    right-hand side for one arity. ``dT`` and ``coup`` get every row in every
+    regime. The regime is read from ``p_row[column]``.
+    """
+    n_full = len(variants[0][0]) + 1 + coupling
+    n_batches = -(-n_full // min(int(batch or SEED_BATCH), SEED_BATCH))
+    width = -(-n_full // n_batches)
+    zero_p = f"seed[{zero_row}, 0:{n_params}]"
+
+    lines = [
+        "def write_negated_jacobian(y_local, t, p_row, lu, dT"
+        + (", p_seed, coup):" if coupling else "):"),
+        "    seed = cuda.const.array_like(colour_seeds)",
+        f"    block = cuda.local.array(({max(width, 2)}, {n_vars}), float64)",
+        "    clear_matrix(lu)",
+        f"    reg = int(p_row[{column}])",
+    ]
+    for r, (rows, stores) in zip(words, variants):
+        directions: list[tuple[int, str, str, int]] = [
+            (g, "0.0", zero_p, k) for k, g in enumerate(rows)
+        ]
+        directions.append((zero_row, "1.0", zero_p, -1))
+        directions += [
+            (zero_row, "0.0", f"p_seed[{k}]", -2 - k) for k in range(coupling)
+        ]
+        directions += [(zero_row, "0.0", zero_p, -99)] * (-len(directions) % width)
+        lines.append(f"    if reg == {r}:")
+        for start in range(0, len(directions), width):
+            group = directions[start : start + width]
+            if width == 1:
+                # numba-enzyme takes a lone direction's output as a vector
+                g, dt_seed, p_seed, _ = group[0]
+                lines.append(
+                    f"        tangent_of(block[0], y_local, t, p_row, seed[{g}, 0:{n_vars}], {dt_seed}, {p_seed})"
+                )
+            else:
+                dirs = ", ".join(
+                    f"seed[{g}, 0:{n_vars}], {dt_seed}, {p_seed}"
+                    for g, dt_seed, p_seed, _ in group
+                )
+                lines.append(f"        tangent_of(block, y_local, t, p_row, {dirs})")
+            for k, (_, _, _, what) in enumerate(group):
+                if what == -1:
+                    lines += [
+                        f"        dT[{row}] = block[{k}, {row}]"
+                        for row in range(n_vars)
+                    ]
+                elif -99 < what <= -2:
+                    lines += [
+                        f"        coup[{-2 - what}, {row}] = block[{k}, {row}]"
+                        for row in range(n_vars)
+                    ]
+                elif what >= 0:
+                    lines += [
+                        f"        lu[{slot}] = lu_dtype(-block[{k}, {row}])"
+                        for row, slot in stores[what]
+                    ]
     return compile_device_source(
         "write_negated_jacobian", lines, namespace, inline=inline
     )

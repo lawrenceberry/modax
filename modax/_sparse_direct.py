@@ -613,3 +613,92 @@ def _pack(*arrays: npt.NDArray[np.integer]) -> tuple[IndexTable, tuple[int, ...]
     if packed.size and packed.min() < 0:
         raise ValueError("index tables must hold non-negative offsets only")
     return packed, tuple(int(o) for o in offsets)
+
+
+# --- regimes: the same structure with the rows and columns of settled states left out ----
+
+
+@functools.cache
+def masked_solver_for(
+    pattern: Pattern,
+    masks: tuple[frozenset[int], ...],
+    ordering: Ordering = "amd",
+    inline: str = "always",
+) -> SparseDirectSolver | None:
+    """The solver of ``pattern`` with one straight-line variant per regime.
+
+    In regime ``r`` the states ``masks[r]`` hold still: their rows of the
+    Jacobian are zero and no other row reads them. Their rows of ``M`` are
+    then its diagonal alone, and every multiplier and update that touches
+    them is a product with zero. Regime ``r``'s factorisation and solves are
+    the full ones with those statements left out, on the same buffer and
+    slots, so the Jacobian writer does not change. The solves leave the
+    right-hand side of a settled row as it is, which is zero.
+
+    The routines read the regime from ``ipiv[0]``, which the sparse solver
+    has no other use for. Returns ``None`` where the structure is too large
+    to unroll (the caller then keeps the plain solver).
+    """
+    layout = analyse(pattern, ordering)
+    dst_start, destination, upper_end = layout.factorization_ops()
+    _, _, substitutions = layout.flop_counts()
+    if (
+        destination.size > MAX_UNROLLED_UPDATES
+        or substitutions > MAX_UNROLLED_SUBSTITUTIONS
+    ):
+        return None
+    n = layout.n_vars
+    row_ptr, diag_ptr, col_ind = layout.row_ptr, layout.diag_ptr, layout.col_ind
+    origin, col_origin = layout.row_origin, layout.col_origin
+    pivot_of = diag_ptr[col_ind]
+
+    factorize = ["def sparse_direct_factorize(lu, ipiv):", "    reg = ipiv[0]"]
+    solve = ["def sparse_direct_solve(lu, ipiv, rhs):", "    reg = ipiv[0]"]
+    for r, mask in enumerate(masks):
+        body: list[str] = []
+        for i in range(n):
+            if int(origin[i]) in mask:
+                continue
+            for p in range(int(row_ptr[i]), int(diag_ptr[i])):
+                if int(col_origin[p]) in mask:
+                    continue
+                above = int(pivot_of[p])
+                body.append(f"        f{p} = lu[{p}] * lu[{above}]")
+                body.append(f"        lu[{p}] = f{p}")
+                q = int(dst_start[p])
+                for s in range(above + 1, int(upper_end[p])):
+                    if int(col_origin[s]) not in mask:
+                        body.append(
+                            f"        lu[{int(destination[q])}] -= f{p} * lu[{s}]"
+                        )
+                    q += 1
+            pivot = int(diag_ptr[i])
+            body.append(f"        lu[{pivot}] = 1.0 / lu[{pivot}]")
+        factorize += [f"    if reg == {r}:", *(body or ["        pass"])]
+
+        def terms(span: range, mask=mask) -> str:
+            return "".join(
+                f" - lu[{p}] * rhs[{col_origin[p]}]"
+                for p in range(span.start, span.stop)
+                if int(col_origin[p]) not in mask
+            )
+
+        body = []
+        for i in range(n):
+            row = int(origin[i])
+            lower = terms(range(int(row_ptr[i]), int(diag_ptr[i])))
+            if row not in mask and lower:
+                body.append(f"        rhs[{row}] = rhs[{row}]{lower}")
+        for i in range(n - 1, -1, -1):
+            row, pivot = int(origin[i]), int(diag_ptr[i])
+            if row in mask:
+                continue
+            upper = terms(range(pivot + 1, int(row_ptr[i + 1])))
+            body.append(f"        rhs[{row}] = (rhs[{row}]{upper}) * lu[{pivot}]")
+        solve += [f"    if reg == {r}:", *(body or ["        pass"])]
+    return SparseDirectSolver(
+        layout,
+        compressed_jacobian(pattern, layout),
+        compile_device_source("sparse_direct_factorize", factorize, inline=inline),
+        compile_device_source("sparse_direct_solve", solve, inline=inline),
+    )
