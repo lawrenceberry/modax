@@ -44,6 +44,7 @@ from benchmarks.benchmark_common import (
     save_cache,
     time_blocked,
     timing_value_or_none,
+    without_cases,
 )
 from reference.solvers.python.julia_common import _julia_executable
 
@@ -345,6 +346,7 @@ def plot(bench: SweepBenchmark, rows: list[Row], gpu_name: str, path: Path) -> N
 
 def main(bench: SweepBenchmark, argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    bench = without_cases(bench, args.exclude)
     gpu_name = get_gpu_name()
     print(f"GPU: {gpu_name}\n")
 
