@@ -400,7 +400,7 @@ def plot_envelope(results, out_path=None):
     the modax colour, and the title printed rather than set on the figure.
     """
     if out_path is None:
-        out_path = Path(__file__).parent / "global_21cm_envelope.png"
+        out_path = Path(__file__).parent / "global_21cm_envelope.pdf"
     configure_latex_plot_style(plt)
     print_plot_title("Global 21-cm Monte Carlo envelope")
     q025, q50, q975 = results["quantiles_mK"]

@@ -40,7 +40,7 @@ nested sampling needs BlackJAX 1.6, which needs Python 3.11 or newer.
 
 With 512 live points the sampler recovers $\eta_{10} = 6.10 \pm 0.06$ and
 $N_\mathrm{eff} = 3.04 \pm 0.09$, on the values the synthetic observations
-were generated at. The script writes the posterior to `posterior.png`.
+were generated at. The script writes the posterior to `posterior.pdf`.
 
 ## Solver-backend benchmark
 
