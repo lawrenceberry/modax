@@ -762,7 +762,7 @@ def _plot_posterior(eta10_samples, neff_samples, logL, logL_birth):
     # The values the synthetic observations were generated at
     axes.axlines({"eta10": 6.1, "neff": 3.044}, color="k", linestyle="--", lw=0.8)
 
-    out = Path(__file__).parent / "posterior.png"
+    out = Path(__file__).parent / "posterior.pdf"
     fig.savefig(out, dpi=150, bbox_inches="tight")
     print(f"Plot saved to {out}")
     plt.close(fig)

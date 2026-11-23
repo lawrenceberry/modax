@@ -28,7 +28,7 @@ The ensemble's median shows the characteristic absorption trough, −77 mK at
 59 MHz ($z \approx 23$), with a 95 per cent prior envelope spanning −122 to
 0 mK at that frequency. The envelope widens towards high frequency (low
 redshift) as the uncertain X-ray heating and ionising emissivity take effect.
-The script writes the plot to `global_21cm_envelope.png`.
+The script writes the plot to `global_21cm_envelope.pdf`.
 
 ## Solver-backend benchmark
 
