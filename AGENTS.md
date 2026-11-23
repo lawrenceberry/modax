@@ -528,8 +528,9 @@ taking smaller steps. At the level of FP32 rounding that costs little, and the
 
 Both solvers carry a `jax.custom_jvp` rule (`modax/_sensitivity.py`), so
 `jax.jvp` and `jax.jacfwd` work with respect to `y0` and `params`. Reverse
-mode does not (2026-11-18, at the user's direction): `grad`,
-`value_and_grad`, `vjp`, `jacrev` and `linearize` raise. Asking for a
+mode (`grad`, `value_and_grad`, `vjp`, `jacrev`, `linearize`) rides on the
+same launch: a column per moving input, transposed by JAX (2026-11-23,
+below). Asking for a
 derivative integrates one column along each tangent jointly with the
 state,
 
@@ -566,18 +567,27 @@ stiff sensitivity system; this is what to know before touching the code.
 - **There is no column system any more** (2026-11-18). A column per
   differentiated input (`n_vars (1 + n_vars + D)` with everything moving)
   served reverse mode, `jit`-staged tangents and `jacfwd` with more
-  directions than inputs. Reverse mode is gone; staged tangents go
-  directional; and the last raises (below). `SensitivitySpec` describes
-  directions only.
-- **Reverse mode raises.** A directional launch takes the tangents as
-  data, so JAX cannot transpose it, and reverse mode has no input-side
-  direction to give it: `S^T ybar` from products `S v` takes one per basis
-  vector, the whole column system. `_reverse_mode` spots `grad`, `vjp`,
-  `jacrev` and `linearize` by their `partial_eval.JaxprTracer` tangents
-  (through `BatchTracer`s) and raises `NotImplementedError`. Under `jit`
-  the tangents are `DynamicJaxprTracer`s for `jit(jvp(f))` and
-  `grad(jit(f))` alike, so the second goes directional and fails at
-  transposition with JAX's "Linearization failed" error.
+  directions than inputs. Reverse mode now launches unit directions
+  (below); staged tangents go directional; and the last raises (below).
+  `SensitivitySpec` describes directions only.
+- **Reverse mode transposes the forward Jacobian** (2026-11-23, at the
+  user's direction; it raised from 2026-11-18 until then). A directional
+  launch takes the tangents as data, so JAX cannot transpose it, and
+  reverse mode's tangents have no values to launch along. `_reverse_mode`
+  spots `grad`, `vjp`, `jacrev` and `linearize` by their
+  `partial_eval.JaxprTracer` tangents (through `BatchTracer`s), and
+  `_transposable_tangent` then maps the directional solver over the unit
+  direction of every moving input with `jax.vmap(..., out_axes=(None,
+  0))`, the path `jacfwd` takes, so the primal stays unmapped and comes
+  from the same launch. The tangent it returns is `einsum(S, dtheta)`,
+  which JAX transposes into `S^T ybar`. The unit directions are shared by
+  the ensemble, since a trajectory reads its own row only, so `grad` over
+  `(N, k)` parameters costs `k` columns a thread with no outer `vmap`. The
+  cost is `jacfwd`'s: no adjoint is solved. Under `jit` the tangents are
+  `DynamicJaxprTracer`s for `jit(jvp(f))` and `grad(jit(f))` alike, so
+  the second goes directional and fails at transposition with JAX's
+  "Linearization failed" error; `jit(grad(f))` works. Second order through
+  the solve fails in either mode, the launch having no derivative rule.
 - **`jacfwd` adds columns** (`_jax_common.make_directional_solver`).
   `jacfwd` maps the tangents with the primals fixed and demands an unmapped
   primal output. The solver's vmap rule folds the mapped axis into the

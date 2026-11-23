@@ -23,9 +23,11 @@ each direction as data: a trajectory's parameter row is ``(p, dp_0, ...,
 dp_{d-1})``, the callbacks read ``p`` from its front, and the sweep for
 column ``b`` seeds the parameters with the window ``dp_b``.
 
-A launch that takes the tangents as data cannot be transposed, so reverse
-mode is not supported: it would need ``S`` itself, a column per moving
-input, or an adjoint solve.
+A launch that takes the tangents as data cannot be transposed. Reverse mode
+therefore integrates ``S`` itself, a column per moving input, and returns
+the tangent as the contraction ``S dtheta``. That contraction is linear in
+JAX's own operations, so JAX transposes it into ``S^T ybar``. The cost is
+forward mode's, one column per moving input, and no adjoint is solved.
 
 Layout
 ------
@@ -467,8 +469,8 @@ def _reverse_mode(tangents: Sequence[Any]) -> bool:
     ``jax.grad``, ``jax.vjp``, ``jax.jacrev`` and ``jax.linearize`` trace the
     rule with partial-evaluation tracers, possibly under ``vmap``. Under
     ``jit`` the tangents are staged values, which ``jit(jvp(f))`` and
-    ``grad(jit(f))`` both give, so the second is caught only when JAX tries
-    to transpose the launch.
+    ``grad(jit(f))`` both give, so the second goes directional and fails
+    when JAX tries to transpose the launch.
     """
     for tangent in tangents:
         while isinstance(tangent, jax.core.Tracer):
@@ -480,22 +482,66 @@ def _reverse_mode(tangents: Sequence[Any]) -> bool:
     return False
 
 
-_REVERSE_MODE = (
-    "modax differentiates in forward mode only: use jax.jvp or jax.jacfwd. "
-    "The solve integrates the derivative along each tangent direction, and "
-    "reverse mode (jax.grad, jax.value_and_grad, jax.vjp, jax.jacrev, "
-    "jax.linearize) has no directions to give it. For the gradient of a "
-    "scalar loss, jax.jacfwd(loss) costs one column per parameter, and "
-    "jax.jacfwd(lambda p: (loss(p), loss(p)), has_aux=True) returns the "
-    "value from the same solve"
-)
-
-
 DirectionalSolver = Callable[..., tuple[RawOutput, tuple[Any, Any]]]
 """``(y0, t_span, params, dy0, dparams)`` to the :data:`RawOutput` and the
 tangents of its history and quantities. The tangents hold the directions on
 the axis before last, ``(..., n_dirs, n_vars)`` and ``(..., n_dirs,
 n_params)``, and so do the results."""
+
+
+def _transposable_tangent(
+    solver: DirectionalSolver,
+    y0: jax.Array,
+    t_span: ArrayLike,
+    params: jax.Array,
+    moving: Sequence[Any],
+    n_state_columns: int,
+    param_columns: npt.NDArray[np.int64],
+) -> tuple[RawOutput, Any]:
+    """The solve and its tangent as a linear function JAX can transpose.
+
+    Reverse mode's tangents have no values, so no launch can integrate along
+    them. This launches along the unit direction of every moving input
+    instead, which returns each trajectory's Jacobian ``S`` (``n_out`` by
+    ``n_columns``) and the value from the same solve. The tangent is then
+    ``einsum(S, dtheta)``, and JAX transposes that into ``S^T ybar`` by
+    itself. ``vmap`` over the unit directions takes the path ``jax.jacfwd``
+    takes, so one thread integrates a trajectory and all its columns (or
+    ``max_directions_per_thread`` of them).
+
+    ``moving`` holds the tangents of the moving inputs in column order:
+    ``y0``'s when ``n_state_columns`` is not zero, then each live leaf's,
+    whose columns of the parameter row are ``param_columns``. A trajectory's
+    output depends on its own inputs only, so the unit directions are shared
+    by the ensemble.
+    """
+    n_columns = n_state_columns + len(param_columns)
+    unit_y0 = np.zeros((n_columns, y0.shape[-1]))
+    unit_y0[np.arange(n_state_columns), np.arange(n_state_columns)] = 1.0
+    unit_params = np.zeros((n_columns, params.shape[-1]))
+    unit_params[n_state_columns + np.arange(len(param_columns)), param_columns] = 1.0
+
+    def along(dy0: jax.Array, dparams: jax.Array):
+        return solver(y0, t_span, params, dy0[None, :], dparams[None, :])
+
+    # The primal comes out unmapped, as jacfwd's does: every column shares it.
+    out, (jac, jac_q) = jax.vmap(along, out_axes=(None, 0))(
+        jnp.asarray(unit_y0), jnp.asarray(unit_params)
+    )
+    n = out[0].shape[0]
+    # (N, n_columns): each trajectory's tangent along its moving inputs
+    dtheta = jnp.concatenate(
+        [jnp.broadcast_to(d, (n, jnp.shape(d)[-1])) for d in moving], axis=-1
+    )
+    # jac is (n_columns, N, n_save, 1, n_vars), one direction per launch row
+    tangent = jnp.einsum("cnsv,nc->nsv", jac[:, :, :, 0], dtheta)
+    dq_out = (
+        None
+        if jac_q is None
+        else jnp.einsum("cnso,nc->nso", jac_q[:, :, :, 0], dtheta)[:, :, None]
+    )
+    d_stats = jax.tree_util.tree_map(_zero_tangent, out[2])
+    return out, (tangent, dq_out, d_stats)
 
 
 def make_sensitivity_solver(
@@ -522,12 +568,16 @@ def make_sensitivity_solver(
     undifferentiated call pays nothing. It hands the tangents to
     ``directional``, which integrates one column along them: ``jax.jvp``
     costs one column, and ``jax.jacfwd`` one column per direction through
-    its ``vmap``. The launch takes the tangents as data, so JAX cannot
-    transpose it, and reverse mode raises.
+    its ``vmap``.
+
+    The launch takes the tangents as data, so JAX cannot transpose it.
+    Reverse mode has no tangent values to hand over either, so the rule
+    integrates a column per moving input, the Jacobian ``S``, and returns
+    the tangent ``S dtheta`` as an ``einsum`` JAX transposes
+    (:func:`_transposable_tangent`).
 
     Raises:
-        NotImplementedError: Under reverse mode, or when differentiating with
-            respect to ``t_span``.
+        NotImplementedError: When differentiating with respect to ``t_span``.
     """
     widths = tuple(int(w) for w in leaf_widths)
 
@@ -556,12 +606,26 @@ def make_sensitivity_solver(
         if not (wrt_y0 or live):
             out = primal_solver(y0, t_span, params)
             return out, jax.tree_util.tree_map(_zero_tangent, out)
-        if _reverse_mode(
-            [d for d in (dy0, *dleaves) if not isinstance(d, SymbolicZero)]
-        ):
-            raise NotImplementedError(_REVERSE_MODE)
-
         y0_arr = jnp.asarray(y0, dtype=jnp.float64)
+        n_columns = (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
+        moving = ([dy0] if wrt_y0 else []) + [dleaves[i] for i in live]
+        if _reverse_mode(moving):
+            # The row's columns that move, after the state's when it does.
+            offsets = np.concatenate([[0], np.cumsum(widths)])
+            columns = np.concatenate(
+                [np.arange(offsets[i], offsets[i + 1]) for i in live]
+                or [np.zeros(0, dtype=np.int64)]
+            )
+            return _transposable_tangent(
+                directional(n_columns),
+                y0_arr,
+                t_span,
+                params,
+                moving,
+                n_vars if wrt_y0 else 0,
+                columns,
+            )
+
         dy0_arr = jnp.asarray(dy0) if wrt_y0 else jnp.zeros_like(y0_arr)
         dparams = combine_params(
             tuple(
@@ -569,7 +633,6 @@ def make_sensitivity_solver(
                 for leaf, d in zip(leaves, dleaves)
             )
         )
-        n_columns = (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
         # one direction: the solver takes them stacked on the axis before last
         out, (tangent, dq_out) = directional(n_columns)(
             y0_arr,

@@ -548,30 +548,59 @@ def test_the_directional_value_is_the_plain_solves(solve_fn, kwargs):
 
 
 @requires_cuda
-def test_reverse_mode_raises():
-    """The launch takes the tangents as data, so there is nothing to transpose."""
+@both_solvers
+def test_reverse_mode_transposes_the_forward_jacobian(solve_fn, kwargs):
+    """Reverse mode integrates a column per moving input and transposes it."""
     y0, t_span = jnp.asarray(Y0), jnp.asarray(T_SPAN)
     params = jnp.asarray([A, B])
 
-    def final(p):
-        return solve(cascade, y0, t_span, p, method=Tsit5())
+    def final(p, y=y0):
+        return solve_fn(cascade, y, t_span, p, **kwargs)
+
+    def loss(p, y=y0):
+        return jnp.sum(jnp.sin(final(p, y)) ** 2)
+
+    tol = dict(rtol=1e-9, atol=1e-12)
+    jac = jax.jacfwd(final)(params)
+    grad = jax.jacfwd(loss)(params)
+    np.testing.assert_allclose(jax.grad(loss)(params), grad, **tol)
+    np.testing.assert_allclose(jax.jit(jax.grad(loss))(params), grad, **tol)
+    value, reverse = jax.value_and_grad(loss)(params)
+    np.testing.assert_allclose(value, loss(params), **tol)
+    np.testing.assert_allclose(reverse, grad, **tol)
+    np.testing.assert_allclose(jax.jacrev(final)(params), jac, **tol)
+
+    out, pullback = jax.vjp(final, params)
+    cotangent = jnp.cos(out)
+    np.testing.assert_allclose(
+        pullback(cotangent)[0], jnp.einsum("nsv,nsvc->c", cotangent, jac), **tol
+    )
+    _, linear = jax.linearize(final, params)
+    direction = jnp.asarray([0.3, -1.1])
+    np.testing.assert_allclose(linear(direction), jac @ direction, **tol)
+
+    # The initial state moves too, and each trajectory keeps its own columns.
+    many = params * jnp.asarray([[1.0], [1.2], [0.8]])
+    starts = y0 * jnp.asarray([[1.0], [0.5], [2.0]])
+    per_trajectory = jax.vmap(jax.jacfwd(loss, (0, 1)))(many, starts)
+    for reverse in (
+        jax.grad(lambda p, y: loss(p, y), (0, 1))(many, starts),
+        jax.vmap(jax.grad(loss, (0, 1)))(many, starts),
+    ):
+        for got, want in zip(reverse, per_trajectory):
+            np.testing.assert_allclose(got, want, **tol)
+
+
+@requires_cuda
+def test_reverse_mode_through_an_inner_jit_fails_at_transposition():
+    """Under jit the rule is staged before JAX knows it will transpose it."""
+    y0, t_span = jnp.asarray(Y0), jnp.asarray(T_SPAN)
 
     def loss(p):
-        return jnp.sum(final(p) ** 2)
+        return jnp.sum(solve(cascade, y0, t_span, p, method=Tsit5()) ** 2)
 
-    for transform in (
-        lambda: jax.grad(loss)(params),
-        lambda: jax.value_and_grad(loss)(params),
-        lambda: jax.jacrev(final)(params),
-        lambda: jax.vjp(final, params),
-        lambda: jax.linearize(final, params),
-    ):
-        with pytest.raises(NotImplementedError, match="forward mode only"):
-            transform()
-    # Under jit JAX stages the rule before it knows it will transpose it, so
-    # the transposition is what fails.
     with pytest.raises(ValueError, match="reverse-mode"):
-        jax.grad(jax.jit(loss))(params)
+        jax.grad(jax.jit(loss))(jnp.asarray([A, B]))
 
 
 # --- max_directions_per_thread: directions spread over replicas -------------

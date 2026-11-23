@@ -91,7 +91,9 @@ def solve(
     forward-sensitivity system with the state, one column along each
     tangent: ``jax.jvp`` costs one column whatever the number of parameters,
     and ``jax.jacfwd`` one column per direction. Reverse mode (``jax.grad``,
-    ``jax.vjp`` and the rest) raises NotImplementedError. A trajectory
+    ``jax.vjp`` and the rest) integrates a column per moving input, as
+    ``jax.jacfwd`` does, and transposes the resulting Jacobian: it costs
+    what forward mode costs, and ``jit`` must sit outside it. A trajectory
     and its directions share one thread, unless ``max_directions_per_thread``
     spreads them over replicas. That works for Tsit5 and Rodas5P on plain systems
     and for Rodas5P blocks in a hierarchy.

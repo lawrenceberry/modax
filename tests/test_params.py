@@ -86,7 +86,10 @@ def _recording(plain: list, calls: list):
 
     def directional(n_columns):
         def solve(y0, t_span, params, dy0, dparams):
-            calls.append((n_columns, np.asarray(dy0), np.asarray(dparams)))
+            # under reverse mode's vmap the directions are a mapped axis
+            calls.append(
+                (n_columns, *(np.asarray(getattr(d, "val", d)) for d in (dy0, dparams)))
+            )
             hist = jnp.zeros((jnp.shape(params)[0], N_SAVE, N_VARS))
             # the tangents come with their directions on the axis before last
             return (hist, None, None), (hist[:, :, None] + jnp.sum(dparams), None)
@@ -164,15 +167,23 @@ def test_forward_mode_hands_the_tangent_to_the_directional_solver():
     np.testing.assert_array_equal(tangent, np.full((1, N_SAVE, N_VARS), 5.0))
 
 
-def test_reverse_mode_raises():
+def test_reverse_mode_launches_a_unit_direction_per_moving_column():
+    """The tangents have no values, so the rule asks for the Jacobian's columns."""
     rates, temp = jnp.ones((1, 2)), jnp.ones((1, 1))
+    plain, calls = [], []
 
     def loss(r):
-        return _solve_with_leaves([], [], (r, temp)).sum()
+        return _solve_with_leaves(plain, calls, (r, temp)).sum()
 
-    for transform in (jax.grad(loss), jax.jacrev(loss), jax.jit(jax.grad(loss))):
-        with pytest.raises(NotImplementedError, match="forward mode only"):
-            transform(rates)
+    grad = jax.grad(loss)(rates)
+    assert plain == []
+    ((n_columns, dy0, dparams),) = calls
+    assert n_columns == 2
+    # two launches' worth of directions under vmap: the leaf's own columns
+    np.testing.assert_array_equal(dy0, np.zeros((2, 1, N_VARS)))
+    np.testing.assert_array_equal(dparams[:, 0], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    # the stand-in's tangent is sum(dparams) at every save and state
+    np.testing.assert_array_equal(grad, np.full((1, 2), N_SAVE * N_VARS))
 
 
 # --- on the device ---------------------------------------------------------

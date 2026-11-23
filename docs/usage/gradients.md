@@ -1,7 +1,7 @@
 # Computing gradients
 
-Both solvers are differentiable in forward mode with respect to `y0` and
-`params`:
+Both solvers are differentiable with respect to `y0` and `params`. Forward
+mode is native:
 
 ```python
 import jax
@@ -24,7 +24,8 @@ grad, value = jax.jacfwd(loss_and_value, has_aux=True)(params)   # still one sol
 Derivatives are computed only when a differentiation transform requests
 them, so an undifferentiated `solve(...)` runs the same kernel as before at
 no additional cost. Reverse mode (`jax.grad`, `jax.value_and_grad`,
-`jax.vjp`, `jax.jacrev`, `jax.linearize`) raises as it is not yet supported.
+`jax.vjp`, `jax.jacrev`, `jax.linearize`) works too, at forward mode's
+cost, as the Reverse mode section below explains.
 
 Sensitivity analysis is implemented in `modax/_sensitivity.py`.
 
@@ -118,6 +119,31 @@ sweep, as it does $J_y s$.
 `jax.jacfwd` asks for one such $s$ per basis direction, so it integrates
 $n_\text{vars}(1 + d)$ components for $d$ directions: the state and one
 column per direction.
+
+### Reverse mode
+
+Forward mode propagates a change $\dot{\boldsymbol{\theta}}$ of the inputs
+$\boldsymbol{\theta} = (\mathbf{y}_0, \mathbf{p})$ to the change
+$\dot{\mathbf{y}}(t) = S(t)\, \dot{\boldsymbol{\theta}}$ of the outputs, where
+$S = \begin{bmatrix} S_{y_0} & S_p \end{bmatrix}$ collects the sensitivity
+matrices $S_{y_0}$ and $S_p$ defined above. Reverse mode runs in the opposite
+direction. It starts from a cotangent $\bar{\mathbf{y}}(t)$ at each save time,
+a vector of weights that states how strongly some downstream quantity depends
+on each component of $\mathbf{y}(t)$, and returns the vector–Jacobian
+product, the corresponding weights $\bar{\boldsymbol{\theta}}$ on the inputs.
+
+The usual way to compute the vector–Jacobian product is to integrate the adjoint
+equations backward in time. The backward integration needs $\mathbf{y}(t)$ at
+every stage, however. Storing the forward trajectory of a large ensemble can
+easily exceed device memory and recomputing it backwards can sometimes be
+unstable for stiff systems. Checkpointing bounds the
+memory but at the cost of recomputation.
+
+To avoid these issues, `modax` builds the vector–Jacobian product from forward
+directions. It obtains $S(t)$ by forward mode differentiation along the unit
+vector $\mathbf{e}_j$ of each of the $d$ inputs being differentiated, and then
+propagates the cotangent by transposing $S(t)$ and computing equation $\bar{\boldsymbol{\theta}} = \sum_{k=1}^{m} S(t_k)^{\top}\, \bar{\mathbf{y}}(t_k)$. Reverse mode derivatives thus cost one forward integration of
+$D(1 + d)$ components per trajectory, the same as `jax.jacfwd`.
 
 ### Implicit methods
 
