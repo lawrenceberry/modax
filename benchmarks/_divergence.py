@@ -44,6 +44,7 @@ from benchmarks.benchmark_common import (
     run_jobs,
     save_cache,
     time_blocked,
+    without_cases,
 )
 from reference.solvers.python.julia_common import _julia_executable
 
@@ -440,6 +441,7 @@ def plot(
 
 def main(bench: DivergenceBenchmark, argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    bench = without_cases(bench, args.exclude)
     gpu_name = get_gpu_name()
     print(f"GPU: {gpu_name}")
     print(f"System: {bench.dim}D {bench.system}, {bench.n_traj} trajectories\n")

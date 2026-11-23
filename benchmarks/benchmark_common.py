@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import queue
@@ -34,6 +35,7 @@ import jax  # noqa: E402  -- must follow the memory setting above
 import jax.numpy as jnp  # noqa: E402
 
 T = TypeVar("T")
+B = TypeVar("B")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,7 +109,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ``--plot-only`` serves every point from results.json and refuses to
     measure, so a plot can be redrawn without a GPU session or the Julia
     toolchain; ``--output`` writes the plot to the given path instead of the
-    per-GPU one beside the script, and then writes no CSV.
+    per-GPU one beside the script, and then writes no CSV; ``--exclude`` drops
+    the case with that key from the run and the plot, and may repeat.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -121,7 +124,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="write the plot here instead of beside the script, and no CSV",
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="leave out the case with this key; may repeat",
+    )
     return parser.parse_args(argv)
+
+
+def without_cases(bench: B, keys: Sequence[str]) -> B:
+    """``bench`` with the cases named by ``keys`` removed."""
+    known = {case.key for case in bench.cases}
+    unknown = [key for key in keys if key not in known]
+    if unknown:
+        raise SystemExit(
+            f"--exclude: no case with key {unknown!r}; known: {sorted(known)}"
+        )
+    return dataclasses.replace(
+        bench, cases=tuple(case for case in bench.cases if case.key not in keys)
+    )
 
 
 def label_width(cases: Sequence[BenchmarkCase]) -> int:
