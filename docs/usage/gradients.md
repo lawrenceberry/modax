@@ -1,7 +1,7 @@
 # Computing gradients
 
-Both solvers are differentiable in forward mode with respect to `y0` and
-`params`:
+Both solvers are differentiable with respect to `y0` and `params`. Forward
+mode is native:
 
 ```python
 import jax
@@ -24,7 +24,8 @@ grad, value = jax.jacfwd(loss_and_value, has_aux=True)(params)   # still one sol
 Derivatives are computed only when a differentiation transform requests
 them, so an undifferentiated `solve(...)` runs the same kernel as before at
 no additional cost. Reverse mode (`jax.grad`, `jax.value_and_grad`,
-`jax.vjp`, `jax.jacrev`, `jax.linearize`) raises as it is not yet supported.
+`jax.vjp`, `jax.jacrev`, `jax.linearize`) works too, at forward mode's
+cost, as the Reverse mode section below explains.
 
 Sensitivity analysis is implemented in `modax/_sensitivity.py`.
 
@@ -118,6 +119,44 @@ sweep, as it does $J_y s$.
 `jax.jacfwd` asks for one such $s$ per basis direction, so it integrates
 $n_\text{vars}(1 + d)$ components for $d$ directions: the state and one
 column per direction.
+
+### Reverse mode
+
+Reverse mode asks for $S^\top \bar y$, the cotangent $\bar y$ of the outputs
+pulled back to the inputs. `modax` solves no adjoint equation. It integrates
+the unit direction of every moving input, which is the Jacobian $S$ that
+`jax.jacfwd` returns, and hands JAX the tangent as the contraction
+
+$$\dot y = S\,\dot\theta,$$
+
+a matrix product in JAX's own operations. JAX transposes that product by
+itself, so the pullback is $\bar\theta = S^\top \bar y$ with no further
+launch.
+
+```python
+value, grad = jax.value_and_grad(loss)(params)   # one joint solve
+```
+
+The value comes from the same launch as $S$. Three consequences are worth
+knowing:
+
+- **The cost is forward mode's.** A gradient with respect to $k$ moving
+  inputs integrates $n_\text{vars}(1 + k)$ components per trajectory,
+  as `jax.jacfwd` does, whatever the number of outputs. A true adjoint
+  would cost one backward solve at any $k$, so reverse mode here suits few
+  inputs. For a known direction, `jax.jvp` stays cheaper at one column.
+- **An ensemble needs no outer `vmap`.** A trajectory's output depends on
+  its own row of `y0` and `params` only, so the unit directions are shared by
+  the ensemble and `jax.grad` over `(N, n_params)` parameters integrates
+  `n_params` columns a thread.
+- **Apply `jit` outside the derivative.** `jax.jit(jax.grad(loss))` works.
+  Inside `jax.grad(jax.jit(loss))` JAX stages the rule before it knows it
+  will transpose it, the launch goes directional, and the transposition
+  fails with JAX's "Linearization failed" error.
+
+`max_directions_per_thread` spreads the columns over replicas as it does
+for `jax.jacfwd`. Second derivatives through the solve are not supported in
+either mode.
 
 ### Implicit methods
 

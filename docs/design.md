@@ -285,7 +285,8 @@ the number of columns. An adjoint would scale better with that number, but
 reverse mode must revisit the forward trajectory in reverse order, and storing
 it is impractical for large ensembles on a memory-constrained GPU while
 recomputing it backwards is unstable for the stiff, dissipative systems the
-solver is intended for. [Computing gradients](usage/gradients.md) carries the full
+solver is intended for. Reverse-mode transforms are served by integrating
+a column per moving input and transposing the result. [Computing gradients](usage/gradients.md) carries the full
 argument and the measured costs.
 
 ## Integration with JAX
