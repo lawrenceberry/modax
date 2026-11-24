@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import gc
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
@@ -17,6 +17,7 @@ from modax._jax_common import (
     ensemble_ffi_call,
     make_custom_vmap_solver,
     make_directional_solver,
+    normalize_y0_params,
     prepare_inputs,
 )
 from modax._jax_numba_custom_call import CudaLaunch, make_launch
@@ -30,8 +31,8 @@ from modax._numba_common import (
     SolverStats,
     SolveSettings,
 )
-from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
-from modax._params import Params, param_leaves, param_width
+from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions, Tabulated
+from modax._params import Params, as_param_row, param_leaves, param_width
 from modax._sensitivity import (
     DirectionalSolver,
     RawOutput,
@@ -73,6 +74,7 @@ def solve(
     trajectories_per_block: int | None = None,
     max_registers: int | None = None,
     cache: bool = False,
+    shared: SharedBlock | None = None,
 ) -> SolveOutput | HookedOutput:
     """Integrate an ensemble of ODE trajectories.
 
@@ -159,6 +161,10 @@ def solve(
         max_registers: A cap on the kernel's registers per thread.
         cache: Keep the compiled kernel on disk, keyed by everything that
             built it, so a later process loads it.
+        shared: A block of the hierarchy that groups of trajectories have in
+            common (:class:`SharedBlock`). It integrates once per group, in a
+            launch of its own, and every trajectory reads the result. A solve
+            with one is not differentiable.
 
     Returns:
         The integration history, ``(N, n_save, n_vars)``. With
@@ -205,6 +211,11 @@ def solve(
         cache=bool(cache),
     )
     settings = SolveSettings(rtol, atol, first_step, max_steps, error_weights)
+    if shared is not None:
+        if not isinstance(system, Hierarchy) or isinstance(system, SplitHierarchy):
+            raise ValueError("shared names a block of a Hierarchy")
+        tabulated, table = _solve_shared(system, shared, y0, params, method, settings)
+        options = replace(options, tabulated=tabulated)
 
     # The JVP rule wraps the vmap-aware solvers rather than the other way
     # round: custom_vmap's own JVP path instantiates symbolic zeros, which is
@@ -223,6 +234,10 @@ def solve(
         # The kernel integrates a column per direction, seeded with that
         # direction's window of the parameter row.
         def run_for(n_dirs: int, copies: int = 1):
+            if shared is not None:
+                raise NotImplementedError(
+                    "a solve with a shared block is not differentiable"
+                )
             # ``copies`` repeats every trajectory, and so its error weights.
             weights = settings.error_weights
             if copies > 1 and weights is not None and np.ndim(weights) == 2:
@@ -248,6 +263,19 @@ def solve(
         )
 
     leaves = param_leaves(params)
+    if shared is not None:
+        # the node table rides behind every trajectory's own parameters
+        n = table.shape[0]
+        leaves = [
+            jnp.concatenate(
+                [
+                    jnp.broadcast_to(jnp.atleast_2d(leaf), (n, leaf.shape[-1]))
+                    for leaf in leaves
+                ]
+                + [table],
+                axis=1,
+            )
+        ]
     hist, quantities, stats = make_sensitivity_solver(
         primal_solver,
         directional,
@@ -260,6 +288,75 @@ def solve(
     if return_stats:
         out += (stats,)
     return cast(Any, out[0] if len(out) == 1 else out)
+
+
+@dataclass(frozen=True, eq=False)
+class SharedBlock:
+    """A hierarchy block that groups of trajectories share, to integrate once per group.
+
+    A block that reads no other block and whose parameters and initial state
+    are the same across a group has the same trajectory in every member.
+    :func:`solve` integrates it for one member of each group, in a launch of
+    its own that saves the state at ``nodes``, and the hierarchy's kernel
+    reads those states where it would have stepped the block. Between nodes
+    the blocks reading it see the quintic the hierarchy builds from the
+    node's state, as between its own steps. The nodes replace the block's
+    adaptive steps, so their spacing sets the accuracy of what is read.
+
+    Args:
+        block: The shared block, one of the hierarchy's that reads nothing.
+        nodes: Increasing node times, from the trajectories' start to their
+            end. Every trajectory runs over that same span.
+        group: ``(N,)`` integers, static: trajectories with the same value
+            share the block's parameters and initial state.
+    """
+
+    block: Block
+    nodes: Any
+    group: Any
+
+
+def _solve_shared(
+    hierarchy: Hierarchy,
+    shared: SharedBlock,
+    y0,
+    params,
+    method,
+    settings: SolveSettings,
+):
+    """Integrate the shared block once per group: its place in the kernel and every trajectory's table row."""
+    if shared.block not in hierarchy.blocks:
+        raise ValueError("the shared block is not one of the hierarchy's")
+    b = hierarchy.blocks.index(shared.block)
+    block, offset = shared.block, hierarchy.offsets[b]
+    if block.reads:
+        raise ValueError("a shared block reads no other block")
+    nodes = np.asarray(shared.nodes, dtype=np.float32)
+    group = np.asarray(shared.group)
+    _, leaders, inverse = np.unique(group, return_index=True, return_inverse=True)
+    y0_all, params_all, n, _ = normalize_y0_params(y0, as_param_row(params))
+    if group.shape != (n,):
+        raise ValueError(
+            f"group has shape {group.shape}, the ensemble {n} trajectories"
+        )
+    weights = settings.error_weights
+    if weights is not None:
+        weights = np.asarray(weights)[..., offset : offset + block.n]
+        weights = weights[leaders] if weights.ndim == 2 else weights
+    history: Any = solve(
+        block.rhs,
+        y0_all[leaders, offset : offset + block.n],
+        jnp.asarray(nodes),
+        params_all[leaders],
+        method=block.method or method,
+        rtol=settings.rtol,
+        atol=settings.atol,
+        first_step=settings.first_step,
+        max_steps=settings.max_steps,
+        error_weights=weights,
+    )  # (groups, n_nodes, block.n)
+    table = history[:, 1:, :].reshape(len(leaders), -1).astype(params_all.dtype)
+    return Tabulated(b, block.n, tuple(float(t) for t in nodes)), table[inverse]
 
 
 def _system(
@@ -334,6 +431,8 @@ def _run(
     a hook.
     """
     inputs = prepare_inputs(y0, t_span, params, settings, options.spec)
+    if options.tabulated is not None:
+        inputs = replace(inputs, table_columns=options.tabulated.columns)
     spec = options.spec
     n_out = n_dirs = 0
     if options.save_hook is not None:
@@ -384,7 +483,13 @@ def _make_jax_launch(
     else:
         kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
     return make_launch(
-        kernel, SOLVER_ARGTYPES, grid=(n + tpb - 1) // tpb, block=(tpb, 1, 1)
+        kernel,
+        SOLVER_ARGTYPES,
+        grid=(n + tpb - 1) // tpb,
+        block=(tpb, 1, 1),
+        shared_mem=int(
+            __import__("os").environ.get("MODAX_SHARED_MEM", "0")
+        ),  # experiment: caps the blocks resident on an SM
     )
 
 

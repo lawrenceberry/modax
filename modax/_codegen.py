@@ -42,6 +42,14 @@ def compile_device_source(
     )
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
     scope: dict[str, object] = {}
+    import numpy as _np
+
+    namespace = {  # experiment: constant tables in single precision
+        key: value.astype(_np.float32)
+        if isinstance(value, _np.ndarray) and value.dtype == _np.float64
+        else value
+        for key, value in dict(namespace or {}).items()
+    }
     exec(compile(source, filename, "exec"), dict(namespace or {}), scope)  # noqa: S102
     generated = scope[name]
     generated._generated_source = source  # ty: ignore[unresolved-attribute]

@@ -25,6 +25,26 @@ DEFAULT_TRAJECTORIES_PER_BLOCK = 32
 
 
 @dataclass(frozen=True)
+class Tabulated:
+    """A hierarchy block whose trajectory arrives as a table of node states.
+
+    Attributes:
+        block: The block's index in :attr:`~modax.Hierarchy.blocks`.
+        n: Its number of states.
+        nodes: The node times. The table's columns follow a trajectory's own
+            parameters: the ``n`` states at the second node, the third, and so on.
+    """
+
+    block: int
+    n: int
+    nodes: tuple[float, ...]
+
+    @property
+    def columns(self) -> int:
+        return self.n * (len(self.nodes) - 1)
+
+
+@dataclass(frozen=True)
 class KernelOptions:
     """The method and the launch options of one solve.
 
@@ -49,6 +69,8 @@ class KernelOptions:
             hierarchy's upstream block that small factorises densely.
         cache: Keep the compiled kernel on disk (:mod:`modax._kernel_cache`).
         spec: The forward-sensitivity system to integrate, or ``None``.
+        tabulated: The block a hierarchy kernel reads from the parameter
+            row's table in place of stepping it (:class:`Tabulated`).
     """
 
     method: Method = Rodas5P()
@@ -61,6 +83,7 @@ class KernelOptions:
     split_max_driver: int = 16
     cache: bool = False
     spec: SensitivitySpec | None = None
+    tabulated: Tabulated | None = None
 
     def __post_init__(self) -> None:
         if self.trajectories_per_block < 1:

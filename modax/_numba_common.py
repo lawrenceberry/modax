@@ -76,7 +76,7 @@ class SolveSettings:
     error_weights: ArrayLike | None = None
 
     @property
-    def dt0(self) -> np.float64:
+    def dt0(self) -> np.float32:
         """The kernel's initial step, from ``first_step``.
 
         The host can't derive it from the save times, which are tracers under
@@ -84,7 +84,7 @@ class SolveSettings:
         a sentinel that makes each kernel start from 1e-6 of its own
         integration window.
         """
-        return np.float64(0.0 if self.first_step is None else self.first_step)
+        return np.float32(0.0 if self.first_step is None else self.first_step)
 
 
 @dataclass(frozen=True)
@@ -164,20 +164,20 @@ def make_step_controller(
 # Every kernel takes the same arguments -- the ensemble inputs, the scalar
 # step-control settings, the history and counter outputs, and the save hook's
 # output rows -- so their types and ABI kinds are declared once here.
-_F64_1D = types.float64[::1]
-_F64_2D = types.float64[:, ::1]
+_F64_1D = types.float32[::1]
+_F64_2D = types.float32[:, ::1]
 _I32_1D = types.int32[::1]
 SOLVER_ARGTYPES: tuple[Type, ...] = (
     _F64_2D,  # y0
     _F64_1D,  # times: n_save shared, or N * n_save, one row per trajectory
     _F64_2D,  # params
-    types.float64,  # dt0
-    types.float64,  # rtol
-    types.float64,  # atol
+    types.float32,  # dt0
+    types.float32,  # rtol
+    types.float32,  # atol
     types.int32,  # max_steps
     types.int32,  # time_rows: 1 for a shared grid, else N
     _F64_2D,  # error weights
-    types.float64[:, :, ::1],  # hist
+    types.float32[:, :, ::1],  # hist
     _I32_1D,  # accepted steps
     _I32_1D,  # rejected steps
     _I32_1D,  # loop steps
@@ -198,7 +198,7 @@ SOLVER_INPUT_KINDS: tuple[int, ...] = (
 
 def build_error_weights(
     error_weights: ArrayLike | None, n: int, n_vars: int
-) -> npt.NDArray[np.float64]:
+) -> npt.NDArray[np.float32]:
     """Broadcast a user ``error_weights`` argument to an ``(n, n_vars)`` array.
 
     ``None`` gives all ones. A 1-D array of length ``n_vars`` applies to every
@@ -206,11 +206,11 @@ def build_error_weights(
     kernel reads it per component as the weight in each error contribution.
     """
     if error_weights is None:
-        return np.ones((n, n_vars), dtype=np.float64)
-    weights = np.asarray(error_weights, dtype=np.float64)
+        return np.ones((n, n_vars), dtype=np.float32)
+    weights = np.asarray(error_weights, dtype=np.float32)
     if weights.ndim == 1:
         weights = np.broadcast_to(weights, (n, n_vars))
-    return np.ascontiguousarray(weights, dtype=np.float64)
+    return np.ascontiguousarray(weights, dtype=np.float32)
 
 
 @functools.cache

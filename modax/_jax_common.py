@@ -42,8 +42,8 @@ def normalize_y0_params(
         ValueError: If either input is not 1-D or 2-D, or both are 2-D with
             different leading axes.
     """
-    y0_arr = jnp.asarray(y0, dtype=jnp.float64)
-    params_arr = jnp.asarray(params, dtype=jnp.float64)
+    y0_arr = jnp.asarray(y0, dtype=jnp.float32)
+    params_arr = jnp.asarray(params, dtype=jnp.float32)
 
     if y0_arr.ndim not in (1, 2) or params_arr.ndim not in (1, 2):
         raise ValueError(
@@ -88,6 +88,9 @@ class EnsembleInputs:
     n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
+    table_columns: int = (
+        0  # trailing parameter columns that hold a shared block's node table
+    )
 
     @property
     def n(self) -> int:
@@ -95,7 +98,7 @@ class EnsembleInputs:
 
     @property
     def n_params(self) -> int:
-        return self.params.shape[1]
+        return self.params.shape[1] - self.table_columns
 
     @property
     def n_save(self) -> int:
@@ -123,7 +126,7 @@ def prepare_inputs(
     """
     params = as_param_row(params)
     y0_arr, params_arr, n, n_vars = normalize_y0_params(y0, params)
-    times = jnp.asarray(t_span, dtype=jnp.float64)
+    times = jnp.asarray(t_span, dtype=jnp.float32)
     if times.ndim not in (1, 2):
         raise ValueError(
             f"t_span must be (n_save,) or (N, n_save), got shape {times.shape}"
@@ -183,18 +186,18 @@ def ensemble_ffi_call(
     n = inputs.n
     int_spec = jax.ShapeDtypeStruct((n,), jnp.int32)
     output_specs = (
-        jax.ShapeDtypeStruct((n, n_save_hist, inputs.n_system), jnp.float64),
+        jax.ShapeDtypeStruct((n, n_save_hist, inputs.n_system), jnp.float32),
         int_spec,
         int_spec,
         int_spec,
-        jax.ShapeDtypeStruct((n, hook_size), jnp.float64),
+        jax.ShapeDtypeStruct((n, hook_size), jnp.float32),
     )
     return ffi_abi_call(
         launch,
         inputs.arrays,
         output_specs,
         input_kinds=SOLVER_INPUT_KINDS,
-        scalar_f64_values=(settings.dt0, settings.rtol, settings.atol),
+        scalar_f64_values=(float(settings.dt0), settings.rtol, settings.atol),
         scalar_i32_values=(settings.max_steps, inputs.time_rows),
     )
 
@@ -366,11 +369,11 @@ def make_directional_solver(
         @custom_vmap
         def _solve(y0, t_span, params, dy0, dparams):
             return impl(
-                jnp.asarray(y0, dtype=jnp.float64),
+                jnp.asarray(y0, dtype=jnp.float32),
                 jnp.asarray(t_span),
-                jnp.asarray(params, dtype=jnp.float64),
-                jnp.asarray(dy0, dtype=jnp.float64),
-                jnp.asarray(dparams, dtype=jnp.float64),
+                jnp.asarray(params, dtype=jnp.float32),
+                jnp.asarray(dy0, dtype=jnp.float32),
+                jnp.asarray(dparams, dtype=jnp.float32),
             )
 
         @_solve.def_vmap

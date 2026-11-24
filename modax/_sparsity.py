@@ -150,7 +150,7 @@ class CompressedJacobian:
             return None
         return np.asarray(self.packed, dtype=np.int32)
 
-    def seed_table(self, min_width: int = 0) -> npt.NDArray[np.float64]:
+    def seed_table(self, min_width: int = 0) -> npt.NDArray[np.float32]:
         """``(n_colours + 1, max(n_vars, min_width))`` of tangent directions.
 
         Row ``g`` is the indicator of colour group ``g``, so one sweep seeded with it
@@ -160,7 +160,7 @@ class CompressedJacobian:
         the widening to ``min_width``.
         """
         width = max(self.n_vars, min_width)
-        seeds = np.zeros((self.n_colours + 1, width), dtype=np.float64)
+        seeds = np.zeros((self.n_colours + 1, width), dtype=np.float32)
         for c, g in enumerate(self.colour):
             seeds[g, c] = 1.0
         return seeds

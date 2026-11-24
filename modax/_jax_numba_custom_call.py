@@ -104,6 +104,7 @@ struct ArrayArg {
 struct KernelArgStorage {
   ArrayArg array;
   double f64 = 0.0;
+  float f32 = 0.0f;
   int32_t i32 = 0;
 };
 
@@ -167,8 +168,8 @@ static ffi::Error LaunchNumbaCudaAbi(
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "not enough f64 scalar values");
       }
-      storage[i].f64 = scalar_f64_values[f64_idx++];
-      params.push_back(&storage[i].f64);
+      storage[i].f32 = static_cast<float>(scalar_f64_values[f64_idx++]);
+      params.push_back(&storage[i].f32);
     } else if (kind == 2) {
       if (i32_idx >= scalar_i32_values.size()) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
