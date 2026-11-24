@@ -79,7 +79,6 @@ from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _tsit5 as T
 from modax._codegen import compile_device_source
-from modax._jax_numba_custom_call import SIDE_FILL
 from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
@@ -2449,7 +2448,11 @@ def _emit_kernel(
     n_sens = plan.n_sens
     HAS_HOOK = options.save_hook is not None
     SAVE_HISTORY = bool(options.save_history)
+    # The block the trajectories read from a table of its own steps, which another launch writes
+    # (SharedBlock), or None. A node's place in the table holds its time, then its row.
     TAB = options.tabulated
+    LOOK = TAB.block if TAB is not None else -1
+    RW = 1 + TAB.row if TAB is not None else 0
     src = _Source()
     w = src
 
@@ -2459,7 +2462,7 @@ def _emit_kernel(
     w(
         0,
         "def kernel(y0, times_all, params, dt0, rtol, atol, max_steps, time_rows, weights, "
-        + ("table, table_bits, " if TAB is not None and TAB.overlap else "")
+        + ("table, counts, " if TAB is not None else "")
         + "hist, accepted_out, rejected_out, loop_out, hook_out):",
     )
     w(1, "i = cuda.blockIdx.x * TPB + cuda.threadIdx.x")
@@ -2654,8 +2657,24 @@ def _emit_kernel(
         if not bp.sink:
             w(1, f"inh_{b} = 0.0")
             w(1, f"nn_{b} = 1")
-            if TAB is not None and TAB.block == b:
-                w(1, f"jn_{b} = 0  # the table node the block stands at")
+            if LOOK == b:
+                w(
+                    1,
+                    f"gi_{b} = int(params[i, {n_params}])  # its group: its row of the table",
+                )
+                w(1, f"jq_{b} = 0  # the table node at or before the last node taken")
+                w(1, f"js_{b} = 0  # and at or before the last save")
+                w(1, f"jl_{b} = -5  # the pair of nodes it holds for its steps")
+                w(1, f"jls_{b} = -5  # and for its saves")
+                w(1, f"bt_{b} = cuda.local.array(2, np.float32)")
+                w(1, f"st_{b} = cuda.local.array(2, np.float32)")
+                for name in ("bY", "bG", "bS", "sY", "sG", "sS"):
+                    w(1, f"{name}_{b} = cuda.local.array((2, {TAB.n}), np.float32)")
+                for name in ("bQ", "bQ1", "bQ2"):
+                    w(
+                        1,
+                        f"{name}_{b} = cuda.local.array((2, {TAB.quantities}), np.float32)",
+                    )
             w(1, f"nt_{b}[0] = t")
 
     # -- the first node of every block with nodes, upstream first --
@@ -3020,10 +3039,63 @@ def _emit_kernel(
                 w(indent, f"eig_{b} = teig_{b}(th1_{b}, tg6_{b}, tk_{b})")
                 w(indent, f"jok_{b} = False")
 
+    # -- the two table nodes around a time, for a block read from a table --
+    def bracket(b: int, hint: str, time: str, indent: int) -> None:
+        """Load the table's nodes around ``time``: for a step into ``bt_b, bY_b, ...``, for a save into ``st_b, sY_b, ...``.
+
+        ``hint`` is a node index at or before the pair, which this moves up to
+        it. The nodes are among those the lane has seen counted. Another SM
+        wrote them, and a plain load may come from this SM's own L1 cache,
+        which does not see that: every read of the table is an atomic one
+        (adding zero), which goes to L2. They are not cheap, so a save reads
+        only the states, into a pair of its own, and a pair that moves on by
+        one node keeps the node it already has.
+        """
+        n, m = TAB.n, TAB.quantities
+        saves = hint.startswith("js_")
+        T, held = (f"st_{b}", f"jls_{b}") if saves else (f"bt_{b}", f"jl_{b}")
+        parts = [
+            ("sY" if saves else "bY", n, 1),
+            ("sG" if saves else "bG", n, 1 + n),
+            ("sS" if saves else "bS", n, 1 + 2 * n),
+        ]
+        if not saves:
+            parts += [
+                ("bQ", m, 1 + 3 * n),
+                ("bQ1", m, 1 + 3 * n + m),
+                ("bQ2", m, 1 + 3 * n + 2 * m),
+            ]
+        w(
+            indent,
+            f"while {hint} + 2 < nfv_{b} and cuda.atomic.add(table, (gi_{b}, ({hint} + 1) * {RW}), 0.0) < {time}:",
+        )
+        w(indent + 1, f"{hint} += 1")
+        w(indent, f"if {hint} != {held}:")
+        w(indent + 1, "e_from = 0")
+        w(indent + 1, f"if {hint} == {held} + 1:")
+        w(indent + 2, "e_from = 1")
+        w(indent + 2, f"{T}[0] = {T}[1]")
+        for name, width, _ in parts:
+            w(indent + 2, f"for j in range({width}):")
+            w(indent + 3, f"{name}_{b}[0, j] = {name}_{b}[1, j]")
+        w(indent + 1, f"{held} = {hint}")
+        w(indent + 1, "for e in range(e_from, 2):")
+        w(indent + 2, f"row_e = ({hint} + e) * {RW}")
+        w(indent + 2, f"{T}[e] = cuda.atomic.add(table, (gi_{b}, row_e), 0.0)")
+        for name, width, at in parts:
+            w(indent + 2, f"for j in range({width}):")
+            w(
+                indent + 3,
+                f"{name}_{b}[e, j] = cuda.atomic.add(table, (gi_{b}, row_e + {at} + j), 0.0)",
+            )
+
     # -- advance block b until its nodes reach `target`, stepping its upstream first --
     def advance(b: int, target: str, active: str, indent: int) -> None:
         bp = plan.blocks[b]
         N = n_nodes[b]
+        if LOOK == b:
+            # no further than the launch that writes the table had come when the lane last looked
+            target = f"min({target}, front_{b})"
         w(
             indent,
             f"# {block_name(b)} runs ahead on steps of its own until its dense output reaches {target}",
@@ -3048,6 +3120,9 @@ def _emit_kernel(
             advance(u, f"nt_{b}[nn_{b} - 1] + dt_{b}", f"go_{b}", i1)
         meth = methods[b]
         ready = " and ".join([f"go_{b}"] + [f"nn_{u} >= 2" for u in bp.reads])
+        if LOOK == b:
+            # a lane takes a node only where its own step ends, so only when it needs one
+            ready += f" and nt_{b}[nn_{b} - 1] < {target}"
         w(i1, f"rdy_{b} = {ready}")
         if meth.kind == "auto":
             auto_vote(b, f"rdy_{b}", i1)
@@ -3079,28 +3154,27 @@ def _emit_kernel(
             w(ii, f"for c in range(lu_size_{b}):")
             w(ii + 1, f"nega_{b}[c] = nega1_{b}[c]")
         w(i2, f"h_{b} = dt_{b}")
-        if TAB is not None and TAB.block == b:
-            # the block does not step: its next node comes from the table
-            w(i2, f"jn_{b} += 1")
-            w(i2, f"t1n_{b} = node_t_{b}[jn_{b}]")
+        if LOOK == b:
+            # The block does not step. Its next node is where this lane's own step ends, a little
+            # past it so that rounding does not cut the step short, and its data come from the
+            # quintic through the two table nodes around that time.
+            w(i2, f"t1n_{b} = t + 1.001 * (({target}) - t)")
+            w(i2, f"if t1n_{b} > tf:")
+            w(i2 + 1, f"t1n_{b} = tf")
+            w(i2, f"if t1n_{b} > front_{b}:")
+            w(i2 + 1, f"t1n_{b} = front_{b}")
             w(i2, f"h_{b} = t1n_{b} - t0_{b}")
-            if TAB.overlap:
-                # another launch is still writing the table: an element holds SIDE_FILL until it is
-                # written, and the atomic read is one the compiler cannot lift out of the wait
-                w(i2, f"gi_{b} = int(params[i, {n_params}])")
-                w(i2, f"for j in range({TAB.n}):")
-                w(
-                    i2 + 1,
-                    f"while cuda.atomic.add(table_bits, (gi_{b}, jn_{b}, j), 0) == SIDE_FILL:",
-                )
-                w(i2 + 2, "pass")
-                w(i2 + 1, f"th1_{b}[j] = table[gi_{b}, jn_{b}, j]")
-                w(i2 + 1, f"k_{b}[7, j] = 0.0")
-            else:
-                w(i2, f"nb_{b} = {n_params} + {TAB.n} * (jn_{b} - 1)")
-                w(i2, f"for j in range({TAB.n}):")
-                w(i2 + 1, f"th1_{b}[j] = params[i, nb_{b} + j]")
-                w(i2 + 1, f"k_{b}[7, j] = 0.0")
+            bracket(b, f"jq_{b}", f"t1n_{b}", i2)
+            w(
+                i2,
+                f"dense_y_{b}(bt_{b}, bY_{b}, bG_{b}, bS_{b}, bS_{b}, 2, t1n_{b}, th1_{b}, g1_{b}, s21_{b})",
+            )
+            w(
+                i2,
+                f"dense_q_{b}(bt_{b}, bQ_{b}, bQ1_{b}, bQ2_{b}, bQ2_{b}, 2, t1n_{b}, qa_{b}, qa1_{b}, qa2_{b})",
+            )
+            w(i2, f"for j in range({TAB.n}):")
+            w(i2 + 1, f"k_{b}[7, j] = 0.0")
             w(i2, f"acc_{b} = True")
         w(i2, f"while not acc_{b} and not bail_{b} and n_steps < max_steps:")
         i3 = i2 + 1
@@ -3148,11 +3222,14 @@ def _emit_kernel(
         i3 = i2 + 1
         w(
             i3,
-            f"t1_{b} = t1n_{b}"
-            if TAB is not None and TAB.block == b
-            else f"t1_{b} = t0_{b} + h_{b}",
+            f"t1_{b} = t1n_{b}" if LOOK == b else f"t1_{b} = t0_{b} + h_{b}",
         )
-        by_mode(b, i3, lambda kind, ind: node_upstream(b, kind, ind))
+        if LOOK == b:
+            # the node's rate and curvature came from the table with its state
+            w(i3, f"for j in range({bp.n}):")
+            w(i3 + 1, f"erry_{b}[j] = 0.0")
+        else:
+            by_mode(b, i3, lambda kind, ind: node_upstream(b, kind, ind))
         w(i3, f"nt_{b}[nn_{b}] = t1_{b}")
         w(i3, f"for j in range({bp.size}):")
         w(i3 + 1, f"ny_{b}[nn_{b}, j] = th1_{b}[j]")
@@ -3161,10 +3238,11 @@ def _emit_kernel(
         w(i3, f"for j in range({bp.n}):")
         w(i3 + 1, f"nerr_{b}[nn_{b}, j] = erry_{b}[j]")
         if not bp.identity:
-            w(
-                i3,
-                f"outputs_primal_{b}(th1_{b}, g1_{b}, s21_{b}, t1_{b}, p_local, qa_{b}, qa1_{b}, qa2_{b}, zero)",
-            )
+            if LOOK != b:
+                w(
+                    i3,
+                    f"outputs_primal_{b}(th1_{b}, g1_{b}, s21_{b}, t1_{b}, p_local, qa_{b}, qa1_{b}, qa2_{b}, zero)",
+                )
             if bp.ns > 0:
                 w(
                     i3,
@@ -3198,10 +3276,14 @@ def _emit_kernel(
             for e in range(len(bp.reads)):
                 w(i3, f"for c in range({n_params}, {P}):")
                 w(i3 + 1, f"pbuf[c] += pseed_{b}[{e}, c]")
-            w(
-                i3,
-                f"outputs_error_{b}(th1_{b}, t1_{b}, p_local, erry_{b}, pbuf, qb_{b}, zero)",
-            )
+            if LOOK == b:
+                w(i3, f"for j in range({bp.m}):")
+                w(i3 + 1, f"qb_{b}[j] = 0.0")
+            else:
+                w(
+                    i3,
+                    f"outputs_error_{b}(th1_{b}, t1_{b}, p_local, erry_{b}, pbuf, qb_{b}, zero)",
+                )
             w(i3, f"for j in range({bp.mq}):")
             w(i3 + 1, f"nQ_{b}[nn_{b}, j] = qa_{b}[j]")
             w(i3 + 1, f"nQ1_{b}[nn_{b}, j] = qa1_{b}[j]")
@@ -3226,12 +3308,50 @@ def _emit_kernel(
     )
     w(1, "while True:")
     w(2, "running = save_idx < n_save and t < tf and n_steps < max_steps")
+    if TAB is not None:
+        b0 = TAB.block
+        w(
+            2,
+            "# how many nodes the launch that steps the block has written, and how far they reach",
+        )
+        w(2, f"nfv_{b0} = int(cuda.atomic.add(counts, gi_{b0}, 0))")
+        w(
+            2,
+            f"while nfv_{b0} == 0:  # the launch that steps the block has not opened the table yet",
+        )
+        w(3, f"nfv_{b0} = int(cuda.atomic.add(counts, gi_{b0}, 0))")
+        w(
+            2,
+            f"front_{b0} = cuda.atomic.add(table, (gi_{b0}, (nfv_{b0} - 1) * {RW}), 0.0)",
+        )
+        w(2, "if running:")
+        w(
+            3,
+            "# It takes its whole step: it waits until that launch has come as far as the node this",
+        )
+        w(
+            3,
+            "# lane will take, a little past the step's end. Then no time it reads depends on how far",
+        )
+        w(3, "# the other launch happened to be, and two runs give the same numbers.")
+        w(3, f"want = t + 1.002 * dt_{s}")
+        w(3, "if want > tf:")
+        w(4, "want = tf")
+        w(3, f"while front_{b0} < want:")
+        w(4, f"nfv_{b0} = int(cuda.atomic.add(counts, gi_{b0}, 0))")
+        w(
+            4,
+            f"front_{b0} = cuda.atomic.add(table, (gi_{b0}, (nfv_{b0} - 1) * {RW}), 0.0)",
+        )
     w(2, "if not cuda.any_sync(lane_mask, running):")
     w(3, "break")
     for u in S.reads:
         advance(u, f"t + dt_{s}", "running", 2)
     sm = methods[s]
     ready = " and ".join(["running"] + [f"nn_{u} >= 2" for u in S.reads])
+    if TAB is not None:
+        # with no node past its time the lane cannot step
+        ready += f" and nt_{TAB.block}[nn_{TAB.block} - 1] > t"
     w(2, f"srdy = {ready}")
     if sm.kind == "auto":
         auto_vote(s, "srdy", 2)
@@ -3453,10 +3573,18 @@ def _emit_kernel(
             continue
         b = bp.b
         w(4, f"# {block_name(b)}: its dense output, state and sensitivities")
-        w(
-            4,
-            f"dense_y_{b}(nt_{b}, ny_{b}, ng_{b}, ns2_{b}, ns2_{b}, nn_{b}, times[save_idx], ya_{b}, ga_{b}, s2a_{b})",
-        )
+        if LOOK == b:
+            # a save reads the table itself: the lane's own nodes are a step apart
+            bracket(b, f"js_{b}", "times[save_idx]", 4)
+            w(
+                4,
+                f"dense_y_{b}(st_{b}, sY_{b}, sG_{b}, sS_{b}, sS_{b}, 2, times[save_idx], ya_{b}, ga_{b}, s2a_{b})",
+            )
+        else:
+            w(
+                4,
+                f"dense_y_{b}(nt_{b}, ny_{b}, ng_{b}, ns2_{b}, ns2_{b}, nn_{b}, times[save_idx], ya_{b}, ga_{b}, s2a_{b})",
+            )
         emit_block_save(w, plan, bp, f"ya_{b}", 4, SAVE_HISTORY, HAS_HOOK)
     if HAS_HOOK:
         w(4, "save_hook(save_idx, y_save, times[save_idx], p_local, hook_out[i])")
@@ -3645,10 +3773,6 @@ def make_hierarchy_kernel(
     tab = options.tabulated
     if tab is not None:
         _check_tabulated(plan, tab, methods, spec)
-        namespace[f"NODE_T_{tab.block}"] = np.asarray(tab.nodes, dtype=np.float32)
-        namespace["SIDE_FILL"] = SIDE_FILL
-        head, _, body = source.partition("\n")
-        source = f"{head}\n    node_t_{tab.block} = cuda.const.array_like(NODE_T_{tab.block})\n{body}"
     source = _const_reads(
         source,
         [f"idx_{b}" for b in range(len(plan.blocks))]

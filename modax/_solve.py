@@ -164,8 +164,9 @@ def solve(
             built it, so a later process loads it.
         shared: A block of the hierarchy that groups of trajectories have in
             common (:class:`SharedBlock`). It integrates once per group, in a
-            launch of its own, and every trajectory reads the result. A solve
-            with one is not differentiable.
+            launch of its own beside this one, and every trajectory reads the
+            result. A solve with one has one save grid for the ensemble and
+            is not differentiable.
 
     Returns:
         The integration history, ``(N, n_save, n_vars)``. With
@@ -215,8 +216,8 @@ def solve(
     if shared is not None:
         if not isinstance(system, Hierarchy) or isinstance(system, SplitHierarchy):
             raise ValueError("shared names a block of a Hierarchy")
-        tabulated, table, filling = _solve_shared(
-            system, shared, y0, params, method, settings
+        tabulated, group_column, filling = _solve_shared(
+            system, shared, y0, t_span, params, method, settings
         )
         options = replace(options, tabulated=tabulated)
 
@@ -268,15 +269,15 @@ def solve(
 
     leaves = param_leaves(params)
     if shared is not None:
-        # the node table rides behind every trajectory's own parameters
-        n = table.shape[0]
+        # a trajectory's group, its row of the block's table, rides behind its own parameters
+        n = group_column.shape[0]
         leaves = [
             jnp.concatenate(
                 [
                     jnp.broadcast_to(jnp.atleast_2d(leaf), (n, leaf.shape[-1]))
                     for leaf in leaves
                 ]
-                + [table],
+                + [group_column],
                 axis=1,
             )
         ]
@@ -301,45 +302,142 @@ class SharedBlock:
     A block that reads no other block and whose parameters and initial state
     are the same across a group has the same trajectory in every member.
     :func:`solve` integrates it for one member of each group, in a launch of
-    its own that saves the state at ``nodes``, and the hierarchy's kernel
-    reads those states where it would have stepped the block. Between nodes
-    the blocks reading it see the quintic the hierarchy builds from the
-    node's state, as between its own steps. The nodes replace the block's
-    adaptive steps, so their spacing sets the accuracy of what is read.
+    its own on a second CUDA stream, beside the hierarchy's launch. That
+    launch writes a node after every step it accepts: the time, the state,
+    its rates and their time derivative, and the block's published quantities
+    with two time derivatives. A trajectory of the hierarchy steps no shared
+    block. Where its own step ends it reads the quintic through the two nodes
+    around that time, waiting for them if the other launch has not come that
+    far, and it does no work of its own at a node.
+
+    The nodes are the block's own steps, so they lie where its equations
+    change quickly, whatever the model. Nothing of the hierarchy steers them:
+    ``max_relative_step`` and ``tolerance_scale`` are the handles on how
+    finely the block is resolved for its readers. Results do not depend on
+    how the two launches interleave.
+
+    A solve with a shared block has one save grid for the ensemble and is not
+    differentiable.
 
     Args:
-        block: The shared block, one of the hierarchy's that reads nothing.
-        nodes: Increasing node times, from the trajectories' start to their
-            end. Every trajectory runs over that same span.
+        block: The shared block, one of the hierarchy's that reads nothing
+            and publishes quantities through ``outputs``.
         group: ``(N,)`` integers, static: trajectories with the same value
             share the block's parameters and initial state.
-        overlap: Launch the block's own solve on a second CUDA stream and
-            the hierarchy at once beside it. A trajectory then waits for each
-            node until the block's solve has written it.
+        capacity: The most nodes a group's row of the table holds. A solve
+            that needs more ends in values that are not numbers.
+        max_relative_step: A cap on a step of the block's solve, as a share
+            of ``|t|``. 0 leaves its steps to its error control alone.
+        tolerance_scale: A factor on the tolerances of the block's solve.
     """
 
     block: Block
-    nodes: Any
     group: Any
-    overlap: bool = False
+    capacity: int = 8192
+    max_relative_step: float = 0.0
+    tolerance_scale: float = 1.0
+
+
+@functools.cache
+def _node_hook(block: Block, n_params: int):
+    """A save hook giving a node of ``block`` as the hierarchy's kernel reads it.
+
+    The time, the state, its rates ``g``, their time derivative ``D f[(g,
+    1)]``, and the published quantities with their first and second time
+    derivatives, as the hierarchy kernel's own node work computes them after
+    a step of a block it integrates itself.
+    """
+    from numba_cuda_mlir import cuda
+
+    from modax._codegen import compile_device_source
+    from modax._numba_common import as_cuda_device
+    from modax._sensitivity import (
+        make_quantity_second_tangent,
+        make_quantity_tangent,
+        make_tangent,
+    )
+
+    n, m = int(block.n), int(block.n_outputs or 0)
+    rhs, outputs = as_cuda_device(block.rhs), as_cuda_device(block.outputs)
+    names = (
+        ["t"]
+        + [f"y[{j}]" for j in range(n)]
+        + [f"g[{j}]" for j in range(n)]
+        + [f"s2[{j}]" for j in range(n)]
+        + [f"q[{j}]" for j in range(m)]
+        + [f"q1[{j}]" for j in range(m)]
+        + [f"q2[{j}]" for j in range(m)]
+    )
+    lines = [
+        "def node_data(y_in, t, p_in):",
+        f"    y = cuda.local.array({n}, real)",
+        f"    p = cuda.local.array({n_params}, real)",
+        f"    zero = cuda.local.array({n_params}, real)",
+        f"    g = cuda.local.array({n}, real)",
+        f"    s2 = cuda.local.array({n}, real)",
+        f"    q = cuda.local.array({m}, real)",
+        f"    q1 = cuda.local.array({m}, real)",
+        f"    q2 = cuda.local.array({m}, real)",
+        f"    for j in range({n}):",
+        "        y[j] = y_in[j]",
+        f"    for c in range({n_params}):",
+        "        p[c] = p_in[c]",
+        "        zero[c] = 0.0",
+        "    rates = rhs(y, t, p)",
+        f"    for j in range({n}):",
+        "        g[j] = rates[j]",
+        "    tangent(s2, y, t, p, g, 1.0, zero)",
+        "    values = outputs(y, t, p)",
+        f"    for j in range({m}):",
+        "        q[j] = values[j]",
+        "    out_tangent(q1, y, t, p, g, 1.0, zero)",
+        "    out_second(q2, y, t, p, g, 1.0, zero, g, 1.0, zero, s2, 0.0, zero)",
+        "    return (" + ", ".join(names) + ",)",
+    ]
+    namespace = dict(
+        cuda=cuda,
+        real=numba_types.float32,
+        rhs=rhs,
+        outputs=outputs,
+        tangent=make_tangent(rhs, n, n_params),
+        out_tangent=make_quantity_tangent(outputs, m, n, n_params),
+        out_second=make_quantity_second_tangent(outputs, m, n, n_params),
+    )
+    return compile_device_source("node_data", lines, namespace)
 
 
 def _solve_shared(
     hierarchy: Hierarchy,
     shared: SharedBlock,
     y0,
+    t_span,
     params,
     method,
     settings: SolveSettings,
 ):
-    """Integrate the shared block once per group: its place in the kernel and every trajectory's table row."""
+    """Launch the shared block's solve: its place in the kernel, every trajectory's group column, and the table.
+
+    The table comes as ``(rows, held, counts)``: the launch's raw hook rows,
+    which no operation may touch before the hierarchy's kernel has read them
+    (anything queued on the caller's stream would run while the side stream
+    still writes them), the buffers that launch still reads and writes, and
+    its count of nodes per group.
+    """
     if shared.block not in hierarchy.blocks:
         raise ValueError("the shared block is not one of the hierarchy's")
     b = hierarchy.blocks.index(shared.block)
     block, offset = shared.block, hierarchy.offsets[b]
     if block.reads:
         raise ValueError("a shared block reads no other block")
-    nodes = np.asarray(shared.nodes, dtype=np.float32)
+    if block.outputs is None:
+        raise NotImplementedError(
+            "a shared block publishes through an outputs function"
+        )
+    span = jnp.asarray(t_span)
+    if span.ndim != 1:
+        raise ValueError(
+            "a solve with a shared block has one save grid for the ensemble"
+        )
     group = np.asarray(shared.group)
     _, leaders, inverse = np.unique(group, return_index=True, return_inverse=True)
     y0_all, params_all, n, _ = normalize_y0_params(y0, as_param_row(params))
@@ -351,40 +449,35 @@ def _solve_shared(
     if weights is not None:
         weights = np.asarray(weights)[..., offset : offset + block.n]
         weights = weights[leaders] if weights.ndim == 2 else weights
-    tabulated = Tabulated(
-        b, block.n, tuple(float(t) for t in nodes), overlap=bool(shared.overlap)
-    )
-    block_settings = replace(settings, error_weights=weights)
-    if shared.overlap:
-        # The raw launch: its history must reach the hierarchy's kernel untouched, since any
-        # operation on it would run before the side stream has written it.
-        held: list = []
-        filling, _, _ = _run(
-            block.rhs,
-            y0_all[leaders, offset : offset + block.n],
-            jnp.asarray(nodes),
-            params_all[leaders],
-            options=KernelOptions(method=block.method or method, side_stream=True),
-            settings=block_settings,
-            return_stats=False,
-            held=held,
-        )
-        column = jnp.asarray(inverse.astype(np.float32))[:, None]
-        return tabulated, column.astype(params_all.dtype), (filling, held)
-    history: Any = solve(
+    scale = float(shared.tolerance_scale)
+    held: list = []
+    _run(
         block.rhs,
         y0_all[leaders, offset : offset + block.n],
-        jnp.asarray(nodes),
+        jnp.stack([span[0], span[-1]]),
         params_all[leaders],
-        method=block.method or method,
-        rtol=settings.rtol,
-        atol=settings.atol,
-        first_step=settings.first_step,
-        max_steps=settings.max_steps,
-        error_weights=weights,
-    )  # (groups, n_nodes, block.n)
-    table = history[:, 1:, :].reshape(len(leaders), -1).astype(params_all.dtype)
-    return tabulated, table[inverse], None
+        options=KernelOptions(
+            method=block.method or method,
+            side_stream=True,
+            save_hook=_node_hook(block, int(params_all.shape[1])),
+            save_history=False,
+            save_steps=int(shared.capacity),
+            max_relative_step=float(shared.max_relative_step),
+        ),
+        settings=replace(
+            settings,
+            error_weights=weights,
+            rtol=settings.rtol * scale,
+            atol=settings.atol * scale,
+        ),
+        return_stats=False,
+        held=held,
+    )
+    tabulated = Tabulated(b, block.n, int(block.n_outputs or 0))
+    column = jnp.asarray(inverse.astype(np.float32))[:, None]
+    # held ends with (accepted, rejected, loop, hist, hook rows): the rows are the table, and the
+    # accepted counter is the count of nodes written
+    return tabulated, column.astype(params_all.dtype), (held[-1], held, held[-5])
 
 
 def _system(
@@ -462,11 +555,12 @@ def _run(
     """
     inputs = prepare_inputs(y0, t_span, params, settings, options.spec)
     if options.tabulated is not None:
-        filling, inputs_of_it = (None, ()) if table is None else table
+        filling, inputs_of_it, counts = table
         inputs = replace(
             inputs,
             table_columns=options.tabulated.columns,
             table=filling,
+            table_counts=counts,
             held=tuple(inputs_of_it),
         )
     if held is not None:
@@ -484,7 +578,7 @@ def _run(
             save_hook=quantity_hook(
                 options.save_hook, n_out, inputs.n_vars, n_params, spec
             ),
-            hook_size=n_out * n_dirs * inputs.n_save,
+            hook_size=n_out * n_dirs * (options.save_steps or inputs.n_save),
         )
     launch = _make_jax_launch(system, inputs.n, inputs.n_vars, inputs.n_params, options)
     # No global scratch: every kernel keeps a trajectory's working set in
@@ -498,9 +592,11 @@ def _run(
     )
     if held is not None:
         # its outputs too: nothing else may be given their buffers while the kernel writes them
-        held.extend((accepted, rejected, loop_steps, hook_out))
+        held.extend((accepted, rejected, loop_steps, hist, hook_out))
     quantities = (
-        None if n_out == 0 else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
+        None
+        if n_out == 0 or options.save_steps  # step nodes are read from the raw rows
+        else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
     )
     stats = SolverStats(
         accepted_steps=accepted, rejected_steps=rejected, loop_steps=loop_steps
@@ -524,22 +620,21 @@ def _make_jax_launch(
     else:
         kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
     argtypes = SOLVER_ARGTYPES
-    if options.tabulated is not None and options.tabulated.overlap:
-        # the table that is still filling, as reals and as integers, after the weights
+    if options.tabulated is not None:
+        # the table another launch is writing and its counts of nodes, after the weights
         argtypes = (
             argtypes[:9]
-            + (numba_types.float32[:, :, ::1], numba_types.int32[:, :, ::1])
+            + (numba_types.float32[:, ::1], numba_types.int32[::1])
             + argtypes[9:]
         )
     return make_launch(
         kernel,
         argtypes,
         side=options.side_stream,
+        # the counter of nodes a side launch counts in through atomics starts at zero
+        zero_ret=1 if options.save_steps else -1,
         grid=(n + tpb - 1) // tpb,
         block=(tpb, 1, 1),
-        shared_mem=int(
-            __import__("os").environ.get("MODAX_SHARED_MEM", "0")
-        ),  # experiment: caps the blocks resident on an SM
     )
 
 

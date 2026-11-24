@@ -11,7 +11,12 @@ import jax.numpy as jnp
 from jax.custom_batching import custom_vmap
 from jax.typing import ArrayLike
 
-from modax._jax_numba_custom_call import CudaLaunch, ffi_abi_call
+from modax._jax_numba_custom_call import (
+    ABI_ARRAY,
+    ABI_HELD,
+    CudaLaunch,
+    ffi_abi_call,
+)
 from modax._numba_common import (
     SOLVER_INPUT_KINDS,
     SolveSettings,
@@ -88,11 +93,13 @@ class EnsembleInputs:
     n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
-    # trailing parameter columns that hold a shared block's node table
+    # With a shared block: the trailing parameter columns that are not parameters (a
+    # trajectory's group), the table of the block's nodes that another launch is writing, that
+    # launch's count of nodes per group, and the buffers it still reads and writes, which this
+    # launch holds so that nothing else is given them meanwhile.
     table_columns: int = 0
-    # the node table as an array of its own, read while another launch fills it
     table: jax.Array | None = None
-    # the inputs of the launch that fills it: held, so that nothing reuses their buffers meanwhile
+    table_counts: jax.Array | None = None
     held: tuple[jax.Array, ...] = ()
 
     @property
@@ -109,15 +116,14 @@ class EnsembleInputs:
 
     @property
     def arrays(self) -> tuple[jax.Array, ...]:
-        if self.table is not None:
-            # twice: as reals, and as the integers an atomic read polls
+        if self.table is not None and self.table_counts is not None:
             return (
                 self.y0,
                 self.times,
                 self.params,
                 self.weights,
                 self.table,
-                self.table,
+                self.table_counts,
                 *self.held,
             )
         return self.y0, self.times, self.params, self.weights
@@ -210,8 +216,13 @@ def ensemble_ffi_call(
         launch,
         inputs.arrays,
         output_specs,
+        # the table and its counts are arrays the kernel takes, the held buffers are not
         input_kinds=SOLVER_INPUT_KINDS
-        + ((0, 0) + (3,) * len(inputs.held) if inputs.table is not None else ()),
+        + (
+            (ABI_ARRAY, ABI_ARRAY) + (ABI_HELD,) * len(inputs.held)
+            if inputs.table is not None
+            else ()
+        ),
         scalar_f64_values=(float(settings.dt0), settings.rtol, settings.atol),
         scalar_i32_values=(settings.max_steps, inputs.time_rows),
     )

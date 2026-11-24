@@ -42,13 +42,10 @@ class CudaLaunch:
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
     shared_mem: int = 0
-    # Launch on a side stream, beside what follows on the caller's, with the first output
-    # prefilled with SIDE_FILL: a later kernel may poll that output while this one writes it.
+    # Launch on a side stream, beside what follows on the caller's: a later kernel may read
+    # this one's outputs while it writes them.
     side: bool = False
-
-
-SIDE_FILL = int(np.array(-np.inf, dtype=np.float32).view(np.int32))
-"""The bits of an element a side launch has not written yet."""
+    zero_ret: int = -1  # an output to zero before the launch, or none
 
 
 def _as_3d(value: int | Sequence[int]) -> tuple[int, int, int]:
@@ -86,8 +83,8 @@ using CuLaunchKernel = int (*)(void*, unsigned int, unsigned int, unsigned int,
                                unsigned int, void*, void**, void**);
 
 // A launch on the side stream: the kernel runs beside what the caller's stream
-// does next, and its first output starts out holding ``fill_bits`` in every
-// element, for a reader that polls it.
+// does next. A later kernel on the caller's stream may read its outputs while
+// it writes them.
 using CuStreamSynchronize = int (*)(void*);
 using CuStreamCreate = int (*)(void**, unsigned int);
 using CuMemsetD32 = int (*)(unsigned long long, unsigned int, size_t);
@@ -179,7 +176,7 @@ static ffi::Error AddBufferParam(ffi::AnyBuffer buf, int64_t kind,
 static ffi::Error LaunchNumbaCudaAbi(
     void* stream, int64_t function, int64_t grid_x, int64_t grid_y,
     int64_t grid_z, int64_t block_x, int64_t block_y, int64_t block_z,
-    int64_t shared_mem, int64_t side, int64_t fill_bits,
+    int64_t shared_mem, int64_t side, int64_t zero_ret,
     ffi::Span<const int64_t> arg_kinds,
     ffi::Span<const double> scalar_f64_values,
     ffi::Span<const int32_t> scalar_i32_values,
@@ -236,22 +233,28 @@ static ffi::Error LaunchNumbaCudaAbi(
                       "kernel ABI kinds did not consume all buffers");
   }
 
+  if (zero_ret >= 0) {
+    // an output the kernel's threads count in through atomics: zero before any of them runs
+    SideApi& api = LoadSideApi();
+    if (api.memset32 == nullptr || static_cast<size_t>(zero_ret) >= rets.size()) {
+      return ffi::Error(ffi::ErrorCode::kInternal, "no output to zero");
+    }
+    auto buf = rets.get<ffi::AnyBuffer>(static_cast<size_t>(zero_ret));
+    if (!buf.has_value()) return buf.error();
+    size_t count = 1;
+    for (int64_t d : buf.value()->dimensions()) count *= static_cast<size_t>(d);
+    if (api.memset32(reinterpret_cast<unsigned long long>(buf.value()->untyped_data()), 0u, count) != 0) {
+      return ffi::Error(ffi::ErrorCode::kInternal, "cuMemsetD32 failed");
+    }
+  }
   if (side != 0) {
     SideApi& api = LoadSideApi();
-    if (api.stream == nullptr || api.synchronize == nullptr || api.memset32 == nullptr || rets.size() == 0) {
+    if (api.stream == nullptr || api.synchronize == nullptr) {
       return ffi::Error(ffi::ErrorCode::kInternal, "no side stream for the launch");
     }
     // the inputs come from work queued on the caller's stream
     if (api.synchronize(stream) != 0) {
       return ffi::Error(ffi::ErrorCode::kInternal, "cuStreamSynchronize failed");
-    }
-    auto first = rets.get<ffi::AnyBuffer>(0);
-    if (!first.has_value()) return first.error();
-    size_t count = 1;
-    for (int64_t d : first.value()->dimensions()) count *= static_cast<size_t>(d);
-    if (api.memset32(reinterpret_cast<unsigned long long>(first.value()->untyped_data()),
-                     static_cast<unsigned int>(fill_bits), count) != 0) {
-      return ffi::Error(ffi::ErrorCode::kInternal, "cuMemsetD32 failed");
     }
     stream = api.stream;
   }
@@ -285,7 +288,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("block_z")
         .Attr<int64_t>("shared_mem")
         .Attr<int64_t>("side")
-        .Attr<int64_t>("fill_bits")
+        .Attr<int64_t>("zero_ret")
         .Attr<ffi::Span<const int64_t>>("arg_kinds")
         .Attr<ffi::Span<const double>>("scalar_f64_values")
         .Attr<ffi::Span<const int32_t>>("scalar_i32_values")
@@ -439,6 +442,7 @@ def make_launch(
     block: int | Sequence[int],
     shared_mem: int = 0,
     side: bool = False,
+    zero_ret: int = -1,
 ) -> CudaLaunch:
     """Compile ``kernel`` for ``argtypes`` and bundle it with its launch geometry.
 
@@ -456,6 +460,7 @@ def make_launch(
         block=_as_3d(block),
         shared_mem=int(shared_mem),
         side=bool(side),
+        zero_ret=int(zero_ret),
     )
 
 
@@ -491,7 +496,7 @@ def ffi_abi_call(
         "block_z": np.int64(launch.block[2]),
         "shared_mem": np.int64(launch.shared_mem),
         "side": np.int64(launch.side),
-        "fill_bits": np.int64(SIDE_FILL & 0xFFFFFFFF),
+        "zero_ret": np.int64(launch.zero_ret),
         "arg_kinds": np.asarray(
             tuple(input_kinds) + (ABI_ARRAY,) * len(output_specs), dtype=np.int64
         ),
