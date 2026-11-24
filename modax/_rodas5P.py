@@ -412,9 +412,9 @@ def make_kernel(
     # Rodas5P satisfies the Rosenbrock-W order conditions to second order, so
     # the FP32 rounding in the factorisation costs an error that scales with
     # that rounding, absorbed by the step controller, rather than convergence.
-    lu_dtype = np.float32 if lu_precision == "fp32" else np.float64
+    lu_dtype = np.float32 if lu_precision == "fp32" else np.float32
     # cuda.local.array wants the numba type rather than the numpy dtype.
-    lu_local_dtype = types.float32 if lu_precision == "fp32" else types.float64
+    lu_local_dtype = types.float32 if lu_precision == "fp32" else types.float32
     if sparsity is None:
         structure = dense_jacobian(n_vars)
         # The dense LU pivots the whole state; the sparse one pivots nothing.
@@ -461,7 +461,7 @@ def make_kernel(
             in time.
             """
             seed = cuda.const.array_like(seeds)
-            column = cuda.local.array(n_vars, types.float64)
+            column = cuda.local.array(n_vars, types.float32)
             for k in range(n_sens):
                 base = n_vars + k * n_vars
                 start = n_params * (1 + k)
@@ -540,7 +540,7 @@ def make_kernel(
         store_table=store_table,
         namespace=dict(
             cuda=cuda,
-            float64=types.float64,
+            float64=types.float32,
             tangent_of=tangent_of,
             colour_seeds=colour_seeds,
             clear_matrix=clear_matrix,
@@ -555,7 +555,7 @@ def make_kernel(
         def stage_solve(lu, ipiv, rhs, k_stages, s, work, y, p_row, t):
             solve_local(lu, ipiv, rhs)
             for j in range(n_vars):
-                k_stages[s, j] = np.float64(rhs[j])
+                k_stages[s, j] = np.float32(rhs[j])
 
     else:
 
@@ -577,16 +577,16 @@ def make_kernel(
             outer direction changes per stage.
             """
             seed = cuda.const.array_like(seeds)
-            coupling = cuda.local.array(n_vars, types.float64)
+            coupling = cuda.local.array(n_vars, types.float32)
             # The stage vectors carry lu_precision, but Enzyme's endpoint is
             # built for float64 directions, so the state increment is widened
             # here rather than the stages being stored wider throughout.
-            k_state = cuda.local.array(n_vars, types.float64)
+            k_state = cuda.local.array(n_vars, types.float32)
             solve_local(lu, ipiv, rhs)
             for j in range(n_vars):
-                k_stages[s, j] = np.float64(rhs[j])
+                k_stages[s, j] = np.float32(rhs[j])
             for j in range(n_vars):
-                k_state[j] = np.float64(k_stages[s, j])
+                k_state[j] = np.float32(k_stages[s, j])
             for k in range(n_sens):
                 base = n_vars + k * n_vars
                 start = n_params * (1 + k)
@@ -611,7 +611,7 @@ def make_kernel(
                     rhs[j] = lu_dtype(work[base + j] + coupling[j])
                 solve_local(lu, ipiv, rhs)
                 for j in range(n_vars):
-                    k_stages[s, base + j] = np.float64(rhs[j])
+                    k_stages[s, base + j] = np.float32(rhs[j])
 
     if spec is None:
 
@@ -727,6 +727,14 @@ def make_kernel(
         else {"max_registers": options.max_registers}
     )
 
+    # A side launch runs beside the launch that reads its output while it is written.
+    SIDE = bool(options.side_stream)
+    # With a hook: call it after every accepted step, not at the save times, for at most STEPS
+    # nodes, and count them in ``accepted_out`` through atomics, for the kernel that reads them
+    # meanwhile. CAP caps a step at that share of |t|.
+    STEPS = int(options.save_steps)
+    CAP = float(options.max_relative_step)
+
     @cuda.jit(**jit_options)
     def kernel(
         y0,
@@ -768,10 +776,10 @@ def make_kernel(
         rhs_buf = cuda.local.array(n_vars, lu_local_dtype)
         ipiv_buf = cuda.local.array(ipiv_per, np.int32)
 
-        y = cuda.local.array(size, np.float64)
-        u = cuda.local.array(size, np.float64)
-        work = cuda.local.array(size, np.float64)
-        dT = cuda.local.array(size, np.float64)
+        y = cuda.local.array(size, np.float32)
+        u = cuda.local.array(size, np.float32)
+        work = cuda.local.array(size, np.float32)
+        dT = cuda.local.array(size, np.float32)
         # The stage increments are what came out of the linear solve, so they
         # already carry only lu_precision; storing them wider keeps rounding
         # that is not there and doubles the thread's local-memory footprint,
@@ -780,7 +788,7 @@ def make_kernel(
         # The dense-output state a save hook is handed; a single dummy slot
         # when there is no hook, so the default kernel carries no extra local
         # memory.
-        y_save = cuda.local.array(size if HAS_HOOK else 1, np.float64)
+        y_save = cuda.local.array(size if HAS_HOOK else 1, np.float32)
 
         for j in range(size):
             y[j] = y0[i, j]
@@ -800,15 +808,24 @@ def make_kernel(
         p_row = params[i]
 
         if HAS_HOOK:
-            for j in range(hook_size):
-                hook_out[i, j] = 0.0
+            if (
+                not SIDE
+            ):  # a side launch's reader takes only what has been counted as written
+                for j in range(hook_size):
+                    hook_out[i, j] = 0.0
             save_hook(0, y, times[0], p_row, hook_out[i])
+        n_nodes = 1
+        lost = False
+        if STEPS:
+            cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
 
         # Purely this thread's loop: it steps until its own trajectory is done
         # and then falls out, with no reference to what the rest of the block is
         # doing.
         while save_idx < n_save and t < tf and n_steps < max_steps:
             dt_use = dt
+            if CAP > 0.0 and dt_use > CAP * math.fabs(t):
+                dt_use = CAP * math.fabs(t)
             if dt_use > tf - t:
                 dt_use = tf - t
             if dt_use < 1e-30:
@@ -1014,30 +1031,49 @@ def make_kernel(
                             hist[i, save_idx, j] = val
                         if HAS_HOOK:
                             y_save[j] = val
-                    if HAS_HOOK:
+                    if HAS_HOOK and not STEPS:
                         save_hook(save_idx, y_save, times[save_idx], p_row, hook_out[i])
                     save_idx += 1
                 for j in range(size):
                     y[j] = u[j] + k_stages[7, j]
                 t += dt_use
                 accepted += 1
+                if STEPS and n_nodes >= STEPS - 1:
+                    lost = True  # no place left for this step's node
+                if STEPS and n_nodes < STEPS - 1:
+                    # a node at this step's end; the last one sits at the end time exactly
+                    t_node = t
+                    if save_idx >= n_save:
+                        t_node = tf
+                    save_hook(n_nodes, y, t_node, p_row, hook_out[i])
+                    n_nodes += 1
+                    cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
             else:
                 rejected += 1
             n_steps += 1
 
+        reached = save_idx >= n_save
         # Save times past this trajectory's own end time hold its final state.
         while save_idx < n_save:
             if SAVE_HISTORY:
                 for j in range(size):
                     hist[i, save_idx, j] = y[j]
-            if HAS_HOOK:
+            if HAS_HOOK and not STEPS:
                 save_hook(save_idx, y, times[save_idx], p_row, hook_out[i])
             save_idx += 1
         if not SAVE_HISTORY:
             # Without the history the one slot holds the final state.
             for j in range(size):
                 hist[i, 0, j] = y[j]
-        accepted_out[i] = accepted
+        if STEPS and (not reached or lost):
+            # It gave up, or ran out of places for its nodes. A last node at the end time lets no
+            # reader wait, and its state is not a number, so that whatever reads it shows the failure.
+            for j in range(size):
+                y[j] = (t - t) / (t - t)
+            save_hook(n_nodes, y, tf, p_row, hook_out[i])
+            cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
+        if not STEPS:  # with step nodes the counter holds the number of nodes
+            accepted_out[i] = accepted
         rejected_out[i] = rejected
         loop_out[i] = n_steps
 

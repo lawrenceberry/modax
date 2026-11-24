@@ -25,6 +25,38 @@ DEFAULT_TRAJECTORIES_PER_BLOCK = 32
 
 
 @dataclass(frozen=True)
+class Tabulated:
+    """A hierarchy block whose trajectory arrives as a table of its own steps (:class:`~modax.SharedBlock`).
+
+    Another launch integrates the block and writes a node after each step it
+    accepts: the time, the ``n`` states, their rates and the rates' time
+    derivative, and the block's ``quantities`` published quantities with
+    their first and second time derivatives. A count says how many nodes a
+    row of the table holds so far. A trajectory's row of the table, its
+    group, follows its parameters.
+
+    Attributes:
+        block: The block's index in :attr:`~modax.Hierarchy.blocks`.
+        n: Its number of states.
+        quantities: The number of quantities it publishes.
+    """
+
+    block: int
+    n: int
+    quantities: int
+
+    @property
+    def row(self) -> int:
+        """Numbers a node holds after its time."""
+        return 3 * self.n + 3 * self.quantities
+
+    @property
+    def columns(self) -> int:
+        """Columns behind a trajectory's parameters: its group."""
+        return 1
+
+
+@dataclass(frozen=True)
 class KernelOptions:
     """The method and the launch options of one solve.
 
@@ -49,6 +81,8 @@ class KernelOptions:
             hierarchy's upstream block that small factorises densely.
         cache: Keep the compiled kernel on disk (:mod:`modax._kernel_cache`).
         spec: The forward-sensitivity system to integrate, or ``None``.
+        tabulated: The block a hierarchy kernel reads from a table of its own
+            steps in place of stepping it (:class:`Tabulated`).
     """
 
     method: Method = Rodas5P()
@@ -61,6 +95,13 @@ class KernelOptions:
     split_max_driver: int = 16
     cache: bool = False
     spec: SensitivitySpec | None = None
+    tabulated: Tabulated | None = None
+    side_stream: bool = False  # launch beside the caller's stream (see CudaLaunch.side)
+    # Rodas5P with a hook: call the hook after every accepted step, not at the save times, for
+    # at most ``save_steps`` nodes, and count them in ``accepted_out`` through atomics, for a
+    # kernel that reads them meanwhile. ``max_relative_step`` caps a step at that share of |t|.
+    save_steps: int = 0
+    max_relative_step: float = 0.0
 
     def __post_init__(self) -> None:
         if self.trajectories_per_block < 1:

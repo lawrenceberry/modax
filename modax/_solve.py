@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import functools
 import gc
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
+from numba_cuda_mlir import types as numba_types
 
 from modax import _rodas5P, _tsit5
 from modax._hierarchy import Block, Hierarchy, as_hierarchy, make_hierarchy_kernel
@@ -17,6 +18,7 @@ from modax._jax_common import (
     ensemble_ffi_call,
     make_custom_vmap_solver,
     make_directional_solver,
+    normalize_y0_params,
     prepare_inputs,
 )
 from modax._jax_numba_custom_call import CudaLaunch, make_launch
@@ -30,8 +32,8 @@ from modax._numba_common import (
     SolverStats,
     SolveSettings,
 )
-from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
-from modax._params import Params, param_leaves, param_width
+from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions, Tabulated
+from modax._params import Params, as_param_row, param_leaves, param_width
 from modax._sensitivity import (
     DirectionalSolver,
     RawOutput,
@@ -73,6 +75,7 @@ def solve(
     trajectories_per_block: int | None = None,
     max_registers: int | None = None,
     cache: bool = False,
+    shared: SharedBlock | None = None,
 ) -> SolveOutput | HookedOutput:
     """Integrate an ensemble of ODE trajectories.
 
@@ -161,6 +164,11 @@ def solve(
         max_registers: A cap on the kernel's registers per thread.
         cache: Keep the compiled kernel on disk, keyed by everything that
             built it, so a later process loads it.
+        shared: A block of the hierarchy that groups of trajectories have in
+            common (:class:`SharedBlock`). It integrates once per group, in a
+            launch of its own beside this one, and every trajectory reads the
+            result. A solve with one has one save grid for the ensemble and
+            is not differentiable.
 
     Returns:
         The integration history, ``(N, n_save, n_vars)``. With
@@ -207,6 +215,13 @@ def solve(
         cache=bool(cache),
     )
     settings = SolveSettings(rtol, atol, first_step, max_steps, error_weights)
+    if shared is not None:
+        if not isinstance(system, Hierarchy) or isinstance(system, SplitHierarchy):
+            raise ValueError("shared names a block of a Hierarchy")
+        tabulated, group_column, filling = _solve_shared(
+            system, shared, y0, t_span, params, method, settings
+        )
+        options = replace(options, tabulated=tabulated)
 
     # The JVP rule wraps the vmap-aware solvers rather than the other way
     # round: custom_vmap's own JVP path instantiates symbolic zeros, which is
@@ -218,6 +233,7 @@ def solve(
             options=options,
             settings=settings,
             return_stats=return_stats,
+            table=filling if shared is not None else None,
         )
     )
 
@@ -225,6 +241,10 @@ def solve(
         # The kernel integrates a column per direction, seeded with that
         # direction's window of the parameter row.
         def run_for(n_dirs: int, copies: int = 1):
+            if shared is not None:
+                raise NotImplementedError(
+                    "a solve with a shared block is not differentiable"
+                )
             # ``copies`` repeats every trajectory, and so its error weights.
             weights = settings.error_weights
             if copies > 1 and weights is not None and np.ndim(weights) == 2:
@@ -250,6 +270,19 @@ def solve(
         )
 
     leaves = param_leaves(params)
+    if shared is not None:
+        # a trajectory's group, its row of the block's table, rides behind its own parameters
+        n = group_column.shape[0]
+        leaves = [
+            jnp.concatenate(
+                [
+                    jnp.broadcast_to(jnp.atleast_2d(leaf), (n, leaf.shape[-1]))
+                    for leaf in leaves
+                ]
+                + [group_column],
+                axis=1,
+            )
+        ]
     hist, quantities, stats = make_sensitivity_solver(
         primal_solver,
         directional,
@@ -262,6 +295,191 @@ def solve(
     if return_stats:
         out += (stats,)
     return cast(Any, out[0] if len(out) == 1 else out)
+
+
+@dataclass(frozen=True, eq=False)
+class SharedBlock:
+    """A hierarchy block that groups of trajectories share, to integrate once per group.
+
+    A block that reads no other block and whose parameters and initial state
+    are the same across a group has the same trajectory in every member.
+    :func:`solve` integrates it for one member of each group, in a launch of
+    its own on a second CUDA stream, beside the hierarchy's launch. That
+    launch writes a node after every step it accepts: the time, the state,
+    its rates and their time derivative, and the block's published quantities
+    with two time derivatives. A trajectory of the hierarchy steps no shared
+    block. Where its own step ends it reads the quintic through the two nodes
+    around that time, waiting for them if the other launch has not come that
+    far, and it does no work of its own at a node.
+
+    The nodes are the block's own steps, so they lie where its equations
+    change quickly, whatever the model. Nothing of the hierarchy steers them:
+    ``max_relative_step`` and ``tolerance_scale`` are the handles on how
+    finely the block is resolved for its readers. Results do not depend on
+    how the two launches interleave.
+
+    A solve with a shared block has one save grid for the ensemble and is not
+    differentiable.
+
+    Args:
+        block: The shared block, one of the hierarchy's that reads nothing
+            and publishes quantities through ``outputs``.
+        group: ``(N,)`` integers, static: trajectories with the same value
+            share the block's parameters and initial state.
+        capacity: The most nodes a group's row of the table holds. A solve
+            that needs more ends in values that are not numbers.
+        max_relative_step: A cap on a step of the block's solve, as a share
+            of ``|t|``. 0 leaves its steps to its error control alone.
+        tolerance_scale: A factor on the tolerances of the block's solve.
+    """
+
+    block: Block
+    group: Any
+    capacity: int = 8192
+    max_relative_step: float = 0.0
+    tolerance_scale: float = 1.0
+
+
+@functools.cache
+def _node_hook(block: Block, n_params: int):
+    """A save hook giving a node of ``block`` as the hierarchy's kernel reads it.
+
+    The time, the state, its rates ``g``, their time derivative ``D f[(g,
+    1)]``, and the published quantities with their first and second time
+    derivatives, as the hierarchy kernel's own node work computes them after
+    a step of a block it integrates itself.
+    """
+    from numba_cuda_mlir import cuda
+
+    from modax._codegen import compile_device_source
+    from modax._numba_common import as_cuda_device
+    from modax._sensitivity import (
+        make_quantity_second_tangent,
+        make_quantity_tangent,
+        make_tangent,
+    )
+
+    n, m = int(block.n), int(block.n_outputs or 0)
+    rhs, outputs = as_cuda_device(block.rhs), as_cuda_device(block.outputs)
+    names = (
+        ["t"]
+        + [f"y[{j}]" for j in range(n)]
+        + [f"g[{j}]" for j in range(n)]
+        + [f"s2[{j}]" for j in range(n)]
+        + [f"q[{j}]" for j in range(m)]
+        + [f"q1[{j}]" for j in range(m)]
+        + [f"q2[{j}]" for j in range(m)]
+    )
+    lines = [
+        "def node_data(y_in, t, p_in):",
+        f"    y = cuda.local.array({n}, real)",
+        f"    p = cuda.local.array({n_params}, real)",
+        f"    zero = cuda.local.array({n_params}, real)",
+        f"    g = cuda.local.array({n}, real)",
+        f"    s2 = cuda.local.array({n}, real)",
+        f"    q = cuda.local.array({m}, real)",
+        f"    q1 = cuda.local.array({m}, real)",
+        f"    q2 = cuda.local.array({m}, real)",
+        f"    for j in range({n}):",
+        "        y[j] = y_in[j]",
+        f"    for c in range({n_params}):",
+        "        p[c] = p_in[c]",
+        "        zero[c] = 0.0",
+        "    rates = rhs(y, t, p)",
+        f"    for j in range({n}):",
+        "        g[j] = rates[j]",
+        "    tangent(s2, y, t, p, g, 1.0, zero)",
+        "    values = outputs(y, t, p)",
+        f"    for j in range({m}):",
+        "        q[j] = values[j]",
+        "    out_tangent(q1, y, t, p, g, 1.0, zero)",
+        "    out_second(q2, y, t, p, g, 1.0, zero, g, 1.0, zero, s2, 0.0, zero)",
+        "    return (" + ", ".join(names) + ",)",
+    ]
+    namespace = dict(
+        cuda=cuda,
+        real=numba_types.float32,
+        rhs=rhs,
+        outputs=outputs,
+        tangent=make_tangent(rhs, n, n_params),
+        out_tangent=make_quantity_tangent(outputs, m, n, n_params),
+        out_second=make_quantity_second_tangent(outputs, m, n, n_params),
+    )
+    return compile_device_source("node_data", lines, namespace)
+
+
+def _solve_shared(
+    hierarchy: Hierarchy,
+    shared: SharedBlock,
+    y0,
+    t_span,
+    params,
+    method,
+    settings: SolveSettings,
+):
+    """Launch the shared block's solve: its place in the kernel, every trajectory's group column, and the table.
+
+    The table comes as ``(rows, held, counts)``: the launch's raw hook rows,
+    which no operation may touch before the hierarchy's kernel has read them
+    (anything queued on the caller's stream would run while the side stream
+    still writes them), the buffers that launch still reads and writes, and
+    its count of nodes per group.
+    """
+    if shared.block not in hierarchy.blocks:
+        raise ValueError("the shared block is not one of the hierarchy's")
+    b = hierarchy.blocks.index(shared.block)
+    block, offset = shared.block, hierarchy.offsets[b]
+    if block.reads:
+        raise ValueError("a shared block reads no other block")
+    if block.outputs is None:
+        raise NotImplementedError(
+            "a shared block publishes through an outputs function"
+        )
+    span = jnp.asarray(t_span)
+    if span.ndim != 1:
+        raise ValueError(
+            "a solve with a shared block has one save grid for the ensemble"
+        )
+    group = np.asarray(shared.group)
+    _, leaders, inverse = np.unique(group, return_index=True, return_inverse=True)
+    y0_all, params_all, n, _ = normalize_y0_params(y0, as_param_row(params))
+    if group.shape != (n,):
+        raise ValueError(
+            f"group has shape {group.shape}, the ensemble {n} trajectories"
+        )
+    weights = settings.error_weights
+    if weights is not None:
+        weights = np.asarray(weights)[..., offset : offset + block.n]
+        weights = weights[leaders] if weights.ndim == 2 else weights
+    scale = float(shared.tolerance_scale)
+    held: list = []
+    _run(
+        block.rhs,
+        y0_all[leaders, offset : offset + block.n],
+        jnp.stack([span[0], span[-1]]),
+        params_all[leaders],
+        options=KernelOptions(
+            method=block.method or method,
+            side_stream=True,
+            save_hook=_node_hook(block, int(params_all.shape[1])),
+            save_history=False,
+            save_steps=int(shared.capacity),
+            max_relative_step=float(shared.max_relative_step),
+        ),
+        settings=replace(
+            settings,
+            error_weights=weights,
+            rtol=settings.rtol * scale,
+            atol=settings.atol * scale,
+        ),
+        return_stats=False,
+        held=held,
+    )
+    tabulated = Tabulated(b, block.n, int(block.n_outputs or 0))
+    column = jnp.asarray(inverse.astype(np.float32))[:, None]
+    # held ends with (accepted, rejected, loop, hist, hook rows): the rows are the table, and the
+    # accepted counter is the count of nodes written
+    return tabulated, column.astype(params_all.dtype), (held[-1], held, held[-5])
 
 
 def _system(
@@ -328,6 +546,8 @@ def _run(
     options: KernelOptions,
     settings: SolveSettings,
     return_stats: bool,
+    table: Any = None,
+    held: list | None = None,
 ) -> RawOutput:
     """Launch the kernel once and return its :data:`~modax._sensitivity.RawOutput`.
 
@@ -336,6 +556,17 @@ def _run(
     a hook.
     """
     inputs = prepare_inputs(y0, t_span, params, settings, options.spec)
+    if options.tabulated is not None:
+        filling, inputs_of_it, counts = table
+        inputs = replace(
+            inputs,
+            table_columns=options.tabulated.columns,
+            table=filling,
+            table_counts=counts,
+            held=tuple(inputs_of_it),
+        )
+    if held is not None:
+        held.extend(inputs.arrays)
     spec = options.spec
     n_out = n_dirs = 0
     if options.save_hook is not None:
@@ -349,7 +580,7 @@ def _run(
             save_hook=quantity_hook(
                 options.save_hook, n_out, inputs.n_vars, n_params, spec
             ),
-            hook_size=n_out * n_dirs * inputs.n_save,
+            hook_size=n_out * n_dirs * (options.save_steps or inputs.n_save),
         )
     launch = _make_jax_launch(system, inputs.n, inputs.n_vars, inputs.n_params, options)
     # No global scratch: every kernel keeps a trajectory's working set in
@@ -361,8 +592,13 @@ def _run(
         n_save_hist=inputs.n_save if options.save_history else 1,
         hook_size=max(1, options.hook_size),
     )
+    if held is not None:
+        # its outputs too: nothing else may be given their buffers while the kernel writes them
+        held.extend((accepted, rejected, loop_steps, hist, hook_out))
     quantities = (
-        None if n_out == 0 else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
+        None
+        if n_out == 0 or options.save_steps  # step nodes are read from the raw rows
+        else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
     )
     stats = SolverStats(
         accepted_steps=accepted, rejected_steps=rejected, loop_steps=loop_steps
@@ -385,8 +621,22 @@ def _make_jax_launch(
         kernel, tpb = _tsit5.make_kernel(system, n, n_vars, options)
     else:
         kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
+    argtypes = SOLVER_ARGTYPES
+    if options.tabulated is not None:
+        # the table another launch is writing and its counts of nodes, after the weights
+        argtypes = (
+            argtypes[:9]
+            + (numba_types.float32[:, ::1], numba_types.int32[::1])
+            + argtypes[9:]
+        )
     return make_launch(
-        kernel, SOLVER_ARGTYPES, grid=(n + tpb - 1) // tpb, block=(tpb, 1, 1)
+        kernel,
+        argtypes,
+        side=options.side_stream,
+        # the counter of nodes a side launch counts in through atomics starts at zero
+        zero_ret=1 if options.save_steps else -1,
+        grid=(n + tpb - 1) // tpb,
+        block=(tpb, 1, 1),
     )
 
 

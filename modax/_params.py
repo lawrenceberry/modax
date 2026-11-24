@@ -39,7 +39,7 @@ def param_leaves(params: Params) -> tuple[jax.Array, ...]:
         raise ValueError("params has no leaves; pass at least one array")
     out = []
     for leaf in leaves:
-        arr = jnp.asarray(leaf, dtype=jnp.float64)
+        arr = jnp.asarray(leaf, dtype=jnp.float32)
         if arr.ndim == 0:
             arr = arr[None]
         if arr.ndim > 2:

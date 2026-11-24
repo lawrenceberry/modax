@@ -158,10 +158,10 @@ def own_params(n_params: int, spec: SensitivitySpec | None) -> int:
 @functools.cache
 def _quantity_signature(n_outputs: int, n_vars: int, n_params: int) -> Signature:
     """The specialisation :func:`quantity_hook` differentiates its quantities in."""
-    return types.UniTuple(types.float64, n_outputs)(
-        types.UniTuple(types.float64, n_vars),
-        types.float64,
-        types.UniTuple(types.float64, n_params),
+    return types.UniTuple(types.float32, n_outputs)(
+        types.UniTuple(types.float32, n_vars),
+        types.float32,
+        types.UniTuple(types.float32, n_params),
     )
 
 
@@ -177,9 +177,9 @@ def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -
         TypeError: If the function does not return a tuple of numbers.
     """
     args = (
-        types.UniTuple(types.float64, n_vars),
-        types.float64,
-        types.UniTuple(types.float64, n_params),
+        types.UniTuple(types.float32, n_vars),
+        types.float32,
+        types.UniTuple(types.float32, n_params),
     )
     returned = as_cuda_device(quantities).compile_device(args).signature.return_type
     if not (
@@ -244,14 +244,14 @@ def make_quantity_second_tangent(
 
 
 @functools.cache
-def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.float64]:
+def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.float32]:
     """Read-only zeros, every zero direction a window into it.
 
     The zero state, time and parameter seeds of the sweeps that need one. A
     per-thread buffer could not promote to registers.
     """
     length = max(spec.n_vars, spec.n_params)
-    return np.zeros(length, dtype=np.float64)
+    return np.zeros(length, dtype=np.float32)
 
 
 @functools.cache
@@ -276,7 +276,7 @@ def make_augmented_local_writer(ode_fn: OdeFn, spec: SensitivitySpec) -> MLIRDis
         for j in range(n_vars):
             out[j] = values[j]
 
-        tangent = cuda.local.array(n_vars, types.float64)
+        tangent = cuda.local.array(n_vars, types.float32)
         for k in range(n_dirs):
             base = n_vars + k * n_vars
             start = n_params * (1 + k)
@@ -370,7 +370,7 @@ def quantity_hook(
         for j in range(n_outputs):
             acc[base + j] = values[j]
 
-        tangent = cuda.local.array(n_outputs, types.float64)
+        tangent = cuda.local.array(n_outputs, types.float32)
         for k in range(n_sens):
             column = n_vars + k * n_vars
             start = n_params * (1 + k)
@@ -420,8 +420,8 @@ def augmented_y0(y0_arr: jax.Array, spec: SensitivitySpec) -> jax.Array:
 
 
 def augmented_error_weights(
-    weights_arr: npt.NDArray[np.float64], spec: SensitivitySpec
-) -> npt.NDArray[np.float64]:
+    weights_arr: npt.NDArray[np.float32], spec: SensitivitySpec
+) -> npt.NDArray[np.float32]:
     """``(n, n_vars)`` error weights -> ``(n, n_aug)``.
 
     A zero weight drops a component from the error norm, so
@@ -435,7 +435,7 @@ def augmented_error_weights(
     return np.concatenate(
         [
             weights_arr,
-            tail((weights_arr.shape[0], spec.n_aug - spec.n_vars), dtype=np.float64),
+            tail((weights_arr.shape[0], spec.n_aug - spec.n_vars), dtype=np.float32),
         ],
         axis=1,
     )
@@ -606,7 +606,7 @@ def make_sensitivity_solver(
         if not (wrt_y0 or live):
             out = primal_solver(y0, t_span, params)
             return out, jax.tree_util.tree_map(_zero_tangent, out)
-        y0_arr = jnp.asarray(y0, dtype=jnp.float64)
+        y0_arr = jnp.asarray(y0, dtype=jnp.float32)
         n_columns = (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
         moving = ([dy0] if wrt_y0 else []) + [dleaves[i] for i in live]
         if _reverse_mode(moving):
