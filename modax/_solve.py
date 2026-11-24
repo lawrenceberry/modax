@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
+from numba_cuda_mlir import types as numba_types
 
 from modax import _rodas5P, _tsit5
 from modax._hierarchy import Block, Hierarchy, as_hierarchy, make_hierarchy_kernel
@@ -214,7 +215,9 @@ def solve(
     if shared is not None:
         if not isinstance(system, Hierarchy) or isinstance(system, SplitHierarchy):
             raise ValueError("shared names a block of a Hierarchy")
-        tabulated, table = _solve_shared(system, shared, y0, params, method, settings)
+        tabulated, table, filling = _solve_shared(
+            system, shared, y0, params, method, settings
+        )
         options = replace(options, tabulated=tabulated)
 
     # The JVP rule wraps the vmap-aware solvers rather than the other way
@@ -227,6 +230,7 @@ def solve(
             options=options,
             settings=settings,
             return_stats=return_stats,
+            table=filling if shared is not None else None,
         )
     )
 
@@ -309,11 +313,15 @@ class SharedBlock:
             end. Every trajectory runs over that same span.
         group: ``(N,)`` integers, static: trajectories with the same value
             share the block's parameters and initial state.
+        overlap: Launch the block's own solve on a second CUDA stream and
+            the hierarchy at once beside it. A trajectory then waits for each
+            node until the block's solve has written it.
     """
 
     block: Block
     nodes: Any
     group: Any
+    overlap: bool = False
 
 
 def _solve_shared(
@@ -343,6 +351,26 @@ def _solve_shared(
     if weights is not None:
         weights = np.asarray(weights)[..., offset : offset + block.n]
         weights = weights[leaders] if weights.ndim == 2 else weights
+    tabulated = Tabulated(
+        b, block.n, tuple(float(t) for t in nodes), overlap=bool(shared.overlap)
+    )
+    block_settings = replace(settings, error_weights=weights)
+    if shared.overlap:
+        # The raw launch: its history must reach the hierarchy's kernel untouched, since any
+        # operation on it would run before the side stream has written it.
+        held: list = []
+        filling, _, _ = _run(
+            block.rhs,
+            y0_all[leaders, offset : offset + block.n],
+            jnp.asarray(nodes),
+            params_all[leaders],
+            options=KernelOptions(method=block.method or method, side_stream=True),
+            settings=block_settings,
+            return_stats=False,
+            held=held,
+        )
+        column = jnp.asarray(inverse.astype(np.float32))[:, None]
+        return tabulated, column.astype(params_all.dtype), (filling, held)
     history: Any = solve(
         block.rhs,
         y0_all[leaders, offset : offset + block.n],
@@ -356,7 +384,7 @@ def _solve_shared(
         error_weights=weights,
     )  # (groups, n_nodes, block.n)
     table = history[:, 1:, :].reshape(len(leaders), -1).astype(params_all.dtype)
-    return Tabulated(b, block.n, tuple(float(t) for t in nodes)), table[inverse]
+    return tabulated, table[inverse], None
 
 
 def _system(
@@ -423,6 +451,8 @@ def _run(
     options: KernelOptions,
     settings: SolveSettings,
     return_stats: bool,
+    table: Any = None,
+    held: list | None = None,
 ) -> RawOutput:
     """Launch the kernel once and return its :data:`~modax._sensitivity.RawOutput`.
 
@@ -432,7 +462,15 @@ def _run(
     """
     inputs = prepare_inputs(y0, t_span, params, settings, options.spec)
     if options.tabulated is not None:
-        inputs = replace(inputs, table_columns=options.tabulated.columns)
+        filling, inputs_of_it = (None, ()) if table is None else table
+        inputs = replace(
+            inputs,
+            table_columns=options.tabulated.columns,
+            table=filling,
+            held=tuple(inputs_of_it),
+        )
+    if held is not None:
+        held.extend(inputs.arrays)
     spec = options.spec
     n_out = n_dirs = 0
     if options.save_hook is not None:
@@ -458,6 +496,9 @@ def _run(
         n_save_hist=inputs.n_save if options.save_history else 1,
         hook_size=max(1, options.hook_size),
     )
+    if held is not None:
+        # its outputs too: nothing else may be given their buffers while the kernel writes them
+        held.extend((accepted, rejected, loop_steps, hook_out))
     quantities = (
         None if n_out == 0 else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
     )
@@ -482,9 +523,18 @@ def _make_jax_launch(
         kernel, tpb = _tsit5.make_kernel(system, n, n_vars, options)
     else:
         kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
+    argtypes = SOLVER_ARGTYPES
+    if options.tabulated is not None and options.tabulated.overlap:
+        # the table that is still filling, as reals and as integers, after the weights
+        argtypes = (
+            argtypes[:9]
+            + (numba_types.float32[:, :, ::1], numba_types.int32[:, :, ::1])
+            + argtypes[9:]
+        )
     return make_launch(
         kernel,
-        SOLVER_ARGTYPES,
+        argtypes,
+        side=options.side_stream,
         grid=(n + tpb - 1) // tpb,
         block=(tpb, 1, 1),
         shared_mem=int(

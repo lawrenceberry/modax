@@ -38,10 +38,13 @@ class Tabulated:
     block: int
     n: int
     nodes: tuple[float, ...]
+    # The table is an array of its own, ``(groups, nodes, n)``, that another launch is still
+    # writing: the trajectory's group follows its parameters, and it waits for each node.
+    overlap: bool = False
 
     @property
     def columns(self) -> int:
-        return self.n * (len(self.nodes) - 1)
+        return 1 if self.overlap else self.n * (len(self.nodes) - 1)
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,7 @@ class KernelOptions:
     cache: bool = False
     spec: SensitivitySpec | None = None
     tabulated: Tabulated | None = None
+    side_stream: bool = False  # launch beside the caller's stream (see CudaLaunch.side)
 
     def __post_init__(self) -> None:
         if self.trajectories_per_block < 1:

@@ -29,6 +29,7 @@ _TARGET_NAME = "modax_numba_cuda_abi_launch"
 _CUSTOM_CALL_API_VERSION = 4
 
 ABI_ARRAY = 0
+ABI_HELD = 3  # an input the kernel does not take: held so that its buffer outlives a side launch
 ABI_SCALAR_F64 = 1
 ABI_SCALAR_I32 = 2
 
@@ -41,6 +42,13 @@ class CudaLaunch:
     grid: tuple[int, int, int]
     block: tuple[int, int, int]
     shared_mem: int = 0
+    # Launch on a side stream, beside what follows on the caller's, with the first output
+    # prefilled with SIDE_FILL: a later kernel may poll that output while this one writes it.
+    side: bool = False
+
+
+SIDE_FILL = int(np.array(-np.inf, dtype=np.float32).view(np.int32))
+"""The bits of an element a side launch has not written yet."""
 
 
 def _as_3d(value: int | Sequence[int]) -> tuple[int, int, int]:
@@ -76,6 +84,33 @@ namespace ffi = xla::ffi;
 using CuLaunchKernel = int (*)(void*, unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, void*, void**, void**);
+
+// A launch on the side stream: the kernel runs beside what the caller's stream
+// does next, and its first output starts out holding ``fill_bits`` in every
+// element, for a reader that polls it.
+using CuStreamSynchronize = int (*)(void*);
+using CuStreamCreate = int (*)(void**, unsigned int);
+using CuMemsetD32 = int (*)(unsigned long long, unsigned int, size_t);
+
+struct SideApi {
+  CuStreamSynchronize synchronize = nullptr;
+  CuMemsetD32 memset32 = nullptr;
+  void* stream = nullptr;
+};
+
+static SideApi& LoadSideApi() {
+  static std::once_flag once;
+  static SideApi api;
+  std::call_once(once, []() {
+    void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) return;
+    api.synchronize = reinterpret_cast<CuStreamSynchronize>(dlsym(lib, "cuStreamSynchronize"));
+    api.memset32 = reinterpret_cast<CuMemsetD32>(dlsym(lib, "cuMemsetD32_v2"));
+    auto create = reinterpret_cast<CuStreamCreate>(dlsym(lib, "cuStreamCreate"));
+    if (create != nullptr && create(&api.stream, 1 /* non-blocking */) != 0) api.stream = nullptr;
+  });
+  return api;
+}
 
 static CuLaunchKernel LoadCuLaunchKernel() {
   static std::once_flag once;
@@ -144,7 +179,8 @@ static ffi::Error AddBufferParam(ffi::AnyBuffer buf, int64_t kind,
 static ffi::Error LaunchNumbaCudaAbi(
     void* stream, int64_t function, int64_t grid_x, int64_t grid_y,
     int64_t grid_z, int64_t block_x, int64_t block_y, int64_t block_z,
-    int64_t shared_mem, ffi::Span<const int64_t> arg_kinds,
+    int64_t shared_mem, int64_t side, int64_t fill_bits,
+    ffi::Span<const int64_t> arg_kinds,
     ffi::Span<const double> scalar_f64_values,
     ffi::Span<const int32_t> scalar_i32_values,
     ffi::RemainingArgs args, ffi::RemainingRets rets) {
@@ -177,6 +213,12 @@ static ffi::Error LaunchNumbaCudaAbi(
       }
       storage[i].i32 = scalar_i32_values[i32_idx++];
       params.push_back(&storage[i].i32);
+    } else if (kind == 3) {
+      // held, not passed: a buffer a kernel on the side stream still reads
+      if (arg_idx >= args.size()) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "no buffer to hold");
+      }
+      ++arg_idx;
     } else if (arg_idx < args.size()) {
       auto arg = args.get<ffi::AnyBuffer>(arg_idx++);
       if (!arg.has_value()) return arg.error();
@@ -194,6 +236,25 @@ static ffi::Error LaunchNumbaCudaAbi(
                       "kernel ABI kinds did not consume all buffers");
   }
 
+  if (side != 0) {
+    SideApi& api = LoadSideApi();
+    if (api.stream == nullptr || api.synchronize == nullptr || api.memset32 == nullptr || rets.size() == 0) {
+      return ffi::Error(ffi::ErrorCode::kInternal, "no side stream for the launch");
+    }
+    // the inputs come from work queued on the caller's stream
+    if (api.synchronize(stream) != 0) {
+      return ffi::Error(ffi::ErrorCode::kInternal, "cuStreamSynchronize failed");
+    }
+    auto first = rets.get<ffi::AnyBuffer>(0);
+    if (!first.has_value()) return first.error();
+    size_t count = 1;
+    for (int64_t d : first.value()->dimensions()) count *= static_cast<size_t>(d);
+    if (api.memset32(reinterpret_cast<unsigned long long>(first.value()->untyped_data()),
+                     static_cast<unsigned int>(fill_bits), count) != 0) {
+      return ffi::Error(ffi::ErrorCode::kInternal, "cuMemsetD32 failed");
+    }
+    stream = api.stream;
+  }
   int err = cuLaunchKernel(reinterpret_cast<void*>(function),
                            static_cast<unsigned int>(grid_x),
                            static_cast<unsigned int>(grid_y),
@@ -223,6 +284,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("block_y")
         .Attr<int64_t>("block_z")
         .Attr<int64_t>("shared_mem")
+        .Attr<int64_t>("side")
+        .Attr<int64_t>("fill_bits")
         .Attr<ffi::Span<const int64_t>>("arg_kinds")
         .Attr<ffi::Span<const double>>("scalar_f64_values")
         .Attr<ffi::Span<const int32_t>>("scalar_i32_values")
@@ -375,6 +438,7 @@ def make_launch(
     grid: int | Sequence[int],
     block: int | Sequence[int],
     shared_mem: int = 0,
+    side: bool = False,
 ) -> CudaLaunch:
     """Compile ``kernel`` for ``argtypes`` and bundle it with its launch geometry.
 
@@ -391,6 +455,7 @@ def make_launch(
         grid=_as_3d(grid),
         block=_as_3d(block),
         shared_mem=int(shared_mem),
+        side=bool(side),
     )
 
 
@@ -425,6 +490,8 @@ def ffi_abi_call(
         "block_y": np.int64(launch.block[1]),
         "block_z": np.int64(launch.block[2]),
         "shared_mem": np.int64(launch.shared_mem),
+        "side": np.int64(launch.side),
+        "fill_bits": np.int64(SIDE_FILL & 0xFFFFFFFF),
         "arg_kinds": np.asarray(
             tuple(input_kinds) + (ABI_ARRAY,) * len(output_specs), dtype=np.int64
         ),

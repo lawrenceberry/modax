@@ -79,6 +79,7 @@ from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _tsit5 as T
 from modax._codegen import compile_device_source
+from modax._jax_numba_custom_call import SIDE_FILL
 from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
@@ -2457,7 +2458,9 @@ def _emit_kernel(
 
     w(
         0,
-        "def kernel(y0, times_all, params, dt0, rtol, atol, max_steps, time_rows, weights, hist, accepted_out, rejected_out, loop_out, hook_out):",
+        "def kernel(y0, times_all, params, dt0, rtol, atol, max_steps, time_rows, weights, "
+        + ("table, table_bits, " if TAB is not None and TAB.overlap else "")
+        + "hist, accepted_out, rejected_out, loop_out, hook_out):",
     )
     w(1, "i = cuda.blockIdx.x * TPB + cuda.threadIdx.x")
     w(
@@ -3077,14 +3080,27 @@ def _emit_kernel(
             w(ii + 1, f"nega_{b}[c] = nega1_{b}[c]")
         w(i2, f"h_{b} = dt_{b}")
         if TAB is not None and TAB.block == b:
-            # the block does not step: its next node comes from the table behind the lane's parameters
+            # the block does not step: its next node comes from the table
             w(i2, f"jn_{b} += 1")
             w(i2, f"t1n_{b} = node_t_{b}[jn_{b}]")
             w(i2, f"h_{b} = t1n_{b} - t0_{b}")
-            w(i2, f"nb_{b} = {n_params} + {TAB.n} * (jn_{b} - 1)")
-            w(i2, f"for j in range({TAB.n}):")
-            w(i2 + 1, f"th1_{b}[j] = params[i, nb_{b} + j]")
-            w(i2 + 1, f"k_{b}[7, j] = 0.0")
+            if TAB.overlap:
+                # another launch is still writing the table: an element holds SIDE_FILL until it is
+                # written, and the atomic read is one the compiler cannot lift out of the wait
+                w(i2, f"gi_{b} = int(params[i, {n_params}])")
+                w(i2, f"for j in range({TAB.n}):")
+                w(
+                    i2 + 1,
+                    f"while cuda.atomic.add(table_bits, (gi_{b}, jn_{b}, j), 0) == SIDE_FILL:",
+                )
+                w(i2 + 2, "pass")
+                w(i2 + 1, f"th1_{b}[j] = table[gi_{b}, jn_{b}, j]")
+                w(i2 + 1, f"k_{b}[7, j] = 0.0")
+            else:
+                w(i2, f"nb_{b} = {n_params} + {TAB.n} * (jn_{b} - 1)")
+                w(i2, f"for j in range({TAB.n}):")
+                w(i2 + 1, f"th1_{b}[j] = params[i, nb_{b} + j]")
+                w(i2 + 1, f"k_{b}[7, j] = 0.0")
             w(i2, f"acc_{b} = True")
         w(i2, f"while not acc_{b} and not bail_{b} and n_steps < max_steps:")
         i3 = i2 + 1
@@ -3630,6 +3646,7 @@ def make_hierarchy_kernel(
     if tab is not None:
         _check_tabulated(plan, tab, methods, spec)
         namespace[f"NODE_T_{tab.block}"] = np.asarray(tab.nodes, dtype=np.float32)
+        namespace["SIDE_FILL"] = SIDE_FILL
         head, _, body = source.partition("\n")
         source = f"{head}\n    node_t_{tab.block} = cuda.const.array_like(NODE_T_{tab.block})\n{body}"
     source = _const_reads(

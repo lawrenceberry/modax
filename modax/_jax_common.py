@@ -88,9 +88,12 @@ class EnsembleInputs:
     n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
-    table_columns: int = (
-        0  # trailing parameter columns that hold a shared block's node table
-    )
+    # trailing parameter columns that hold a shared block's node table
+    table_columns: int = 0
+    # the node table as an array of its own, read while another launch fills it
+    table: jax.Array | None = None
+    # the inputs of the launch that fills it: held, so that nothing reuses their buffers meanwhile
+    held: tuple[jax.Array, ...] = ()
 
     @property
     def n(self) -> int:
@@ -105,7 +108,18 @@ class EnsembleInputs:
         return self.times.shape[0] // self.time_rows
 
     @property
-    def arrays(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def arrays(self) -> tuple[jax.Array, ...]:
+        if self.table is not None:
+            # twice: as reals, and as the integers an atomic read polls
+            return (
+                self.y0,
+                self.times,
+                self.params,
+                self.weights,
+                self.table,
+                self.table,
+                *self.held,
+            )
         return self.y0, self.times, self.params, self.weights
 
 
@@ -196,7 +210,8 @@ def ensemble_ffi_call(
         launch,
         inputs.arrays,
         output_specs,
-        input_kinds=SOLVER_INPUT_KINDS,
+        input_kinds=SOLVER_INPUT_KINDS
+        + ((0, 0) + (3,) * len(inputs.held) if inputs.table is not None else ()),
         scalar_f64_values=(float(settings.dt0), settings.rtol, settings.atol),
         scalar_i32_values=(settings.max_steps, inputs.time_rows),
     )
