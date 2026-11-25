@@ -1,0 +1,1927 @@
+"""The generated kernel: one system, stepped by Rodas5P, Tsit5 or a switch between them.
+
+:func:`make_generated_kernel` writes a kernel's source for one
+:class:`System` and compiles it. :func:`modax.solve` uses it for every Rodas5P
+and Auto solve, and for what the hand-written Tsit5 kernel
+(:mod:`modax._tsit5`) does not do:
+
+* **Auto.** The warp, not the lane, picks each step's method: Rodas5P when
+  any lane about to step wants it, on a stiffness estimate.
+* **Inputs.** Functions of time that the right-hand side reads, given as a
+  table (:class:`modax.Table`): a trajectory another solve computed once for
+  many of this one's. Before a step over ``[t, t + h]`` a lane evaluates the
+  table's piecewise cubic at ``t + h``: the value and the slope of every
+  input. With the same two numbers at ``t`` it writes four Hermite
+  coefficients per input into its local parameter row, and its generated
+  right-hand side evaluates the cubic through them. The step sees each
+  input as one polynomial in ``t``, whatever the number of table nodes it
+  spans, and the Enzyme sweeps differentiate it with the rest. A save reads
+  the table's own piece, since inside a long step that polynomial is not
+  the table.
+
+Forward sensitivities. The lane carries a column per direction. Each
+direction's parameter seed is its window of the parameter row plus the
+Hermite coefficients of the inputs' tangents, which the table holds beside
+the values, so ``df/du du/dtheta`` comes out of the same forward sweep as
+``J S + J_p``.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+import sys
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+from numba_cuda_mlir import cuda, types
+from numba_cuda_mlir.descriptor import MLIRDispatcher
+
+from modax import (
+    _cuda_extras,  # noqa: F401  (cuda.threadfence)
+    _precision,
+)
+from modax import _tsit5 as T
+from modax._codegen import compile_device_source, exec_source
+from modax._kernel_cache import enable_content_cache
+from modax._methods import (
+    TSIT5_STABILITY_SIZE,
+    Auto,
+    Ordering,
+    method_parts,
+    option_or,
+)
+from modax._numba_common import SAFETY, PIDGains, as_cuda_device
+from modax._sensitivity import (
+    SensitivitySpec,
+    make_quantity_second_tangent,
+    make_quantity_tangent,
+    make_second_tangent,
+    make_tangent,
+    own_params,
+)
+from modax._sparse_direct import sparse_direct_solver_for
+from modax._sparsity import Pattern, dense_jacobian
+
+# --- the user's description -----------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class System:
+    """What the generated kernel integrates.
+
+    Args:
+        rhs: ``rhs(y, t, p) -> tuple`` of the ``n`` rates, or
+            ``rhs(y, t, p, u)`` with inputs, ``u`` the tuple of their values.
+        n: The number of states.
+        n_inputs: How many inputs the callbacks read, 0 without a table.
+        sparsity: The Jacobian's pattern, dense when ``None``.
+        hook: ``hook(y, t, p[, u]) -> tuple`` of ``n_hook`` quantities to
+            keep at every save.
+        n_hook: The length of the tuple ``hook`` returns.
+        outputs: ``outputs(y, t, p) -> tuple`` of ``n_outputs`` quantities
+            the kernel publishes at its start and after every accepted step,
+            with their slopes, for another system to read as its inputs.
+        n_outputs: The length of the tuple ``outputs`` returns.
+        upstreams: How many of the inputs each upstream supplies, when they
+            come from several. ``u`` holds the first upstream's, then the
+            next's, each read from that upstream's rows of the table.
+    """
+
+    rhs: Callable[..., tuple[float, ...]]
+    n: int
+    n_inputs: int = 0
+    sparsity: Pattern | None = None
+    hook: Callable[..., tuple[float, ...]] | None = None
+    n_hook: int = 0
+    outputs: Callable[..., tuple[float, ...]] | None = None
+    n_outputs: int = 0
+    upstreams: tuple[int, ...] = ()
+    name: str = "the system"
+
+    @property
+    def input_widths(self) -> tuple[int, ...]:
+        """How many inputs each upstream supplies, in the order ``u`` holds them."""
+        return self.upstreams or ((self.n_inputs,) if self.n_inputs else ())
+
+
+# --- the plan: layout and bookkeeping ---------------------------------------------------
+
+CUBIC_LINES = [
+    "    s2 = s * s",
+    "    s3 = s2 * s",
+    "    b0 = 1.0 - 3.0 * s2 + 2.0 * s3",
+    "    b1 = s - 2.0 * s2 + s3",
+    "    b2 = 3.0 * s2 - 2.0 * s3",
+    "    b3 = s3 - s2",
+]
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """The layout of one system's kernel: its directions and, with inputs, their Hermite block."""
+
+    system: System
+    n_params: int
+    p_local: int  # the local parameter row's length
+    n_sens: int
+    dir_param_col: tuple[int, ...]  # where each direction's dp starts in the row
+    n_dp: int  # the parameters a direction moves, 0 without directions
+
+    @property
+    def n(self) -> int:
+        return self.system.n
+
+    @property
+    def ns(self) -> int:
+        return self.n_sens
+
+    @property
+    def size(self) -> int:
+        return self.n * (1 + self.ns)
+
+    @property
+    def m(self) -> int:
+        """The inputs the system reads from a table, 0 without one."""
+        return self.system.n_inputs
+
+    @property
+    def mq(self) -> int:
+        return self.m * (1 + self.ns)
+
+    @property
+    def hslot(self) -> int:
+        """Where the inputs' Hermite block starts in the local parameter row."""
+        return self.n_params
+
+    @property
+    def pattern(self) -> Pattern | None:
+        return self.system.sparsity
+
+
+@dataclass(frozen=True)
+class _Method:
+    """The solve's method resolved: which steps the system takes, with what options."""
+
+    kind: str  # "rodas", "tsit5" or "auto"
+    lu_fp32: bool  # the Rodas5P factorisation in single precision
+    rodas_gains: PIDGains
+    tsit_gains: PIDGains
+    auto: Auto | None = None
+    ordering: Ordering = "amd"  # the sparse LU's fill-reducing permutation
+
+    @property
+    def implicit(self) -> bool:
+        return self.kind in ("rodas", "auto")
+
+    @property
+    def explicit(self) -> bool:
+        return self.kind in ("tsit5", "auto")
+
+    @property
+    def switch(self) -> Auto:
+        """The ``Auto`` options of a switching solve."""
+        assert self.auto is not None, "only an Auto solve switches"
+        return self.auto
+
+
+def resolve_method(plan: _Plan, options) -> _Method:
+    """The solve's method with its options: which steps the system takes."""
+    method = options.method
+    rodas, tsit = method_parts(method)
+    kind = (
+        "auto"
+        if isinstance(method, Auto)
+        else ("rodas" if rodas is not None else "tsit5")
+    )
+    if kind == "auto" and plan.ns > 0:
+        raise NotImplementedError(
+            f"forward sensitivities through an explicit ({type(method).__name__}) step are not implemented"
+        )
+    return _Method(
+        kind=kind,
+        lu_fp32=options.lu_precision == "fp32",
+        rodas_gains=option_or(rodas, "gains", options.gains),
+        tsit_gains=option_or(tsit, "gains", options.gains),
+        auto=method if isinstance(method, Auto) else None,
+        ordering=option_or(rodas, "ordering", options.ordering),
+    )
+
+
+def _table(seq) -> np.ndarray:
+    """``seq`` as an int32 index table, ``(-1,)`` when empty."""
+    return np.asarray(seq or (-1,), dtype=np.int32)
+
+
+def hermite_slot(hslot: int, j: int) -> int:
+    """First of the four Hermite coefficients of quantity ``j`` in the Hermite block at ``hslot``."""
+    return hslot + 2 + 4 * j
+
+
+def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> _Plan:
+    """Lay the system out: its directions and, with inputs, their Hermite slots.
+
+    The local parameter row is the launch's row followed by the inputs'
+    Hermite block: the step's start, its length and four coefficients per
+    input. Every direction moves the whole initial state, the parameters and
+    the inputs.
+    """
+    n_sens = spec.n_sens if spec is not None else 0
+    if spec is not None:
+        own_params(n_params, spec)  # the row holds the parameters and directions
+    dir_param_col = (
+        tuple(spec.direction_offset(k) for k in range(n_sens)) if spec else ()
+    )
+    n_dp = spec.n_params if spec is not None else 0
+    p_local = n_params + (2 + 4 * system.n_inputs if system.n_inputs else 0)
+    return _Plan(system, n_params, p_local, n_sens, dir_param_col, n_dp)
+
+
+# --- generated wrappers: the upstream quantities as polynomials of t ------------------
+
+
+def cubic_read_lines(hslot: int, names: list[str], suffix: str) -> list[str]:
+    """Lines evaluating the quantities of the Hermite block at ``hslot`` of ``p`` into ``names``."""
+    hh = f"hh{suffix}"
+    lines = [
+        f"    {hh} = p[{hslot + 1}]",
+        f"    s = (t - p[{hslot}]) / {hh}",
+        *CUBIC_LINES,
+    ]
+    for j, name in enumerate(names):
+        c = hermite_slot(hslot, j)
+        lines.append(
+            f"    {name} = b0 * p[{c}] + {hh} * b1 * p[{c + 1}]"
+            f" + b2 * p[{c + 2}] + {hh} * b3 * p[{c + 3}]"
+        )
+    return lines
+
+
+def _wrap(plan: _Plan, name: str, user: str, fn, width: int) -> MLIRDispatcher:
+    """``name(y, t, p)``: ``fn`` with the inputs read from their Hermite block in ``p``."""
+    values = [f"q_{j}" for j in range(plan.m)]
+    lines = [
+        f"def {name}(y, t, p):",
+        *cubic_read_lines(plan.hslot, values, ""),
+        f"    q = ({', '.join(values)},)",
+        f"    return {user}(y, t, p, q)",
+    ]
+    # numba-cuda-mlir cannot return a one-tuple from a called device function
+    return compile_device_source(
+        name,
+        lines,
+        {user: as_cuda_device(fn)},
+        inline="never" if width > 1 else "always",
+    )
+
+
+def _wrap_rhs(plan: _Plan) -> MLIRDispatcher:
+    """``rhs(y, t, p)``: the right-hand side, with its inputs read from ``p`` when it has any."""
+    if not plan.m:
+        return as_cuda_device(plan.system.rhs)
+    return _wrap(plan, "rhs", "user_rhs", plan.system.rhs, plan.n)
+
+
+# --- shared device functions ------------------------------------------------------
+
+
+def _wait_for_nodes(progress, table, row, t, seen):
+    """Wait until row ``row``'s published nodes reach past ``t``, and return their count.
+
+    ``seen`` is the count this lane saw last: while its last node lies past
+    ``t`` no atomic is needed. The writer fences its nodes before it raises
+    the count, and the fence here orders the loads of the nodes after the
+    read of the count. The tail lies far past every time, so a finished row
+    always covers ``t``.
+    """
+    i64 = np.int64
+    if seen >= 2:
+        last = cuda.ldcg(table, (i64(row), i64(seen - 1), i64(0)))  # ty: ignore[unresolved-attribute]
+        if last >= t:
+            return seen
+    c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
+    while c < 2:
+        cuda.nanosleep(500)
+        c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
+    cuda.threadfence()  # ty: ignore[unresolved-attribute]
+    last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
+    while last < t:
+        cuda.nanosleep(500)
+        c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
+        cuda.threadfence()  # ty: ignore[unresolved-attribute]
+        last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
+    return c
+
+
+_wait_one = cuda.jit(device=True)(_wait_for_nodes)
+
+# A lane that reads one upstream waits with this, out of line like the next.
+wait_for_one = cuda.jit(device=True, inline="never")(_wait_for_nodes)
+
+
+def _wait_all(progress, table, rows_i, t, seen):
+    """:func:`_wait_for_nodes` for each upstream row of a lane, ``seen`` per row."""
+    for u in range(rows_i.shape[0]):
+        seen[u] = _wait_one(progress, table, rows_i[u], t, seen[u])
+
+
+# Out of line, so the kernel's own loop keeps its shape: DISCO-EB's reader sits at
+# the register cap, and the waits written into its loop cost it half its speed
+# whether or not they ever ran.
+wait_for_nodes = cuda.jit(device=True, inline="never")(_wait_all)
+
+
+@functools.cache
+def one_table_eval_fn(m: int, ns: int) -> MLIRDispatcher:
+    """The inputs at ``t`` from one upstream's piece between nodes ``j`` and ``j + 1`` of ``row``.
+
+    A lane that reads one upstream keeps its piece in a scalar and searches
+    in its own loop, as the kernel did before it read several: DISCO-EB's
+    reader, at the register cap, ran 8 percent slower through the general
+    :func:`table_eval_fn`. The layout is that function's.
+    """
+    width = 1 + 2 * m
+
+    @cuda.jit(device=True)
+    def table_eval(table, row, j, t, q, q1):
+        t0 = table[row, j, 0]
+        h = table[row, j + 1, 0] - t0
+        s = (t - t0) / h
+        s2 = s * s
+        s3 = s2 * s
+        v0 = 1.0 - 3.0 * s2 + 2.0 * s3
+        v1 = h * (s - 2.0 * s2 + s3)
+        v2 = 3.0 * s2 - 2.0 * s3
+        v3 = h * (s3 - s2)
+        d0 = (6.0 * s - 6.0 * s2) / h
+        d1 = 1.0 - 4.0 * s + 3.0 * s2
+        d3 = 3.0 * s2 - 2.0 * s
+        for d in range(1 + ns):
+            off = d * width + 1
+            for k in range(m):
+                c0 = table[row, j, off + k]
+                c1 = table[row, j, off + m + k]
+                c2 = table[row, j + 1, off + k]
+                c3 = table[row, j + 1, off + m + k]
+                out = d * m + k
+                q[out] = v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3
+                q1[out] = d0 * (c2 - c0) + d1 * c1 + d3 * c3
+
+    return table_eval
+
+
+@functools.cache
+def table_eval_fn(widths: tuple[int, ...], ns: int) -> MLIRDispatcher:
+    """The inputs at ``t``: each upstream's piece of the table around ``t``, evaluated.
+
+    ``piece_eval(table, rows_i, start, found, t, q, q1)`` searches upstream
+    ``u``'s row ``rows_i[u]`` forward from node ``start[u]`` for the piece
+    that holds ``t``, stores its first node in ``found[u]``, and evaluates
+    it. A node holds, for the values and then for every direction's
+    tangents, a time (the values' alone is read), the upstream's ``m_u``
+    values and ``m_u`` slopes. The piece is the cubic Hermite interpolant of
+    its two nodes. This writes the value and slope at ``t`` of every input,
+    the values' first and then each direction's, ``u`` holding upstream
+    ``0``'s inputs and then the next's. It returns whether any upstream's
+    row failed (a value that is not a number).
+    """
+    m = sum(widths)
+    lines = [
+        "def piece_eval(table, rows_i, start, found, t, q, q1):",
+        "    failed = False",
+    ]
+    offset = 0
+    for u, mu in enumerate(widths):
+        block = 1 + 2 * mu
+        lines += [
+            f"    row = rows_i[{u}]",
+            f"    j = start[{u}]",
+            "    while table[row, j + 1, 0] < t:",
+            "        j += 1",
+            f"    found[{u}] = j",
+            "    t0 = table[row, j, 0]",
+            "    h = table[row, j + 1, 0] - t0",
+            "    s = (t - t0) / h",
+            "    s2 = s * s",
+            "    s3 = s2 * s",
+            "    v0 = 1.0 - 3.0 * s2 + 2.0 * s3",
+            "    v1 = h * (s - 2.0 * s2 + s3)",
+            "    v2 = 3.0 * s2 - 2.0 * s3",
+            "    v3 = h * (s3 - s2)",
+            "    d0 = (6.0 * s - 6.0 * s2) / h",
+            "    d1 = 1.0 - 4.0 * s + 3.0 * s2",
+            "    d3 = 3.0 * s2 - 2.0 * s",
+            f"    for d in range({1 + ns}):",
+            f"        off = d * {block} + 1",
+            f"        for k in range({mu}):",
+            "            c0 = table[row, j, off + k]",
+            f"            c1 = table[row, j, off + {mu} + k]",
+            "            c2 = table[row, j + 1, off + k]",
+            f"            c3 = table[row, j + 1, off + {mu} + k]",
+            f"            out = d * {m} + {offset} + k",
+            "            q[out] = v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3",
+            "            q1[out] = d0 * (c2 - c0) + d1 * c1 + d3 * c3",
+            f"    if math.isnan(q[{offset}]):",
+            "        failed = True",
+        ]
+        offset += mu
+    lines.append("    return failed")
+    return compile_device_source("piece_eval", lines, {"math": math})
+
+
+def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
+    """The kernel's save hook: the system's quantities at a save, then their tangents.
+
+    It stores ``n_hook * (1 + n_sens)`` numbers per save: the values, then
+    for every direction ``dq = (dq/dy) S + (dq/dp) dp + (dq/du) du``, one
+    forward sweep seeded as the right-hand side's are.
+    """
+    system = plan.system
+    if system.hook is None:
+        return None
+    n, ns, n_out, P_LOCAL = plan.n, plan.ns, int(system.n_hook), plan.p_local
+    fn = (
+        _wrap(plan, "hook", "user_hook", system.hook, n_out)
+        if plan.m
+        else as_cuda_device(system.hook)
+    )
+    width = n_out * (1 + ns)
+    if ns == 0:
+
+        @cuda.jit(device=True)
+        def save_hook(save_idx, y, t, p_local, acc, pbuf, hseed):
+            values = fn(y, t, p_local)
+            base = n_out * save_idx
+            for j in range(n_out):
+                acc[base + j] = values[j]
+
+        return save_hook
+
+    tangent_of = make_quantity_tangent(fn, n_out, n, P_LOCAL)
+
+    @cuda.jit(device=True)
+    def save_hook_and_tangents(save_idx, y, t, p_local, acc, pbuf, hseed):
+        values = fn(y[0:n], t, p_local)
+        base = width * save_idx
+        for j in range(n_out):
+            acc[base + j] = values[j]
+        tan = cuda.local.array(n_out, _precision.REAL_T)
+        for kk in range(ns):
+            column = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            tangent_of(tan, y[0:n], t, p_local, y[column : column + n], 0.0, pbuf)
+            out = base + n_out * (1 + kk)
+            for j in range(n_out):
+                acc[out + j] = tan[j]
+
+    return save_hook_and_tangents
+
+
+def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
+    """The kernel's node writer: the system's outputs and their slopes at a step's end.
+
+    Node ``c`` of the lane's row holds, for the values and then for every
+    direction, a time (the values' alone is meaningful), the ``m`` outputs
+    and their ``m`` slopes: the layout a reader's table has. The slope of
+    ``q(y(t), t, p)`` is ``D q [(f, 1, 0)]``, one forward sweep along the
+    rates. A direction's tangent is ``dq = D q [(s, 0, dp)]`` and its slope
+    the time derivative of that,
+
+        D2 q [(s, 0, dp), (f, 1, 0)] + D q [(s', 0, 0)],
+
+    with ``s' = J s + J_p dp`` the direction's rates, one forward-over-forward
+    sweep. So a reader interpolates every direction with the cubic Hermite
+    through exact values and slopes, as it does the values.
+    """
+    system = plan.system
+    if system.outputs is None:
+        return None
+    n, ns, m, P_LOCAL = plan.n, plan.ns, int(system.n_outputs), plan.p_local
+
+    # a system that reads inputs publishes what it computes of them too: the
+    # outputs read the step's Hermite block, so the time sweep takes in du/dt
+    fn = (
+        _wrap(plan, "outputs", "user_outputs", system.outputs, m)
+        if plan.m
+        else as_cuda_device(system.outputs)
+    )
+    tangent_of = make_quantity_tangent(fn, m, n, P_LOCAL)
+    block = 1 + 2 * m
+    if ns == 0:
+
+        @cuda.jit(device=True)
+        def publish(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
+            write(y, t, p_local, fz, pbuf, hseed, zero)
+            values = fn(y[0:n], t, p_local)
+            nodes[c, 0] = t
+            for j in range(m):
+                nodes[c, 1 + j] = values[j]
+            tan = cuda.local.array(m, _precision.REAL_T)
+            tangent_of(tan, y[0:n], t, p_local, fz[0:n], 1.0, zero[0:P_LOCAL])
+            for j in range(m):
+                nodes[c, 1 + m + j] = tan[j]
+
+        return publish
+
+    second_of = make_quantity_second_tangent(fn, m, n, P_LOCAL)
+
+    @cuda.jit(device=True)
+    def publish_with_tangents(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
+        write(y, t, p_local, fz, pbuf, hseed, zero)
+        values = fn(y[0:n], t, p_local)
+        nodes[c, 0] = t
+        for j in range(m):
+            nodes[c, 1 + j] = values[j]
+        tan = cuda.local.array(m, _precision.REAL_T)
+        tangent_of(tan, y[0:n], t, p_local, fz[0:n], 1.0, zero[0:P_LOCAL])
+        for j in range(m):
+            nodes[c, 1 + m + j] = tan[j]
+        for kk in range(ns):
+            column = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            tangent_of(tan, y[0:n], t, p_local, y[column : column + n], 0.0, pbuf)
+            off = (1 + kk) * block
+            nodes[c, off] = 0.0
+            for j in range(m):
+                nodes[c, off + 1 + j] = tan[j]
+            second_of(
+                tan,
+                y[0:n],
+                t,
+                p_local,
+                y[column : column + n],
+                0.0,
+                pbuf,
+                fz[0:n],
+                1.0,
+                zero[0:P_LOCAL],
+                fz[column : column + n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for j in range(m):
+                nodes[c, off + 1 + m + j] = tan[j]
+
+    return publish_with_tangents
+
+
+@functools.cache
+def tail_fn(m: int, n_blocks: int) -> MLIRDispatcher:
+    """The node after a lane's last: its values, without slope, a long time later.
+
+    A reader's search for the piece around a time then stops at the last
+    node without a count. A lane that did not reach its end (``failed``)
+    leaves values that are not numbers instead, so a reader past where it
+    stopped stops too rather than reading the last values on.
+    """
+    block = 1 + 2 * m
+
+    @cuda.jit(device=True)
+    def tail(c, nodes, t0, failed):
+        last = nodes[c - 1, 0]
+        nodes[c, 0] = last + 1.0e6 * (math.fabs(last) + math.fabs(t0) + 1.0)
+        for d in range(1, n_blocks):
+            nodes[c, d * block] = 0.0
+        for d in range(n_blocks):
+            off = d * block
+            for j in range(m):
+                v = nodes[c - 1, off + 1 + j]
+                if failed:
+                    v = math.nan
+                nodes[c, off + 1 + j] = v
+                nodes[c, off + 1 + m + j] = 0.0
+
+    return tail
+
+
+# --- the system's device functions --------------------------------------------------
+
+
+def _select(
+    name: str, fns, args: str, first: int = 0, inline: str = "always"
+) -> MLIRDispatcher:
+    """One device function ``name(s, args)`` that calls ``fns[s - first](args)``.
+
+    Every coefficient of a stage function is a literal and every loop in it has
+    a constant trip count, so it lowers to straight-line arithmetic. The stage
+    number only picks the function. A single function indexing the tableau by
+    the stage number ran DISCO's solve 40% slower. The compiler has no ``*args``
+    for closures, hence the source.
+    """
+    lines = [f"def {name}(s, {args}):"]
+    for i in range(len(fns)):
+        test = (
+            "else" if i == len(fns) - 1 else f"{'el' if i else ''}if s == {first + i}"
+        )
+        lines += [f"    {test}:", f"        f{i}({args})"]
+    return compile_device_source(
+        name, lines, {f"f{i}": fn for i, fn in enumerate(fns)}, inline
+    )
+
+
+def _rows(coeff_rows):
+    return tuple(tuple(float(c) for c in row) for row in coeff_rows)
+
+
+def _jacobian_inf_norm(plan: _Plan, structure) -> MLIRDispatcher:
+    """``||J||_inf`` from the negated Jacobian in its slots: its largest absolute row sum."""
+    n = plan.n
+    pattern = plan.pattern or tuple(tuple(range(n)) for _ in range(n))
+    lines = ["def jacobian_inf_norm(neg_a):", "    largest = 0.0"]
+    for r in range(n):
+        if not pattern[r]:
+            continue
+        terms = " + ".join(
+            f"math.fabs(_precision.REAL_NP(neg_a[{structure.slot(r, c)}]))"
+            for c in pattern[r]
+        )
+        lines += [
+            f"    row = {terms}",
+            "    if row > largest:",
+            "        largest = row",
+        ]
+    lines.append("    return largest")
+    return compile_device_source("jacobian_inf_norm", lines, {"math": math, "np": np})
+
+
+def _explicit_functions(plan: _Plan, write, tangent) -> dict[str, Any]:
+    """The device functions of the Tsit5 steps (the directions ride along as extra rows).
+
+    ``k`` is ``(7, n)``. Row 0 holds ``f(t, y)`` on entry (first same as last:
+    the previous step's row 6, or the node's rate), rows 1..6 the stages, and
+    row 6 the rate at the candidate ``u``. As in Rodas5P, the step is one loop
+    over the stages that calls the right-hand side in one place.
+    """
+    n, size = plan.n, plan.size
+    rows = _rows(
+        (
+            (T.A21,),
+            (T.A31, T.A32),
+            (T.A41, T.A42, T.A43),
+            (T.A51, T.A52, T.A53, T.A54),
+            (T.A61, T.A62, T.A63, T.A64, T.A65),
+            (T.B1, T.B2, T.B3, T.B4, T.B5, T.B6),
+        )
+    )
+    c_t = (T.C2, T.C3, T.C4, T.C5, T.C6, T.C7)
+
+    def make_combine(s):
+        row = rows[s - 1]
+
+        @cuda.jit(device=True)
+        def combine(u, y, k, h):
+            for j in range(size):
+                acc = row[0] * k[0, j]
+                for r in range(1, s):
+                    acc += row[r] * k[r, j]
+                u[j] = y[j] + h * acc
+
+        return combine
+
+    # Unrolled like the Rodas5P stages, and inlined into the kernel.
+    lines = [
+        "def tstep(y, u, g6, k, fbuf, p_local, t, h, pbuf, hseed, zero):",
+        '    """One Tsit5 step from ``(t, y)`` with ``k[0] = f(t, y)``: the candidate in ``u``, its rate in ``k[6]``."""',
+    ]
+    for s in range(1, 7):
+        lines.append(f"    c{s}(u, y, k, h)")
+        if s == 5:
+            # the sixth stage's state, at t + h like the candidate
+            lines += [f"    for j in range({n}):", "        g6[j] = u[j]"]
+        lines.append(
+            f"    write(u, t + {float(c_t[s - 1])!r} * h, p_local, k[{s}], pbuf, hseed, zero)"
+        )
+    tstep = compile_device_source(
+        "tstep",
+        lines,
+        {"write": write, **{f"c{s}": make_combine(s) for s in range(1, 7)}},
+    )
+
+    E = (T.E1, T.E2, T.E3, T.E4, T.E5, T.E6, T.E7)
+
+    @cuda.jit(device=True)
+    def terr(k, h, err):
+        """The embedded error estimate, ``h sum_i e_i k_i``."""
+        for j in range(size):
+            err[j] = h * (
+                E[0] * k[0, j]
+                + E[1] * k[1, j]
+                + E[2] * k[2, j]
+                + E[3] * k[3, j]
+                + E[4] * k[4, j]
+                + E[5] * k[5, j]
+                + E[6] * k[6, j]
+            )
+
+    @cuda.jit(device=True)
+    def teig(u, g6, k):
+        """The largest eigenvalue magnitude, ``max_j |k7_j - k6_j| / |u_j - g6_j|`` (Hairer and Wanner II, p. 22).
+
+        A row whose rate differs while its state matches to the last bit counts as
+        (practically) infinitely stiff, as OrdinaryDiffEq.jl's division makes it.
+        At a stability-limited step the two states can agree to rounding while the
+        stiff rows' rates do not.
+        """
+        largest = 0.0
+        for j in range(n):
+            # branch-free (the LLVM 7 translation rejects what numba makes of the branches):
+            # 0 where neither moved, huge where only the rate did
+            ratio = math.fabs(k[6, j] - k[5, j]) / max(math.fabs(u[j] - g6[j]), 1.0e-30)
+            if ratio > largest:
+                largest = ratio
+        return largest
+
+    @cuda.jit(device=True)
+    def tdense(y, k, h, theta, out):
+        """Tsit5's continuous extension at ``t + theta h``."""
+        b1 = (
+            -1.0530884977290216
+            * theta
+            * (theta - 1.3299890189751412)
+            * (theta * theta - 1.4364028541716351 * theta + 0.7139816917074209)
+        )
+        b2 = (
+            0.1017
+            * theta
+            * theta
+            * (theta * theta - 2.1966568338249754 * theta + 1.2949852507374631)
+        )
+        b3 = (
+            2.490627285651252793
+            * theta
+            * theta
+            * (theta * theta - 2.38535645472061657 * theta + 1.57803468208092486)
+        )
+        b4 = (
+            -16.54810288924490272
+            * (theta - 1.21712927295533244)
+            * (theta - 0.61620406037800089)
+            * theta
+            * theta
+        )
+        b5 = (
+            47.37952196281928122
+            * (theta - 1.203071208372362603)
+            * (theta - 0.658047292653547382)
+            * theta
+            * theta
+        )
+        b6 = (
+            -34.87065786149660974
+            * (theta - 1.2)
+            * (theta - 0.666666666666666667)
+            * theta
+            * theta
+        )
+        b7 = 2.5 * (theta - 1.0) * (theta - 0.6) * theta * theta
+        for j in range(size):
+            out[j] = y[j] + h * (
+                b1 * k[0, j]
+                + b2 * k[1, j]
+                + b3 * k[2, j]
+                + b4 * k[3, j]
+                + b5 * k[4, j]
+                + b6 * k[5, j]
+                + b7 * k[6, j]
+            )
+
+    return {
+        "tstep": tstep,
+        "terr": terr,
+        "teig": teig,
+        "tdense": tdense,
+    }
+
+
+def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
+    """The device functions of the system's steps, by the names the kernel calls them."""
+    n, size, ns = plan.n, plan.size, plan.ns
+    P_LOCAL = plan.p_local
+    lu_dtype = np.float32 if meth.lu_fp32 else _precision.REAL_NP
+    rhs = _wrap_rhs(plan)
+    tangent = make_tangent(rhs, n, P_LOCAL)
+    # None without directions; the device code calls it only in branches it
+    # compiles for a system with some, which ty cannot see.
+    second: Any = make_second_tangent(rhs, n, P_LOCAL) if ns > 0 else None
+    rhs_device = as_cuda_device(rhs)
+    # -- seeds: the direction's dp plus the Hermite coefficients of the inputs' tangents
+    N_DP = plan.n_dp
+    dpc_t = _table(plan.dir_param_col)
+    N_HERMITE = 4 * plan.m
+    HERMITE = hermite_slot(plan.hslot, 0)
+
+    if N_HERMITE:
+
+        @cuda.jit(device=True)
+        def seed(kk, p_local, pbuf, hseed):
+            for c in range(P_LOCAL):
+                pbuf[c] = 0.0
+            col = cuda.const.array_like(dpc_t)[kk]
+            for c in range(N_DP):
+                pbuf[c] = p_local[col + c]
+            for c in range(N_HERMITE):
+                pbuf[HERMITE + c] = hseed[kk, c]
+
+    else:
+
+        @cuda.jit(device=True)
+        def seed(kk, p_local, pbuf, hseed):
+            for c in range(P_LOCAL):
+                pbuf[c] = 0.0
+            col = cuda.const.array_like(dpc_t)[kk]
+            for c in range(N_DP):
+                pbuf[c] = p_local[col + c]
+
+    # -- joint right-hand side [f, J S + J_p] and the sensitivity rows' df/dt --------------
+    # Without directions the sensitivity loops are left out rather than run
+    # zero times: numba types a loop body it never enters, and typing the
+    # tangent call builds a derivative of that arity.
+    if ns > 0:
+
+        @cuda.jit(device=True)
+        def write(z, t, p_local, out, pbuf, hseed, zero):
+            values = rhs_device(z, t, p_local)
+            for j in range(n):
+                out[j] = values[j]
+            tan = cuda.local.array(n, _precision.REAL_T)
+            for kk in range(ns):
+                base = n + kk * n
+                seed(kk, p_local, pbuf, hseed)
+                tangent(tan, z, t, p_local, z[base : base + n], 0.0, pbuf)
+                for r in range(n):
+                    out[base + r] = tan[r]
+
+        @cuda.jit(device=True)
+        def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
+            column = cuda.local.array(n, _precision.REAL_T)
+            for kk in range(ns):
+                base = n + kk * n
+                seed(kk, p_local, pbuf, hseed)
+                second(
+                    column,
+                    z,
+                    t,
+                    p_local,
+                    z[base : base + n],
+                    0.0,
+                    pbuf,
+                    zero[0:n],
+                    1.0,
+                    zero[0:P_LOCAL],
+                    zero[0:n],
+                    0.0,
+                    zero[0:P_LOCAL],
+                )
+                for r in range(n):
+                    dT[base + r] = column[r]
+
+    else:
+
+        @cuda.jit(device=True)
+        def write(z, t, p_local, out, pbuf, hseed, zero):
+            values = rhs_device(z, t, p_local)
+            for j in range(n):
+                out[j] = values[j]
+
+        @cuda.jit(device=True)
+        def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
+            pass
+
+    explicit = _explicit_functions(plan, write, tangent) if meth.explicit else {}
+    if meth.kind == "tsit5":
+        return {
+            "write": write,
+            "seed": seed,
+            "sens_dt": sens_dt,
+            "size": size,
+            "lu_size": 1,
+            "ipiv": 1,
+            **explicit,
+        }
+
+    # -- the matrix ---------------------------------------------------------------------
+    if plan.pattern is None:
+        structure = dense_jacobian(n)
+        factorize, solve_local = R.dense_lu_solver(n)
+        ipiv_size = n
+        store = None
+        lu_size = n * n
+        diagonal = tuple(r * n + r for r in range(n))
+        needs_clear = False
+
+        class _Dense:
+            def slot(self, r, c):
+                return r * n + c
+
+        slots = _Dense()
+    else:
+        solver = sparse_direct_solver_for(plan.pattern, meth.ordering, "never")
+        structure = solver.compressed
+        factorize, solve_local = solver.factorize_local, solver.solve_local
+        ipiv_size = solver.ipiv_size
+        store = structure.store_slots()
+        lu_size = structure.size
+        diagonal = structure.diagonal
+        needs_clear = store is not None and lu_size > int((store >= 0).sum())
+        slots = structure
+    diag_t = np.asarray(diagonal, dtype=np.int32)
+
+    if needs_clear:
+
+        @cuda.jit(device=True)
+        def clear(lu):
+            for i in range(lu_size):
+                lu[i] = lu_dtype(0.0)
+
+    else:
+
+        @cuda.jit(device=True)
+        def clear(lu):
+            pass
+
+    jac = R._make_literal_seed_jacobian(
+        n_vars=n,
+        n_params=P_LOCAL,
+        n_colours=structure.n_colours,
+        store_table=store,
+        namespace=dict(
+            cuda=cuda,
+            float64=_precision.REAL_T,
+            tangent_of=tangent,
+            colour_seeds=structure.seed_table(P_LOCAL),
+            clear_matrix=clear,
+            lu_dtype=lu_dtype,
+        ),
+        inline="never",
+        batch=structure.n_colours + 1,
+        coupling=0,
+    )
+
+    AUTO = meth.kind == "auto"
+    if AUTO:
+        jinf = _jacobian_inf_norm(plan, slots)
+    else:
+        # numba types the branch that never runs: a stub keeps the norm out of the build
+
+        @cuda.jit(device=True)
+        def jinf(neg_a):
+            return 0.0
+
+    # -- one Rodas5P step ---------------------------------------------------------------
+    c_rows = _rows(
+        (
+            (),
+            (R.C21,),
+            (R.C31, R.C32),
+            (R.C41, R.C42, R.C43),
+            (R.C51, R.C52, R.C53, R.C54),
+            (R.C61, R.C62, R.C63, R.C64, R.C65),
+            (R.C71, R.C72, R.C73, R.C74, R.C75, R.C76),
+            (R.C81, R.C82, R.C83, R.C84, R.C85, R.C86, R.C87),
+        )
+    )
+    d_row = (R.D1, R.D2, R.D3, R.D4, R.D5, 0.0, 0.0, 0.0)
+    a_rows = _rows(
+        (
+            (R.A21,),
+            (R.A31, R.A32),
+            (R.A41, R.A42, R.A43),
+            (R.A51, R.A52, R.A53, R.A54),
+            (R.A61, R.A62, R.A63, R.A64, R.A65),
+        )
+    )
+    T_AFTER = (R.C2, R.C3, R.C4, R.C5, 1.0, 1.0, 1.0)
+    GAMMA = R.GAMMA
+
+    if ns == 0:
+
+        @cuda.jit(device=True)
+        def stage_solve(
+            lu, ipiv, rhs_buf, k_stages, s, work, y, p_local, t, pbuf, hseed, zero
+        ):
+            solve_local(lu, ipiv, rhs_buf)
+            for j in range(n):
+                k_stages[s, j] = _precision.REAL_NP(rhs_buf[j])
+
+    else:
+
+        @cuda.jit(device=True)
+        def stage_solve(
+            lu, ipiv, rhs_buf, k_stages, s, work, y, p_local, t, pbuf, hseed, zero
+        ):
+            solve_local(lu, ipiv, rhs_buf)
+            for j in range(n):
+                k_stages[s, j] = _precision.REAL_NP(rhs_buf[j])
+            coupling = cuda.local.array(n, _precision.REAL_T)
+            k_state = cuda.local.array(n, _precision.REAL_T)
+            for j in range(n):
+                k_state[j] = _precision.REAL_NP(k_stages[s, j])
+            for kk in range(ns):
+                base = n + kk * n
+                seed(kk, p_local, pbuf, hseed)
+                second(
+                    coupling,
+                    y,
+                    t,
+                    p_local,
+                    y[base : base + n],
+                    0.0,
+                    pbuf,
+                    k_state,
+                    0.0,
+                    zero[0:P_LOCAL],
+                    zero[0:n],
+                    0.0,
+                    zero[0:P_LOCAL],
+                )
+                for j in range(n):
+                    rhs_buf[j] = lu_dtype(work[base + j] + coupling[j])
+                solve_local(lu, ipiv, rhs_buf)
+                for j in range(n):
+                    k_stages[s, base + j] = _precision.REAL_NP(rhs_buf[j])
+
+    # The state rows go to the solver's buffer, the sensitivity rows stay in
+    # ``work`` until their own solve -- as two loops, never as a branch
+    # choosing between the two arrays, which the compiler turns into a select
+    # of memref descriptors that the LLVM 7 translation cannot type.
+    def make_stage(s):
+        c_row = c_rows[s] or (
+            0.0,
+        )  # stage 0 has no row: its branch is typed, never run
+        d = d_row[s]
+
+        @cuda.jit(device=True)
+        def row(value, j, k_stages, dT, dt_use, inv_dt):
+            """Row ``j`` of the stage's right-hand side, from ``value = f_j(u)``."""
+            if d != 0.0:
+                value = value + dt_use * d * dT[j]
+            if s > 0:
+                acc = c_row[0] * k_stages[0, j]
+                for k in range(1, s):
+                    acc += c_row[k] * k_stages[k, j]
+                value = value + acc * inv_dt
+            return value
+
+        @cuda.jit(device=True)
+        def stage(
+            lu,
+            ipiv,
+            rhs_buf,
+            k_stages,
+            work,
+            dT,
+            y,
+            p_local,
+            t,
+            dt_use,
+            inv_dt,
+            pbuf,
+            hseed,
+            zero,
+        ):
+            for j in range(n):
+                rhs_buf[j] = lu_dtype(row(work[j], j, k_stages, dT, dt_use, inv_dt))
+            for j in range(n, size):
+                work[j] = row(work[j], j, k_stages, dT, dt_use, inv_dt)
+            stage_solve(
+                lu, ipiv, rhs_buf, k_stages, s, work, y, p_local, t, pbuf, hseed, zero
+            )
+
+        return stage
+
+    def make_advance(s):
+        a_row = a_rows[s]
+
+        @cuda.jit(device=True)
+        def advance(u, y, k_stages):
+            for j in range(size):
+                acc = a_row[0] * k_stages[0, j]
+                for k in range(1, s + 1):
+                    acc += a_row[k] * k_stages[k, j]
+                u[j] = y[j] + acc
+
+        return advance
+
+    first_five = _select(
+        "first_five", [make_advance(s) for s in range(5)], "u, y, k_stages"
+    )
+
+    @cuda.jit(device=True)
+    def advance(s, u, y, k_stages):
+        """``u`` after stage ``s``: ``y + sum_k a[s, k] k_k`` for the first five, ``u + k_s`` after."""
+        if s < 5:
+            first_five(s, u, y, k_stages)
+        else:
+            for j in range(size):
+                u[j] += k_stages[s, j]
+
+    # The eight stages are unrolled into the step and the step into the kernel.
+    # A loop over the stages with one call site for the right-hand side compiled
+    # in half the time and ran DISCO's solve 70% slower.
+    args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
+    lines = [f"def run_stages(u, {args}):"]
+    for s in range(8):
+        lines.append(f"    f{s}({args})")
+        if s < 7:
+            lines.append(f"    advance({s}, u, y, k_stages)")
+            lines.append(
+                f"    write(u, t + {float(T_AFTER[s])!r} * dt_use, p_local, work, pbuf, hseed, zero)"
+            )
+    run_stages = compile_device_source(
+        "run_stages",
+        lines,
+        {
+            "advance": advance,
+            "write": write,
+            **{f"f{s}": make_stage(s) for s in range(8)},
+        },
+    )
+
+    @cuda.jit(device=True)
+    def step(
+        y,
+        u,
+        work,
+        dT,
+        k_stages,
+        lu,
+        ipiv,
+        rhs_buf,
+        p_local,
+        t,
+        dt_use,
+        pbuf,
+        hseed,
+        zero,
+        jn,
+    ):
+        inv_dt = 1.0 / dt_use
+        dtgamma_inv = inv_dt / GAMMA
+        diag = cuda.const.array_like(diag_t)
+        jac(y, t, p_local, lu, dT)
+        if AUTO:
+            jn[0] = jinf(lu)
+        sens_dt(y, t, p_local, dT, pbuf, hseed, zero)
+        for d_ in range(n):
+            lu[diag[d_]] += lu_dtype(dtgamma_inv)
+        factorize(lu, ipiv)
+        for j in range(size):
+            u[j] = y[j]
+        write(u, t, p_local, work, pbuf, hseed, zero)
+        run_stages(
+            u,
+            lu,
+            ipiv,
+            rhs_buf,
+            k_stages,
+            work,
+            dT,
+            y,
+            p_local,
+            t,
+            dt_use,
+            inv_dt,
+            pbuf,
+            hseed,
+            zero,
+        )
+
+    return {
+        "step": step,
+        "write": write,
+        "seed": seed,
+        "size": size,
+        "lu_size": lu_size,
+        "ipiv": ipiv_size,
+        **explicit,
+    }
+
+
+def _hermite_writer(plan: _Plan) -> MLIRDispatcher:
+    """Write the inputs' Hermite block for a step into ``p_local``, and their tangents' into ``hseed``."""
+    m, hslot, ns = plan.m, plan.hslot, plan.ns
+
+    @cuda.jit(device=True)
+    def hermite(p_local, hseed, t, h, qa, qa1, qb, qb1):
+        p_local[hslot] = t
+        p_local[hslot + 1] = h
+        for j in range(m):
+            c = hslot + 2 + 4 * j
+            p_local[c] = qa[j]
+            p_local[c + 1] = qa1[j]
+            p_local[c + 2] = qb[j]
+            p_local[c + 3] = qb1[j]
+        for kk in range(ns):
+            for j in range(m):
+                c = 4 * j
+                base = m + kk * m + j
+                hseed[kk, c] = qa[base]
+                hseed[kk, c + 1] = qa1[base]
+                hseed[kk, c + 2] = qb[base]
+                hseed[kk, c + 3] = qb1[base]
+
+    return hermite
+
+
+# --- the kernel ----------------------------------------------------------------------
+
+
+def _make_run(
+    plan: _Plan,
+    options,
+    meth: _Method,
+    fn: dict[str, Any],
+    *,
+    writes: bool = False,
+    waits: bool = False,
+):
+    """One lane's solve, ``run(i, ...)``: the lane's buffers, the warp's votes, the step and the saves.
+
+    With ``writes`` the lane raises its count of published nodes as it writes
+    each, for readers in the same launch, and with ``waits`` it waits for the
+    nodes it reads (:func:`wait_for_nodes`), so one launch can integrate a
+    system and its reader side by side.
+
+    One closure serves every system. Each feature is a constant flag, and the
+    compiler drops a branch on a constant that is false before it types it, so
+    a function the system lacks is ``None`` and never called. A flag is only
+    ever tested on its own (``if FLAG:``), which is the form the compiler
+    prunes. Where a branch touches the arrays its alternative touches, the two
+    are separate ifs and never an if/else, which becomes a select of memref
+    descriptors that the LLVM 7 translation rejects.
+    """
+    from modax import _rodas5P as R
+
+    n, size, P, N_PARAMS = plan.n, plan.size, plan.p_local, plan.n_params
+    MQ, NS1, HCOLS = max(1, plan.mq), max(1, plan.ns), max(1, 4 * plan.m)
+    real = _precision.REAL_NP
+    WRITES, WAITS = writes, waits
+    READS = plan.m > 0  # the system reads inputs from a table
+    UPS = max(1, len(plan.system.input_widths))  # the upstreams it reads
+    ONE, SEVERAL = READS and UPS == 1, READS and UPS > 1
+    HAS_HOOK = plan.system.hook is not None
+    HISTORY = bool(options.save_history)
+    NO_HISTORY = not HISTORY
+    HOOK_READS = HAS_HOOK and READS
+    IMPLICIT, EXPLICIT, AUTO = meth.implicit, meth.explicit, meth.kind == "auto"
+    ZERO, Y_SAVE = max(P, size), size if HAS_HOOK else 1
+    N_ERROR = size if (options.spec is None or options.spec.error_control) else n
+    lu_t = types.float32 if meth.lu_fp32 else _precision.REAL_T
+    LU_SIZE, IPIV_SIZE = fn["lu_size"], fn["ipiv"]
+    # a function the system lacks is ``None``, and its call sits in a pruned branch
+    absent: Any = None
+    step, write = fn.get("step", absent), fn["write"]
+    tstep, terr = fn.get("tstep", absent), fn.get("terr", absent)
+    teig, tdense = fn.get("teig", absent), fn.get("tdense", absent)
+    save_hook = fn.get("save_hook", absent)
+    table_eval, hermite = fn.get("table_eval", absent), fn.get("hermite", absent)
+    pieces_eval = fn.get("pieces_eval", absent)
+    publish, tail = fn.get("publish", absent), fn.get("tail", absent)
+    PUBLISH = plan.system.outputs is not None
+
+    # the controller of each method: its error order, gains and step-ratio bounds
+    E1_R, E2_R, E3_R = meth.rodas_gains.exponents(R.ORDER)
+    E1_T, E2_T, E3_T = meth.tsit_gains.exponents(T.ORDER)
+    PI_R, PID_R = E3_R == 0.0, E3_R != 0.0
+    PI_T, PID_T = E3_T == 0.0, E3_T != 0.0
+    FMIN_R, FMAX_R, FMIN_T, FMAX_T = (
+        R.FACTOR_MIN,
+        R.FACTOR_MAX,
+        T.FACTOR_MIN,
+        T.FACTOR_MAX,
+    )
+    switch = meth.auto
+    STIFF_FIRST = bool(switch.stiff_first) if switch else True
+    DTFAC = float(switch.dtfac) if switch else 1.0
+    STIFFTOL = float(switch.stifftol) if switch else 0.0
+    NONSTIFFTOL = float(switch.nonstifftol) if switch else 0.0
+    MAXSTIFF = int(switch.maxstiffstep) if switch else 0
+    MAXNONSTIFF = int(switch.maxnonstiffstep) if switch else 0
+    STABILITY = TSIT5_STABILITY_SIZE
+
+    @cuda.jit(device=True)
+    def run(
+        i,
+        y0,
+        times_all,
+        params,
+        dt0,
+        rtol,
+        atol,
+        max_steps,
+        time_rows,
+        weights,
+        table,
+        rows,
+        hist,
+        accepted_out,
+        rejected_out,
+        loop_out,
+        hook_out,
+        nodes,
+        node_count,
+        progress,
+    ):
+        # the lanes of this warp that hold a trajectory: every one of them votes below
+        lane_mask = cuda.ballot_sync(0xFFFFFFFF, i < y0.shape[0])  # ty: ignore[unresolved-attribute]
+        if i >= y0.shape[0]:
+            return
+        # one save grid shared by the ensemble, or one row per trajectory
+        n_save = times_all.shape[0] // time_rows
+        t_row = (i if time_rows > 1 else 0) * n_save
+        times = times_all[t_row : t_row + n_save]
+        tf = times[n_save - 1]
+        dt_init = dt0 if dt0 > 0.0 else (tf - times[0]) * 1e-6
+        p_local = cuda.local.array(P, real)
+        pbuf = cuda.local.array(P, real)
+        zero = cuda.local.array(ZERO, real)
+        y_save = cuda.local.array(Y_SAVE, real)
+        for c in range(ZERO):
+            zero[c] = 0.0
+        for c in range(P):
+            p_local[c] = 0.0
+        for c in range(N_PARAMS):
+            p_local[c] = params[i, c]
+        hseed = cuda.local.array((NS1, HCOLS), real)
+        for kk in range(NS1):
+            for c in range(HCOLS):
+                hseed[kk, c] = 0.0
+        if EXPLICIT:
+            tk = cuda.local.array((7, size), real)
+            tg6 = cuda.local.array(size, real)
+            tfb = cuda.local.array(size, real)
+            te = cuda.local.array(size, real)
+            tok = False  # whether tk[0] holds f(t, y)
+        if IMPLICIT:
+            lu = cuda.local.array(LU_SIZE, lu_t)
+            rhsb = cuda.local.array(n, lu_t)
+            ipiv = cuda.local.array(IPIV_SIZE, np.int32)
+            k = cuda.local.array((8, size), lu_t)
+            jn = cuda.local.array(1, real)
+            work = cuda.local.array(size, real)
+            dT = cuda.local.array(size, real)
+            h3 = cuda.local.array(size, real)
+        y = cuda.local.array(size, real)
+        u = cuda.local.array(size, real)
+        wl = cuda.local.array(size, real)
+        for j in range(size):
+            y[j] = y0[i, j]
+            wl[j] = weights[i, j]
+            if HISTORY:
+                hist[i, 0, j] = y0[i, j]
+        t = times[0]
+        save_idx = 1
+        n_steps = 0
+        accepted = 0
+        rejected = 0
+        dt = dt_init
+        ep1 = 1.0
+        ep2 = 1.0
+        lep1 = 0.0
+        if AUTO:
+            # the lane's wish for the next step's method, and the warp's choice
+            want = STIFF_FIRST
+            mode = STIFF_FIRST
+            cnt = 0
+            eig = 0.0
+        if READS:
+            # the inputs: this lane's row of the table, and the piece its time lies in
+            qa = cuda.local.array(MQ, real)
+            qa1 = cuda.local.array(MQ, real)
+            qb = cuda.local.array(MQ, real)
+            qb1 = cuda.local.array(MQ, real)
+            if ONE:
+                # one upstream: its row, the piece the lane's time lies in, the nodes seen
+                row = rows[i, 0]
+                jq = 0
+                seen = 0
+                if WAITS:
+                    seen = wait_for_one(progress, table, row, t, seen)
+                while table[row, jq + 1, 0] < t:
+                    jq += 1
+                table_eval(table, row, jq, t, qa, qa1)
+            if SEVERAL:
+                # the same for each upstream, in arrays
+                rows_i = rows[i]
+                jqs = cuda.local.array(UPS, np.int64)
+                jes = cuda.local.array(UPS, np.int64)
+                seens = cuda.local.array(UPS, np.int64)
+                for uu in range(UPS):
+                    jqs[uu] = 0
+                    jes[uu] = 0
+                    seens[uu] = 0
+                if WAITS:
+                    wait_for_nodes(progress, table, rows_i, t, seens)
+                pieces_eval(table, rows_i, jqs, jqs, t, qa, qa1)
+            hermite(p_local, hseed, t, 1.0, qa, qa1, qa, qa1)
+        if HOOK_READS:
+            # the pieces the last save lay in
+            if ONE:
+                js = 0
+            if SEVERAL:
+                jss = cuda.local.array(UPS, np.int64)
+                for uu in range(UPS):
+                    jss[uu] = 0
+            qs = cuda.local.array(MQ, real)
+            qs1 = cuda.local.array(MQ, real)
+        if HAS_HOOK:
+            # (its extent is read from the array: the kernel does not depend on the number of saves)
+            for j in range(hook_out.shape[1]):
+                hook_out[i, j] = 0.0
+            for j in range(size):
+                y_save[j] = y0[i, j]
+            save_hook(0, y_save, times[0], p_local, hook_out[i], pbuf, hseed)
+        if PUBLISH:
+            # the outputs at the start, then after every accepted step; one node stays
+            # free for the tail
+            fz = cuda.local.array(size, real)
+            nc = 0
+            full = False
+            publish(0, y, t, p_local, nodes[i], pbuf, hseed, zero, fz)
+            if WRITES:
+                cuda.threadfence()  # ty: ignore[unresolved-attribute]
+                cuda.atomic.exch(node_count, i, 1)  # ty: ignore[unresolved-attribute]
+
+        # Every lane of the warp stays in the loop until all are done, so that the warp can vote.
+        while True:
+            running = save_idx < n_save and t < tf and n_steps < max_steps
+            if not cuda.any_sync(lane_mask, running):  # ty: ignore[unresolved-attribute]
+                break
+            if AUTO:
+                # The warp's method for the next step: Rodas5P if any lane about to step wants it.
+                vote = False
+                if cuda.any_sync(lane_mask, running and want):  # ty: ignore[unresolved-attribute]
+                    vote = True
+                if vote and not mode:
+                    dt = dt * DTFAC
+                if mode and not vote:
+                    dt = dt / DTFAC
+                mode = vote
+            if not running:
+                continue  # this lane is done
+            dt_use = dt
+            clamped = False
+            if dt_use < 1e-30:
+                dt_use = 1e-30
+            t_end = t + dt_use
+            # the last step ends at the end of the solve exactly, where a table ends too
+            if t_end >= tf:
+                t_end = tf
+                dt_use = tf - t
+                clamped = True
+            if READS:
+                # the inputs where the step ends, from the table's piece around that time,
+                # and with those where it starts the step's Hermite block
+                # A failed row (its last node is not a number) stops the lane, and
+                # everything it has yet to save shows the failure.
+                if ONE:
+                    je = jq
+                    if WAITS:
+                        seen = wait_for_one(progress, table, row, t_end, seen)
+                    while table[row, je + 1, 0] < t_end:
+                        je += 1
+                    table_eval(table, row, je, t_end, qb, qb1)
+                    if math.isnan(qb[0]):
+                        for jj in range(size):
+                            y[jj] = qb[0]
+                        n_steps = max_steps
+                if SEVERAL:
+                    if WAITS:
+                        wait_for_nodes(progress, table, rows_i, t_end, seens)
+                    if pieces_eval(table, rows_i, jqs, jes, t_end, qb, qb1):
+                        for jj in range(size):
+                            y[jj] = math.nan
+                        n_steps = max_steps
+                hermite(p_local, hseed, t, dt_use, qa, qa1, qb, qb1)
+
+            # which method steps: the system's own, or under Auto the warp's
+            rodas = IMPLICIT
+            if AUTO:
+                rodas = mode
+            if IMPLICIT:
+                if rodas:
+                    step(
+                        y,
+                        u,
+                        work,
+                        dT,
+                        k,
+                        lu,
+                        ipiv,
+                        rhsb,
+                        p_local,
+                        t,
+                        dt_use,
+                        pbuf,
+                        hseed,
+                        zero,
+                        jn,
+                    )
+                    err_local = 0.0
+                    for r in range(size):
+                        y_new = u[r] + k[7, r]
+                        scale = atol + rtol * max(math.fabs(y[r]), math.fabs(y_new))
+                        e = wl[r] * k[7, r] / scale
+                        err_local += e * e
+                    err_norm = math.sqrt(err_local / N_ERROR)
+                    accept = err_norm <= 1.0 and not math.isnan(err_norm)
+                    if math.isnan(err_norm) or err_norm > 1e18:
+                        own_err = 1e18
+                    elif err_norm == 0.0:
+                        own_err = 1e-18
+                    else:
+                        own_err = err_norm
+                    lse = math.log(own_err)
+                    if PI_R:
+                        # err^E1 ep1^E2 as one exp of the logs, the history's log kept from its own step
+                        factor = SAFETY * math.exp(E1_R * lse + E2_R * lep1)
+                    if PID_R:
+                        factor = SAFETY * own_err**E1_R * ep1**E2_R * ep2**E3_R
+                    if factor < FMIN_R:
+                        factor = FMIN_R
+                    elif factor > FMAX_R:
+                        factor = FMAX_R
+                    dt_new = dt_use * factor
+            if EXPLICIT:
+                if not rodas:
+                    if not tok:
+                        write(y, t, p_local, tfb, pbuf, hseed, zero)
+                        for j in range(size):
+                            tk[0, j] = tfb[j]
+                        tok = True
+                    tstep(y, u, tg6, tk, tfb, p_local, t, dt_use, pbuf, hseed, zero)
+                    terr(tk, dt_use, te)
+                    err_local = 0.0
+                    for r in range(size):
+                        y_new = u[r]
+                        scale = atol + rtol * max(math.fabs(y[r]), math.fabs(y_new))
+                        e = wl[r] * te[r] / scale
+                        err_local += e * e
+                    err_norm = math.sqrt(err_local / N_ERROR)
+                    accept = err_norm <= 1.0 and not math.isnan(err_norm)
+                    if math.isnan(err_norm) or err_norm > 1e18:
+                        own_err = 1e18
+                    elif err_norm == 0.0:
+                        own_err = 1e-18
+                    else:
+                        own_err = err_norm
+                    lse = math.log(own_err)
+                    if PI_T:
+                        factor = SAFETY * math.exp(E1_T * lse + E2_T * lep1)
+                    if PID_T:
+                        factor = SAFETY * own_err**E1_T * ep1**E2_T * ep2**E3_T
+                    if factor < FMIN_T:
+                        factor = FMIN_T
+                    elif factor > FMAX_T:
+                        factor = FMAX_T
+                    dt_new = dt_use * factor
+            if accept:
+                ep2 = ep1
+                ep1 = own_err
+                lep1 = lse
+            # a step cut short by the end of the solve does not lower the proposal
+            if accept and clamped and dt_new < dt:
+                dt_new = dt
+            dt = dt_new
+            if accept:
+                t_old = t
+                saves = save_idx < n_save and times[save_idx] <= t_end + 1e-12 * max(
+                    1.0, math.fabs(times[save_idx])
+                )
+                if IMPLICIT:
+                    # The continuous extension's three stage combinations, once a step that
+                    # saves. work and dT are free until the next step rewrites them.
+                    if rodas and saves:
+                        for jj in range(size):
+                            work[jj] = (
+                                25.948786856663858 * k[0, jj]
+                                - 2.5579724845846235 * k[1, jj]
+                                + 10.433815404888879 * k[2, jj]
+                                - 2.3679251022685204 * k[3, jj]
+                                + 0.524948541321073 * k[4, jj]
+                                + 1.1241088310450404 * k[5, jj]
+                                + 0.4272876194431874 * k[6, jj]
+                                - 0.17202221070155493 * k[7, jj]
+                            )
+                            dT[jj] = (
+                                -9.91568850695171 * k[0, jj]
+                                - 0.9689944594115154 * k[1, jj]
+                                + 3.0438037242978453 * k[2, jj]
+                                - 24.495224566215796 * k[3, jj]
+                                + 20.176138334709044 * k[4, jj]
+                                + 15.98066361424651 * k[5, jj]
+                                - 6.789040303419874 * k[6, jj]
+                                - 6.710236069923372 * k[7, jj]
+                            )
+                            h3[jj] = (
+                                11.419903575922262 * k[0, jj]
+                                + 2.8879645146136994 * k[1, jj]
+                                + 72.92137995996029 * k[2, jj]
+                                + 80.12511834622643 * k[3, jj]
+                                - 52.072871366152654 * k[4, jj]
+                                - 59.78993625266729 * k[5, jj]
+                                - 0.15582684282751913 * k[6, jj]
+                                + 4.883087185713722 * k[7, jj]
+                            )
+                while save_idx < n_save and times[save_idx] <= t_end + 1e-12 * max(
+                    1.0, math.fabs(times[save_idx])
+                ):
+                    theta = (times[save_idx] - t_old) / dt_use
+                    theta1 = 1.0 - theta
+                    if IMPLICIT:
+                        if rodas:
+                            # the Rosenbrock continuous extension
+                            for jj in range(size):
+                                y_new = u[jj] + k[7, jj]
+                                val = theta1 * y[jj] + theta * (
+                                    y_new
+                                    + theta1
+                                    * (work[jj] + theta * (dT[jj] + theta * h3[jj]))
+                                )
+                                if HISTORY:
+                                    hist[i, save_idx, jj] = val
+                                if HAS_HOOK:
+                                    y_save[jj] = val
+                    if EXPLICIT:
+                        if not rodas:
+                            # Tsit5's continuous extension
+                            tdense(y, tk, dt_use, theta, tfb)
+                            for jj in range(size):
+                                if HISTORY:
+                                    hist[i, save_idx, jj] = tfb[jj]
+                                if HAS_HOOK:
+                                    y_save[jj] = tfb[jj]
+                    if HOOK_READS:
+                        # The step's polynomial is what the step integrates against, and inside
+                        # a long step it is not the table. A save reads the table's own piece
+                        # around its time, as a block that holds those values wherever it is
+                        # evaluated. The next step writes its own block before anything reads one.
+                        if ONE:
+                            if js < jq:
+                                js = jq
+                            while table[row, js + 1, 0] < times[save_idx]:
+                                js += 1
+                            table_eval(table, row, js, times[save_idx], qs, qs1)
+                        if SEVERAL:
+                            for uu in range(UPS):
+                                if jss[uu] < jqs[uu]:
+                                    jss[uu] = jqs[uu]
+                            pieces_eval(
+                                table, rows_i, jss, jss, times[save_idx], qs, qs1
+                            )
+                        hermite(p_local, hseed, times[save_idx], 1.0, qs, qs1, qs, qs1)
+                    if HAS_HOOK:
+                        save_hook(
+                            save_idx,
+                            y_save,
+                            times[save_idx],
+                            p_local,
+                            hook_out[i],
+                            pbuf,
+                            hseed,
+                        )
+                    save_idx += 1
+                if IMPLICIT:
+                    if rodas:
+                        if AUTO:
+                            eig = jn[0]
+                            tok = False
+                        for jj in range(size):
+                            y[jj] = u[jj] + k[7, jj]
+                if EXPLICIT:
+                    if not rodas:
+                        if AUTO:
+                            eig = teig(u, tg6, tk)
+                        for jj in range(size):
+                            y[jj] = u[jj]
+                        for jj in range(size):
+                            tk[0, jj] = tk[6, jj]  # first same as last
+                t = t_end
+                accepted += 1
+                if PUBLISH:
+                    if nc + 2 < nodes.shape[1]:
+                        nc += 1
+                        publish(nc, y, t, p_local, nodes[i], pbuf, hseed, zero, fz)
+                        if WRITES:
+                            cuda.threadfence()  # ty: ignore[unresolved-attribute]
+                            cuda.atomic.exch(node_count, i, nc + 1)  # ty: ignore[unresolved-attribute]
+                    else:
+                        # out of nodes: the lane stops, and its readers with it
+                        full = True
+                        n_steps = max_steps
+                if READS:
+                    # the next step starts where this one ended, in the same piece of the table
+                    for j in range(MQ):
+                        qa[j] = qb[j]
+                        qa1[j] = qb1[j]
+                    if ONE:
+                        jq = je
+                    if SEVERAL:
+                        for uu in range(UPS):
+                            jqs[uu] = jes[uu]
+            else:
+                rejected += 1
+                if AUTO:
+                    # a rejected attempt counts towards the switch too (its estimate is the attempt's own)
+                    if mode:
+                        eig = jn[0]
+                    if not mode:
+                        eig = teig(u, tg6, tk)
+            if AUTO:
+                # Count stiff and non-stiff steps in a row and turn the lane's wish over when a
+                # count passes its limit, after every attempt, accepted or not, as
+                # OrdinaryDiffEq.jl's ``choose_algorithm!`` runs in each step's footer. Stiff: an
+                # explicit step of the next size would leave Tsit5's stability region.
+                stiffness = eig * dt / STABILITY
+                stol = NONSTIFFTOL
+                if mode:
+                    stol = STIFFTOL
+                if stiffness > stol:
+                    if cnt < 0:
+                        cnt = 0
+                    cnt += 1
+                if not (stiffness > stol):
+                    if cnt > 0:
+                        cnt = 0
+                    cnt -= 1
+                if cnt > MAXSTIFF:
+                    want = True
+                if cnt < -MAXNONSTIFF:
+                    want = False
+            n_steps += 1
+
+        # save times past this trajectory's own end hold its final state
+        while save_idx < n_save:
+            for jj in range(size):
+                if HISTORY:
+                    hist[i, save_idx, jj] = y[jj]
+                if HAS_HOOK:
+                    y_save[jj] = y[jj]
+            if HAS_HOOK:
+                save_hook(
+                    save_idx, y_save, times[save_idx], p_local, hook_out[i], pbuf, hseed
+                )
+            save_idx += 1
+        if NO_HISTORY:
+            for jj in range(size):
+                hist[i, 0, jj] = y[jj]
+        accepted_out[i] = accepted
+        rejected_out[i] = rejected
+        loop_out[i] = n_steps
+        if PUBLISH:
+            tail(nc + 1, nodes[i], times[0], full or t < tf)
+            if WRITES:
+                # the tail too, which a reader past the last node waits for
+                cuda.threadfence()  # ty: ignore[unresolved-attribute]
+                cuda.atomic.exch(node_count, i, nc + 2)  # ty: ignore[unresolved-attribute]
+            if not WRITES:
+                node_count[i] = nc + 1
+
+    # The table and each trajectory's row of it come before the outputs when the system reads
+    # inputs, and the nodes and their count after them when it publishes outputs. A system
+    # without either hands ``run`` arrays of the same types, which it never touches.
+    return run
+
+
+_INPUTS = "y0, times_all, params, dt0, rtol, atol, max_steps, time_rows, weights"
+_OUTPUTS = "hist, accepted_out, rejected_out, loop_out, hook_out"
+
+
+def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: int):
+    """The kernel of one system: a lane per trajectory, each running :func:`_make_run`'s ``run``.
+
+    The table and each trajectory's row of it come before the outputs when the
+    system reads inputs, and the nodes and their count after them when it
+    publishes outputs. A system without either hands ``run`` arrays of the
+    same types, which it never touches.
+    """
+    run = _make_run(plan, options, meth, fn)
+    reads, publishes = plan.m > 0, plan.system.outputs is not None
+    table = "table, rows" if reads else ""
+    published = "nodes, node_count" if publishes else ""
+    params = ", ".join(x for x in (_INPUTS, table, _OUTPUTS, published) if x)
+    lines = [
+        f"def kernel({params}):",
+        f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
+        f"    run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
+        f"{published or 'hist, accepted_out'}, accepted_out)",
+    ]
+    kernel = exec_source("kernel", lines, {"run": run, "cuda": cuda})
+    return kernel
+
+
+def _build(system: System, n_params: int, options):
+    """The plan, the method and the device functions of one system's kernel."""
+    from modax import _rodas5P as R
+
+    plan = plan_system(system, n_params, options.spec)
+    # numba's SSA pass recurses once per basic block, and this kernel has many.
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
+    meth = resolve_method(plan, options)
+    fn: dict[str, Any] = dict(_step_functions(plan, options, R, meth))
+    fn["save_hook"] = _make_hook(plan, fn["seed"])
+    fn["publish"] = _make_publisher(plan, fn["write"], fn["seed"])
+    if fn["publish"] is not None:
+        fn["tail"] = tail_fn(int(system.n_outputs), 1 + plan.ns)
+    if plan.m:
+        if len(plan.system.input_widths) > 1:
+            fn["pieces_eval"] = table_eval_fn(plan.system.input_widths, plan.ns)
+        else:
+            fn["table_eval"] = one_table_eval_fn(plan.m, plan.ns)
+        fn["hermite"] = _hermite_writer(plan)
+    return plan, meth, fn
+
+
+def _jit_kernel(kernel, options):
+    jit_options: dict[str, Any] = (
+        {}
+        if options.max_registers is None
+        else {"max_registers": options.max_registers}
+    )
+    compiled = cuda.jit(**jit_options)(kernel)
+    if options.cache:
+        enable_content_cache(compiled)
+    return compiled
+
+
+@functools.cache
+def make_generated_kernel(system: System, n_params: int, options):
+    """The kernel of one system, one trajectory per thread.
+
+    ``options`` is the :class:`~modax._options.KernelOptions`. Returns
+    ``(kernel, trajectories_per_block)``. The kernel takes the standard
+    argument list, with the table and each trajectory's row of it before the
+    outputs when the system reads inputs.
+    """
+    plan, meth, fn = _build(system, n_params, options)
+    tpb = int(options.trajectories_per_block)
+    return _jit_kernel(_make_kernel(plan, options, meth, fn, tpb), options), tpb
+
+
+@functools.cache
+def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
+    """One kernel that integrates every block of a graph side by side.
+
+    ``systems``, ``n_params`` and ``options`` hold one entry per block, in an
+    order where every block comes after the blocks it reads. Each block's
+    lanes take the next CUDA blocks of the launch, so every lane a reader
+    waits on is resident before it waits. A block with readers publishes its
+    nodes into one shared table as it accepts steps, at its own rows of it,
+    and raises a count per row after each; a reader waits on those counts
+    for the nodes it reads. The kernel takes the scalars, the zeros the
+    counts start from, each block's inputs (``y0``, save times, parameters,
+    error weights, time rows, and a reader's rows of the table), the table
+    and its counts, then each block's outputs. The last block's options
+    supply the register cap and the block size of all.
+    """
+    tpb = int(options[-1].trajectories_per_block)
+    runs: dict[str, Any] = {"cuda": cuda}
+    header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
+    outputs = ["nodes", "count"]
+    # every block's first CUDA block and first row of the table, then one branch each,
+    # as separate ifs: an if/elif chain over three runs came out as bitcode libNVVM's
+    # LLVM 7 reader rejects ("Inserted value type doesn't match aggregate type")
+    bounds = ["    b = cuda.blockIdx.x", "    start_0 = 0", "    row_0 = 0"]
+    branches: list[str] = []
+    for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
+        plan, meth, fn = _build(system, n, opts)
+        reads, publishes = plan.m > 0, system.outputs is not None
+        runs[f"run_{k}"] = _make_run(
+            plan, opts, meth, fn, writes=publishes, waits=reads
+        )
+        header += [f"y0_{k}", f"t_{k}", f"p_{k}", f"w_{k}", f"trows_{k}"]
+        if reads:
+            header.append(f"rows_{k}")
+        outs = [f"hist_{k}", f"acc_{k}", f"rej_{k}", f"loop_{k}", f"hook_{k}"]
+        outputs += outs
+        bounds += [
+            f"    start_{k + 1} = start_{k} + (y0_{k}.shape[0] + {tpb - 1}) // {tpb}",
+            f"    row_{k + 1} = row_{k}" + (f" + y0_{k}.shape[0]" if publishes else ""),
+        ]
+        table = f"nodes, rows_{k}" if reads else f"hist_{k}, acc_{k}"
+        written = (
+            f"nodes[row_{k}:], count[row_{k}:]" if publishes else f"hist_{k}, acc_{k}"
+        )
+        progress = "count" if reads else f"acc_{k}"
+        branches += [
+            f"    if b >= start_{k} and b < start_{k + 1}:",
+            f"        run_{k}((b - start_{k}) * {tpb} + cuda.threadIdx.x, y0_{k}, t_{k},",
+            f"              p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, {table},",
+            f"              {', '.join(outs)}, {written}, {progress})",
+        ]
+    body = bounds + branches
+    lines = [f"def kernel({', '.join(header + outputs)}):", *body]
+    kernel = exec_source("kernel", lines, runs)
+    return _jit_kernel(kernel, options[-1]), tpb
+
+
+@functools.cache
+def state_outputs(n: int, reads: bool) -> Callable[..., tuple[float, ...]]:
+    """``(y, t, p[, u]) -> y`` as a tuple: a block's outputs when it has no save hook."""
+    args = "y, t, p, u" if reads else "y, t, p"
+    lines = [
+        f"def state({args}):",
+        f"    return ({', '.join(f'y[{j}]' for j in range(n))},)",
+    ]
+    return exec_source("state", lines)

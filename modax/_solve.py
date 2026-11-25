@@ -5,14 +5,14 @@ from __future__ import annotations
 import functools
 import gc
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from modax import _rodas5P, _tsit5
-from modax._hierarchy import Block, Hierarchy, as_hierarchy, make_hierarchy_kernel
+from modax._generated import System, make_generated_kernel
 from modax._jax_common import (
     ensemble_ffi_call,
     make_custom_vmap_solver,
@@ -34,26 +34,19 @@ from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
 from modax._params import Params, param_leaves, param_width
 from modax._sensitivity import (
     DirectionalSolver,
-    RawOutput,
     SensitivitySpec,
     make_sensitivity_solver,
-    own_params,
     quantity_count,
-    quantity_hook,
 )
 from modax._sensitivity import clear_caches as clear_sensitivity_caches
-from modax._sparsity import Pattern, normalize_sparsity, pattern_mask
-from modax._split import SplitHierarchy, make_split_kernel
+from modax._sparsity import Pattern, normalize_sparsity
 
 if TYPE_CHECKING:
     from modax._sparsity import Sparsity
 
-System = OdeFn | Hierarchy | SplitHierarchy
-"""What a kernel integrates: a plain right-hand side, a hierarchy or a split system."""
-
 
 def solve(
-    ode_fn: OdeFn | Block | Hierarchy,
+    ode_fn: OdeFn,
     y0: ArrayLike,
     t_span: ArrayLike,
     params: Params,
@@ -76,14 +69,21 @@ def solve(
 ) -> SolveOutput | HookedOutput:
     """Integrate an ensemble of ODE trajectories.
 
-    ``ode_fn`` is a plain right-hand side, a :class:`~modax.Block`, a
-    :class:`~modax.Hierarchy`, or a system split by
-    :meth:`Hierarchy.from_sparsity <modax.Hierarchy.from_sparsity>`.
     ``method`` picks the stepper: :class:`~modax.Rodas5P` (the default),
     :class:`~modax.Tsit5`, or :class:`~modax.Auto`, which switches between
     them. The method object holds its own numerical options, and the
-    arguments here cover the problem and the launch. In a hierarchy,
-    ``method`` steps every block that names no method of its own.
+    arguments here cover the problem and the launch.
+
+    A list of :class:`~modax.Block` in place of ``ode_fn`` solves a graph of
+    systems together, each reading the outputs of the blocks it names: a
+    background that many trajectories share, integrated once per distinct
+    background, and the perturbations that read it. A block's outputs are
+    its save hook's quantities, or its state without a hook. It publishes
+    them at every step it accepts, and its readers' callbacks take them at
+    ``t`` as a fourth argument. ``y0`` and ``error_weights`` then hold one
+    entry per block, ``params`` is shared, and the solve returns a tuple of
+    what each block alone would return. The method, sparsity, save hook and
+    history flag belong to each block.
 
     The solve is ``jit``-traceable, and an outer ``jax.vmap`` becomes one
     larger ensemble launch. ``jax.jvp`` and ``jax.jacfwd`` differentiate it
@@ -95,29 +95,29 @@ def solve(
     ``jax.jacfwd`` does, and transposes the resulting Jacobian: it costs
     what forward mode costs, and ``jit`` must sit outside it. A trajectory
     and its directions share one thread, unless ``max_directions_per_thread``
-    spreads them over replicas. That works for Tsit5 and Rodas5P on plain systems
-    and for Rodas5P blocks in a hierarchy.
+    spreads them over replicas. Derivatives pass through blocks in both
+    modes, a parameter both blocks read counting once.
 
     Args:
-        ode_fn: The right-hand side ``(y, t, p) -> tuple`` of scalars, a
-            :class:`~modax.Block`, a :class:`~modax.Hierarchy`, or the result
-            of :meth:`Hierarchy.from_sparsity
-            <modax.Hierarchy.from_sparsity>`. A plain function is
-            ``cuda.jit``-ed for you. See Writing ODE callbacks.
-        y0: Initial state, ``(n_vars,)`` or ``(N, n_vars)``. Every trajectory
-            shares a 1-D state. For a hierarchy, the blocks' states upstream
-            first (or in its ``layout``'s order).
+        ode_fn: The right-hand side ``(y, t, p) -> tuple`` of scalars. A
+            plain function is ``cuda.jit``-ed for you. See Writing ODE
+            callbacks. Or a list of :class:`~modax.Block`, each reading the
+            blocks it names.
+        y0: Initial state, ``(n_vars,)`` or ``(*batch, n_vars)``. Every
+            trajectory shares a 1-D state. With blocks, a tuple of one per
+            block.
         t_span: Save times, ``(n_save,)`` shared by the ensemble or
-            ``(N, n_save)`` with one increasing row per trajectory. A row's
-            first entry is where that trajectory starts and its last where it
-            stops, so trajectories can start and end at times of their own.
-            Not differentiable.
-        params: Parameters: an array, ``(n_params,)`` or ``(N, n_params)``,
-            or a pytree of them (a tuple, a dict) whose leaves are ``()``,
-            ``(k,)`` or ``(N, k)`` and concatenate, in ``jax.tree.leaves``
-            order, into the row ``ode_fn`` sees. ``N`` comes
-            from whichever of ``y0``, ``params`` and ``t_span`` has a batch
-            axis. Batched ones must agree.
+            ``(*batch, n_save)`` with one increasing row per trajectory. A
+            row's first entry is where that trajectory starts and its last
+            where it stops, so trajectories can start and end at times of
+            their own. Not differentiable.
+        params: Parameters: an array, ``(n_params,)`` or ``(*batch,
+            n_params)``, or a pytree of them (a tuple, a dict) whose leaves
+            are ``()``, ``(k,)`` or ``(*batch, k)`` and concatenate, in
+            ``jax.tree.leaves`` order, into the row ``ode_fn`` sees. The
+            ensemble's batch shape is the broadcast of the batch shapes of
+            ``y0``, ``params`` and ``t_span``, so an ensemble may be
+            ``(N,)`` or any shape, and a 1-D input is shared by all of it.
         method: :class:`~modax.Rodas5P` (``None`` means ``Rodas5P()``),
             :class:`~modax.Tsit5` or :class:`~modax.Auto`.
         rtol: Relative tolerance of the weighted RMS error norm.
@@ -129,7 +129,7 @@ def solve(
             Save times it did not reach hold its final state.
         error_weights: Per-component weights of the error norm, ``(n_vars,)``
             or ``(N, n_vars)``. A zero takes a component out of step-size
-            control.
+            control. With blocks, a tuple of one per block.
         return_stats: Also return a dict of per-trajectory step counters,
             ``accepted_steps``, ``rejected_steps`` and ``loop_steps``, each
             ``(N,)``.
@@ -138,7 +138,7 @@ def solve(
             pairs. It must cover every structural nonzero. Rodas5P colours the
             Jacobian's columns (one AD sweep per colour, not per column) and
             compiles a sparse direct LU for the pattern. Tsit5 forms no
-            Jacobian and ignores it. A hierarchy's blocks carry their own.
+            Jacobian and ignores it.
         sens_error_control: Hold the sensitivities to the tolerance too, when
             differentiated. ``False`` takes them out of step-size control, so
             the joint solve takes the plain solve's steps.
@@ -149,8 +149,7 @@ def solve(
             its own beside a copy of the trajectory, so a small ensemble's
             directions run side by side. Every copy repeats the primal.
         save_hook: A function ``(y, t, p) -> tuple`` of quantities to keep
-            at every save time, shaped like ``ode_fn`` and compiled the same
-            way. The solve returns ``(history, quantities)``, the quantities
+            at every save time, shaped like ``ode_fn`` and compiled the same way. The solve returns ``(history, quantities)``, the quantities
             ``(N, n_save, n_out)`` with ``n_out`` the length of the tuple the
             hook returns. They are differentiable like the history.
         save_history: ``False`` keeps only the final state, for a hook that
@@ -163,18 +162,50 @@ def solve(
             built it, so a later process loads it.
 
     Returns:
-        The integration history, ``(N, n_save, n_vars)``. With
+        The integration history, ``(*batch, n_save, n_vars)``, with
+        ``batch`` the ensemble's shape, ``(N,)`` for 2-D inputs. With
         ``return_stats``, ``(history, stats)``. With a save hook,
-        ``(history, quantities)`` or ``(history, quantities, stats)``.
+        ``(history, quantities)`` or ``(history, quantities, stats)``. With
+        blocks, a tuple of that per block.
 
     Raises:
         TypeError: If ``method`` is not a Rodas5P, Tsit5 or Auto, or a
             ``save_hook`` does not return a tuple of numbers.
-        ValueError: If ``t_span``'s rows disagree with the ensemble, a
-            hierarchy or split system gets a ``sparsity`` or a ``y0`` of the
-            wrong width, ``save_history=False`` comes without a hook, or
-            ``max_directions_per_thread`` is below 1.
+        ValueError: If ``t_span``'s rows disagree with the ensemble,
+            ``save_history=False`` comes without a hook,
+            ``max_directions_per_thread`` is below 1, or the batch shapes of
+            ``y0``, ``params`` and ``t_span`` do not broadcast.
     """
+    if isinstance(ode_fn, (list, tuple)):
+        if not (
+            method is None and sparsity is None and save_hook is None and save_history
+        ):
+            raise ValueError(
+                "a solve of blocks takes method, sparsity, save_hook and "
+                "save_history on each modax.Block"
+            )
+        from modax._blocks import solve_blocks
+
+        return cast(
+            Any,
+            solve_blocks(
+                ode_fn,
+                cast(Any, y0),
+                t_span,
+                params,
+                rtol=rtol,
+                atol=atol,
+                first_step=first_step,
+                max_steps=max_steps,
+                error_weights=cast(Any, error_weights),
+                return_stats=return_stats,
+                sens_error_control=sens_error_control,
+                max_directions_per_thread=max_directions_per_thread,
+                trajectories_per_block=trajectories_per_block,
+                max_registers=max_registers,
+                cache=cache,
+            ),
+        )
     method = Rodas5P() if method is None else method
     if not isinstance(method, (Rodas5P, Tsit5, Auto)):
         raise TypeError(f"method must be Rodas5P, Tsit5 or Auto, got {method!r}")
@@ -186,12 +217,23 @@ def solve(
     if save_hook is None and not save_history:
         raise ValueError("save_history=False needs a save_hook to consume the saves")
     n_vars = int(jnp.shape(y0)[-1])
-    system, pattern, max_driver = _system(ode_fn, method, n_vars, sparsity)
     n_params = param_width(params)
+    n_hook = 0
     if save_hook is not None:
         # Typed here, on the host, so a hook of the wrong shape fails before
         # any tracing does.
-        quantity_count(save_hook, n_vars, n_params)
+        n_hook = quantity_count(save_hook, n_vars, n_params)
+    # Normalised here because the kernel builders cache on it, and a pattern
+    # has to arrive as the same hashable value twice.
+    pattern = None if sparsity is None else normalize_sparsity(sparsity, n_vars)
+    system = _system(
+        ode_fn,
+        n_vars,
+        0,
+        pattern,
+        save_hook,
+        n_hook,
+    )
     options = KernelOptions(
         method=method,
         trajectories_per_block=(
@@ -199,14 +241,17 @@ def solve(
             if trajectories_per_block is None
             else int(trajectories_per_block)
         ),
-        sparsity=pattern,
+        sparsity=None if isinstance(method, Tsit5) else pattern,
         max_registers=max_registers,
-        save_hook=save_hook,
         save_history=bool(save_history),
-        split_max_driver=max_driver,
         cache=bool(cache),
     )
+    leaves = param_leaves(params)
+    batch, y0, t_span, leaves, error_weights = _flatten_batch(
+        y0, t_span, leaves, error_weights
+    )
     settings = SolveSettings(rtol, atol, first_step, max_steps, error_weights)
+    counted = return_stats
 
     # The JVP rule wraps the vmap-aware solvers rather than the other way
     # round: custom_vmap's own JVP path instantiates symbolic zeros, which is
@@ -217,11 +262,11 @@ def solve(
             system,
             options=options,
             settings=settings,
-            return_stats=return_stats,
+            return_stats=counted,
         )
     )
 
-    def directional(n_columns: int) -> DirectionalSolver:
+    def directional(n_columns: int | None) -> DirectionalSolver:
         # The kernel integrates a column per direction, seeded with that
         # direction's window of the parameter row.
         def run_for(n_dirs: int, copies: int = 1):
@@ -239,7 +284,7 @@ def solve(
                     ),
                 ),
                 settings=replace(settings, error_weights=weights),
-                return_stats=return_stats,
+                return_stats=counted,
             )
 
         return make_directional_solver(
@@ -249,7 +294,6 @@ def solve(
             max_directions_per_thread=max_directions_per_thread,
         )
 
-    leaves = param_leaves(params)
     hist, quantities, stats = make_sensitivity_solver(
         primal_solver,
         directional,
@@ -261,62 +305,87 @@ def solve(
         out += (quantities[:, :, 0],)  # the values alone: (N, n_save, n_out)
     if return_stats:
         out += (stats,)
+    if len(batch) > 1:
+        # the ensemble's own shape in place of its flat trajectory axis
+        out = jax.tree_util.tree_map(lambda a: a.reshape(batch + a.shape[1:]), out)
     return cast(Any, out[0] if len(out) == 1 else out)
 
 
-def _system(
-    ode_fn: OdeFn | Block | Hierarchy | SplitHierarchy,
-    method: Method,
-    n_vars: int,
-    sparsity: Sparsity | None,
-) -> tuple[System, Pattern | None, int]:
-    """What the kernel integrates, the Jacobian pattern it gets, and the split's driver bound.
+def _flatten_batch(
+    y0: ArrayLike,
+    t_span: ArrayLike,
+    leaves: tuple[jax.Array, ...],
+    error_weights: ArrayLike | None,
+) -> tuple[tuple[int, ...], Any, Any, tuple[jax.Array, ...], Any]:
+    """The ensemble's batch shape, and its inputs with that shape flattened to one axis.
 
-    The method picks the kernel of a plain system, and nothing else does:
-    Rodas5P and Tsit5 have kernels of their own, and ``Auto`` runs as a
-    one-block hierarchy.
+    The batch shape is the broadcast of the leading shapes of ``y0``, the
+    parameter leaves and ``t_span``, each ``()`` for a 1-D array. A 1-D
+    ``y0``, leaf or ``t_span`` stays 1-D, shared by the ensemble, unless the
+    batch shape has more than one axis, when ``y0`` and the leaves are
+    broadcast and flattened to ``(N, ...)`` and a batched ``t_span`` with
+    them.
     """
-    if isinstance(ode_fn, SplitHierarchy):
-        if sparsity is not None:
-            raise ValueError("a split system carries its own pattern; pass none")
-        if ode_fn.n != n_vars:
-            raise ValueError(f"the split system has {ode_fn.n} states, y0 {n_vars}")
-        return ode_fn, ode_fn.sparsity, ode_fn.max_driver
-    hierarchy = as_hierarchy(ode_fn)
-    if hierarchy is not None:
-        if hierarchy.n_vars != n_vars:
-            raise ValueError(
-                f"the hierarchy has {hierarchy.n_vars} states, y0 has {n_vars}"
-            )
-        if sparsity is not None:
-            raise ValueError(
-                "a hierarchy's blocks carry their own sparsity; pass none to solve"
-            )
-        return hierarchy, None, 16
-    rhs = cast(OdeFn, ode_fn)
-    if isinstance(method, Tsit5):
-        return rhs, None, 16
-    # Normalised here because the kernel builders cache on it, and a pattern
-    # has to arrive as the same hashable value twice.
-    pattern = None if sparsity is None else normalize_sparsity(sparsity, n_vars)
-    if isinstance(method, Auto):
-        return (
-            cast(Hierarchy, as_hierarchy(_one_block(rhs, n_vars, pattern, method))),
-            None,
-            16,
+
+    def leading(a: Any, core: int) -> tuple[int, ...]:
+        return tuple(jnp.shape(a)[:-core]) if jnp.ndim(a) > core else ()
+
+    shapes = [leading(y0, 1), leading(t_span, 1), *(leading(a, 1) for a in leaves)]
+    try:
+        batch = tuple(jnp.broadcast_shapes(*shapes))
+    except ValueError as e:
+        if all(len(shape) <= 1 for shape in shapes):
+            # the launch's own checks name which rows disagree
+            return (), y0, t_span, leaves, error_weights
+        raise ValueError(
+            f"the batch shapes of y0, t_span and params do not broadcast: {shapes}"
+        ) from e
+    if len(batch) <= 1:
+        return batch, y0, t_span, leaves, error_weights
+    n = int(np.prod(batch))
+
+    def flat(a: Any) -> jax.Array:
+        return _flat(jnp.asarray(a), batch)
+
+    y0 = flat(y0)
+    leaves = tuple(flat(a) for a in leaves)
+    if jnp.ndim(t_span) > 1:
+        t_span = flat(t_span)
+    if error_weights is not None and np.ndim(error_weights) > 1:
+        w = np.asarray(error_weights)
+        error_weights = np.broadcast_to(w, batch + w.shape[-1:]).reshape(
+            (n,) + w.shape[-1:]
         )
-    return rhs, pattern, 16
+    return batch, y0, t_span, leaves, error_weights
+
+
+@functools.partial(jax.jit, static_argnums=1)
+def _flat(a: jax.Array, batch: tuple[int, ...]) -> jax.Array:
+    """``a`` broadcast to ``batch + a.shape[-1:]`` and flattened to ``(N, k)``, in one dispatch."""
+    n = int(np.prod(batch))
+    return jnp.broadcast_to(a, batch + a.shape[-1:]).reshape((n,) + a.shape[-1:])
 
 
 @functools.cache
-def _one_block(rhs: OdeFn, n: int, pattern: Pattern | None, method: Method) -> Block:
-    """Wrap a plain system as a one-block hierarchy, the same object every call.
+def _system(
+    rhs: OdeFn,
+    n: int,
+    n_inputs: int,
+    pattern: Pattern | None,
+    hook: SaveHook | None,
+    n_hook: int,
+    outputs: SaveHook | None = None,
+    n_outputs: int = 0,
+    upstreams: tuple[int, ...] = (),
+) -> System:
+    """The generated kernel's system, the same object for the same arguments.
 
-    The hierarchy kernel caches on the block, so a fresh block would mean a
+    The kernel builder caches on the system, so a fresh one would mean a
     fresh compile on every solve.
     """
-    sparsity = None if pattern is None else pattern_mask(pattern)
-    return Block(rhs, n, sparsity=sparsity, method=method)
+    return System(
+        rhs, n, n_inputs, pattern, hook, n_hook, outputs, n_outputs, upstreams
+    )
 
 
 def _run(
@@ -324,70 +393,118 @@ def _run(
     y0: ArrayLike,
     t_span: ArrayLike,
     params: Params,
+    table: jax.Array | None = None,
+    rows: jax.Array | None = None,
     *,
     options: KernelOptions,
     settings: SolveSettings,
     return_stats: bool,
-) -> RawOutput:
+    capacity: int = 0,
+) -> Any:
     """Launch the kernel once and return its :data:`~modax._sensitivity.RawOutput`.
 
     The quantities are ``(N, n_save, 1 + n_sens, n_out)``, each save's values
     and then their tangents along the spec's directions, or ``None`` without
-    a hook.
+    a hook. ``table`` and ``rows`` are a reader's: its upstream's nodes and
+    each trajectory's row of them (:mod:`modax._blocks`). A system that publishes outputs
+    returns ``(raw, nodes)`` instead, its nodes ``(N, capacity, (1 + n_sens)
+    (1 + 2 m))`` in the layout of a reader's table.
     """
-    inputs = prepare_inputs(y0, t_span, params, settings, options.spec)
+    reads = system.n_inputs > 0
+    inputs = prepare_inputs(
+        y0,
+        t_span,
+        params,
+        settings,
+        options.spec,
+        table if reads else None,
+        rows if reads else None,
+    )
     spec = options.spec
-    n_out = n_dirs = 0
-    if options.save_hook is not None:
-        # The user's quantities become the kernel's hook here, where the spec
-        # and the save count are known: values and tangents, save after save.
-        n_params = own_params(inputs.n_params, spec)
-        n_out = quantity_count(options.save_hook, inputs.n_vars, n_params)
-        n_dirs = 1 + (spec.n_sens if spec is not None else 0)
-        options = replace(
-            options,
-            save_hook=quantity_hook(
-                options.save_hook, n_out, inputs.n_vars, n_params, spec
-            ),
-            hook_size=n_out * n_dirs * inputs.n_save,
-        )
-    launch = _make_jax_launch(system, inputs.n, inputs.n_vars, inputs.n_params, options)
+    n_dirs = 1 + (spec.n_sens if spec is not None else 0)
+    # The kernel builds its own hook from the system's quantities and reads the
+    # rows' extent from the array, so one kernel serves any number of saves.
+    n_out, n_kept = system.n_hook, inputs.n_save
+    hook_size = n_out * n_dirs * n_kept
+    launch = _make_jax_launch(
+        system, inputs.n, inputs.n_vars, inputs.n_params, options, reads
+    )
+    publishes = system.outputs is not None
+    node_shape = (capacity, n_dirs * (1 + 2 * system.n_outputs)) if publishes else None
     # No global scratch: every kernel keeps a trajectory's working set in
     # registers, thread-local or shared memory.
-    hist, accepted, rejected, loop_steps, hook_out = ensemble_ffi_call(
+    hist, accepted, rejected, loop_steps, hook_out, *published = ensemble_ffi_call(
         launch,
         inputs,
         settings,
         n_save_hist=inputs.n_save if options.save_history else 1,
-        hook_size=max(1, options.hook_size),
+        hook_size=max(1, hook_size),
+        node_shape=node_shape,
     )
     quantities = (
-        None if n_out == 0 else hook_out.reshape(inputs.n, inputs.n_save, n_dirs, n_out)
+        None if n_out == 0 else hook_out.reshape(inputs.n, n_kept, n_dirs, n_out)
     )
     stats = SolverStats(
         accepted_steps=accepted, rejected_steps=rejected, loop_steps=loop_steps
     )
-    return hist, quantities, (stats if return_stats else None)
+    raw = hist, quantities, (stats if return_stats else None)
+    return (raw, published[0]) if publishes else raw
 
 
 @functools.cache
 def _make_jax_launch(
-    system: System, n: int, n_vars: int, n_params: int, options: KernelOptions
+    system: System,
+    n: int,
+    n_vars: int,
+    n_params: int,
+    options: KernelOptions,
+    reads: bool,
 ) -> CudaLaunch:
     """Compile, load and size the kernel behind one ensemble launch."""
-    if isinstance(system, SplitHierarchy):
-        kernel, tpb = make_split_kernel(
-            system.ode_fn, n_vars, n_params, options, system.split
-        )
-    elif isinstance(system, Hierarchy):
-        kernel, tpb = make_hierarchy_kernel(system, n_params, options)
-    elif isinstance(options.method, Tsit5):
-        kernel, tpb = _tsit5.make_kernel(system, n, n_vars, options)
-    else:
-        kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
+    kernel, tpb = make_generated_kernel(system, n_params, options)
     return make_launch(
-        kernel, solver_argtypes(), grid=(n + tpb - 1) // tpb, block=(tpb, 1, 1)
+        kernel,
+        solver_argtypes(reads, system.outputs is not None),
+        grid=(n + tpb - 1) // tpb,
+        block=(tpb, 1, 1),
     )
+
+
+def by_forward_mode(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap ``fn`` so that reverse mode differentiates it through its forward-mode Jacobian.
+
+    ``fn`` takes arrays and returns one array. Under ``jax.grad``,
+    ``jax.vjp`` and the rest the wrapper takes ``jax.jacfwd`` of ``fn``, a
+    column per element of its arguments, and hands JAX the product of that
+    Jacobian with the tangent, which JAX transposes. Reverse mode through a
+    solve already integrates a column per moving input of the solve, its
+    initial states included. A model whose few parameters set those inputs
+    is cheaper, and better conditioned, differentiated in its parameters: a
+    column for each. Forward mode passes through unchanged, and ``jit`` must
+    sit outside the reverse-mode transform.
+    """
+    from modax._sensitivity import _reverse_mode
+
+    @jax.custom_jvp
+    def wrapped(*args):
+        return fn(*args)
+
+    @wrapped.defjvp
+    def rule(primals, tangents):
+        if not _reverse_mode(tangents):
+            return jax.jvp(fn, primals, tangents)
+        argnums = tuple(range(len(primals)))
+        jacobians, out = jax.jacfwd(
+            lambda *a: (lambda v: (v, v))(fn(*a)), argnums, has_aux=True
+        )(*primals)
+        tangent = sum(
+            jnp.tensordot(jac, t, axes=jnp.ndim(t))
+            for jac, t in zip(jacobians, tangents)
+        )
+        # in the output's precision: a tangent may be wider (single precision)
+        return out, jnp.asarray(tangent).astype(out.dtype)
+
+    return wrapped
 
 
 def clear_caches() -> None:
@@ -398,10 +515,7 @@ def clear_caches() -> None:
     sweeping problem sizes in one process.
     """
     _make_jax_launch.cache_clear()
-    _one_block.cache_clear()
-    _tsit5._make_kernel.cache_clear()
-    _rodas5P.make_kernel.cache_clear()
-    make_hierarchy_kernel.cache_clear()
-    make_split_kernel.cache_clear()
+    _system.cache_clear()
+    make_generated_kernel.cache_clear()
     clear_sensitivity_caches()
     gc.collect()

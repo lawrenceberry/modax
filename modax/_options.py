@@ -35,8 +35,7 @@ class KernelOptions:
     changes it.
 
     Attributes:
-        method: The solve's method. A hierarchy's blocks that name no method
-            of their own step with it.
+        method: The solve's method.
         trajectories_per_block: Threads per CUDA block, one trajectory each.
         sparsity: The Jacobian's normalised pattern, or ``None``.
         max_registers: The kernel's cap on registers per thread.
@@ -45,8 +44,6 @@ class KernelOptions:
             after (:func:`~modax._sensitivity.quantity_hook`).
         hook_size: The width of each trajectory's hook output row.
         save_history: ``False`` keeps the final state in place of the history.
-        split_max_driver: The most states a split system's driver holds; a
-            hierarchy's upstream block that small factorises densely.
         cache: Keep the compiled kernel on disk (:mod:`modax._kernel_cache`).
         spec: The forward-sensitivity system to integrate, or ``None``.
     """
@@ -58,7 +55,6 @@ class KernelOptions:
     save_hook: Any = None
     hook_size: int = 0
     save_history: bool = True
-    split_max_driver: int = 16
     cache: bool = False
     spec: SensitivitySpec | None = None
 
@@ -69,8 +65,7 @@ class KernelOptions:
                 f"got {self.trajectories_per_block}"
             )
 
-    # The solve-level defaults a hierarchy's blocks fall back to. An Auto
-    # contributes its stiff method's options.
+    # An Auto contributes its stiff method's options.
     @property
     def gains(self) -> PIDGains:
         rodas, tsit = method_parts(self.method)

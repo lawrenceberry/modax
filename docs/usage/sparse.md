@@ -130,63 +130,87 @@ exchange is index loads for instruction count. On a small ensemble of a
 about a fifth, and unrolling the factorisation as well by a quarter. The two
 emissions are tested against each other and required to agree bit for bit.
 
-## Hierarchies of one-way-coupled blocks
+## Composing solves
 
-Some stiff systems contain a block of equations that couple one-way to many other components in the state. modax can integrate such a system as a
-*hierarchy* of sub-systems, each with their own steps and if need be, their own method, instead of as one system.
+Some ensembles read the same functions of time in many trajectories, such as
+a background that depends on a few parameters under perturbations that
+depend on all of them. One system would integrate the background in every
+trajectory and put its states in every Jacobian. Instead, give
+{py:func}`modax.solve` a list of {py:class}`modax.Block`s. A block that
+`reads` others takes their outputs at `t` as a fourth argument, `u`. A
+block's outputs are what `solve` would return for it: its save hook's
+quantities, or its state when it has no hook.
 
 ```python
+import jax
+import jax.numpy as jnp
 import modax
-from modax import Block, Hierarchy
 
-def thermal(y, t, p):                      # a root block: states y, parameters p
-    return (-p[0] * y[0] + math.cos(t),)
+def background(y, t, p):               # b' = -a b
+    return (-p[0] * y[0],)
 
-def published(y, t, p):                    # what the others read of it
-    return (math.sin(y[0]), y[0] * t)
+def kept(y, t, p):                     # what the reader needs of it
+    return (y[0], y[0] * y[0])
 
-def hierarchy(y, t, p, q):                 # q: the upstream quantities, in order
-    return (-p[1] * (y[0] - q[0]) + q[1],)
+def reader(y, t, p, u):                # p = (a, k), u = kept at t
+    return (-p[1] * y[0] + u[0], u[1] - y[1])
 
-driver = Block(thermal, n=1, outputs=published, n_outputs=2)
-main = Block(hierarchy, n=1, reads=(driver,), sparsity=pattern)
-sol = modax.solve(Hierarchy(main), y0, t_span, params)   # y0: the blocks' states, upstream first
+a = jnp.array([[0.4], [1.0], [2.0]])   # three backgrounds, (3, 1)
+k = jnp.array([[[0.3]], [[3.0]]])      # two readers of each, (2, 1, 1)
+# any pytree: the leaves concatenate into the row, so {"a": a, "k": k},
+# whose leaves come in key order, gives the same p = (a, k)
+params = (a, k)
+bg = modax.Block(background, save_hook=kept)
+blocks = [bg, modax.Block(reader, reads=bg)]
+(b, q), y = modax.solve(blocks, (jnp.ones((3, 1)), jnp.zeros(2)), t_span, params)
+# b is (3, n_save, 1), q (3, n_save, 2) and y (2, 3, n_save, 2)
 ```
 
-A `Block` is a set of `n` states with a right-hand side of its own. It may
-`read` other blocks, whose published quantities it receives as the tuple `q`
-(block after block, in the order of `reads`), and it may publish quantities
-of its own through `outputs` (its states when `None`). The blocks form a
-directed acyclic graph: nothing feeds back. `Hierarchy(root)` collects the
-blocks the root reaches, upstream first; the flat state the solve takes and
-returns holds their states in that order (or in the order of `layout`, when
-given). Each block carries its own `sparsity`, the pattern of its right-hand
-side with respect to its own states.
+The blocks form any graph without loops. A block may read several others,
+`reads=(bg, other)`, and then `u` holds the first one's outputs followed by
+the next's. Several blocks may read one, and a block may read some and be
+read by others. The list may come in any order, and `solve` returns one
+entry per block in that order.
 
-Each sub-system may use a different method, and the blocks step independently:
+Each block has its own method, sparsity pattern, save hook and ensemble.
+All of them read `params` as the same row, its leaves concatenated. A
+block's batch shape is that of its `y0` and `t_span` broadcast with those of
+the blocks it reads, and a block that nothing reads also broadcasts every
+parameter's. Here the background's is `(3,)` and the reader's `(2, 3)`, so
+reader trajectory `(k, r)` reads background trajectory `r`. A parameter
+that would widen a block's batch shape, as `k` would the background's, has
+no single value for its trajectories, and its row holds NaN there.
+
+Between two of a block's nodes its readers see the cubic Hermite polynomial
+through the outputs and their slopes there. Both are exact: the kernel takes
+the slope of $q(y(t), t, p)$ as one forward-mode sweep along the rates,
+$\dot q = \partial_y q \, f + \partial_t q$. A block's own steps therefore
+set its readers' accuracy, with an error of order $h^4$ in their size, and
+no grid of samples has to be chosen. A trajectory publishes at most
+`max_nodes` nodes, 2048 by default. One that runs out stops, and its readers
+stop with it, their remaining saves NaN.
+
+All the blocks share one kernel launch. Each block's trajectories take the
+CUDA blocks after those of the blocks it reads, and a reader waits until its
+upstreams have published the nodes its next step needs, so readers integrate
+while their upstreams are still running.
+
+Derivatives pass through every block. A parameter that several read is one
+input: forward mode carries its tangent through all of them, and reverse mode
+launches a unit direction per moving input of the solve and transposes the
+resulting Jacobian, as for a single system.
 
 ```python
-import modax
-from modax import Auto, Block, Hierarchy, Rodas5P, Tsit5
+def loss(a, k):
+    _, y = modax.solve(blocks, (jnp.ones((3, 1)), jnp.zeros(2)), t_span, (a, k))
+    return jnp.sum(y[..., -1, 0] ** 2)
 
-background = Block(expansion, 3, outputs=rates, n_outputs=2, method=Tsit5())
-thermal = Block(recombination, 4, reads=(background,), outputs=opacity,
-                n_outputs=4, method=Rodas5P())
-main = Block(boltzmann, 51, reads=(background, thermal), sparsity=pattern,
-             method=Rodas5P(lu_precision="fp32"))
-
-sol = modax.solve(Hierarchy(main), y0, t_span, params, rtol=1e-4, atol=1e-4)
+jax.grad(loss, argnums=(0, 1))(a, k)
 ```
 
-A system written as one right-hand side can be split for you along its
-sparsity pattern. `Hierarchy.from_sparsity` takes the leading states that
-nothing else feeds back into, up to `max_driver` of them, as a driver block
-and the rest as a main block that reads it:
-
-```python
-split = Hierarchy.from_sparsity(ode_fn, n_vars, pattern, max_driver=16)
-split.driver, split.main                    # which states each block holds
-sol = modax.solve(split, y0, t_span, params)  # y0 and the history in ode_fn's order
-```
-
-It raises if the pattern has no such block.
+Reverse mode moves every initial state it is given as a column of its own.
+When a few parameters set the initial states, as a cosmology sets the modes'
+initial conditions, those columns can be large and cancel in the physical
+combination, which magnifies each column's integration error. Wrap the
+function of the few parameters in {py:func}`modax.by_forward_mode`, which
+answers reverse mode with a `jax.jacfwd`, a column per parameter.

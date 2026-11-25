@@ -413,6 +413,7 @@ def ffi_abi_call(
     input_kinds: Sequence[int],
     scalar_f64_values: Sequence[float] = (),
     scalar_i32_values: Sequence[int] = (),
+    input_output_aliases: dict[int, int] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Launch a compiled kernel from JAX through the XLA FFI target.
 
@@ -421,6 +422,10 @@ def ffi_abi_call(
     consume ``inputs`` in order and scalar kinds consume
     ``scalar_f64_values`` or ``scalar_i32_values``. Outputs are always
     arrays, shaped by ``output_specs``.
+
+    ``input_output_aliases`` maps an array input's index to the output that
+    shares its buffer, so the kernel finds that output holding the input's
+    values when it starts.
 
     Returns:
         One array per entry of ``output_specs``.
@@ -447,6 +452,7 @@ def ffi_abi_call(
         tuple(output_specs),
         has_side_effect=False,
         custom_call_api_version=_CUSTOM_CALL_API_VERSION,
+        input_output_aliases=input_output_aliases,
     )(*inputs, **attrs)
     if isinstance(result, jax.Array):
         return (result,)

@@ -1,12 +1,11 @@
 # solve
 
-`modax.solve` is the one entry point. It integrates a plain right-hand side,
-a {py:class}`~modax.Block` or a {py:class}`~modax.Hierarchy` of blocks. The
-method is one object, `method=`: {py:class}`~modax.Tsit5`,
-{py:class}`~modax.Rodas5P` (the default) or {py:class}`~modax.Auto`, which
-switches between them, each carrying its own options (see {doc}`methods`). Every other argument describes the problem or the launch.
-Importing `modax` enables JAX float64, and the solvers compute in
-double precision unless {py:func}`modax.set_precision` says otherwise.
+`modax.solve` is the primary function modax exposes. It integrates an ensemble of
+trajectories of one right-hand side function, using the specified method, `method=`:
+{py:class}`~modax.Tsit5`, {py:class}`~modax.Rodas5P` (the default) or
+{py:class}`~modax.Auto`, which switches between them. Each method carries its own
+options (see {doc}`methods`). Importing `modax` enables JAX float64 by default, and the solvers compute in
+double precision unless {py:func}`modax.set_precision` is called to override it to single precision.
 
 ```{eval-rst}
 .. autofunction:: modax.solve
@@ -26,14 +25,16 @@ them.
 .. autoclass:: modax.PIDGains
 ```
 
-## Hierarchies
+## Composing solves
+
+One-way coupled ODEs can be solved together as a graph of systems, with each block's callbacks
+taking the outputs of input blocks as a fourth argument. See
+[Composing solves](../usage/sparse.md#composing-solves).
 
 ```{eval-rst}
 .. autoclass:: modax.Block
-   :members:
 
-.. autoclass:: modax.Hierarchy
-   :members:
+.. autofunction:: modax.by_forward_mode
 ```
 
 ## Precision

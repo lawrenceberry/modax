@@ -8,7 +8,7 @@ though it reads the same equations. It also covers the ``df/dt`` the solver
 takes from the same sweeps, which is zero for every reference system, all of
 them being autonomous.
 
-The derivative is built here exactly as ``modax._rodas5P.make_kernel`` builds it --
+The derivative is built here exactly as ``modax._generated.make_generated_kernel`` builds it --
 one directional derivative, seeded with a unit column at a time rather than
 with a colour group -- so this pins the call shape the kernel depends on as
 well as the values.

@@ -4,7 +4,6 @@ controller and the kernel signature."""
 from __future__ import annotations
 
 import functools
-import math
 from dataclasses import dataclass
 from typing import Callable, Sequence, TypeAlias, TypedDict
 
@@ -135,46 +134,17 @@ class PIDGains:
 SAFETY = 0.9
 
 
-def make_step_controller(
-    gains: PIDGains, order: int, factor_min: float, factor_max: float
-) -> MLIRDispatcher:
-    """Build the device function that rescales the step after every attempt.
-
-    ``next_step(err_norm, err_prev, err_prev2, accept)`` returns the step
-    factor, clipped to ``[factor_min, factor_max]``, and the error history to
-    carry forward, which advances only on an accepted step. It clamps the
-    error away from zero, infinity and NaN first, so a NaN norm shrinks the
-    step by ``factor_min`` instead of poisoning the history. Every kernel calls
-    it once per attempted step, with its own ``order`` and factor bounds.
-    """
-    e1, e2, e3 = gains.exponents(order)
-
-    @cuda.jit(device=True)
-    def next_step(err_norm, err_prev, err_prev2, accept):
-        if math.isnan(err_norm) or err_norm > 1e18:
-            safe_err = 1e18
-        elif err_norm == 0.0:
-            safe_err = 1e-18
-        else:
-            safe_err = err_norm
-        factor = SAFETY * safe_err**e1 * err_prev**e2 * err_prev2**e3
-        if accept:
-            err_prev2 = err_prev
-            err_prev = safe_err
-        if factor < factor_min:
-            factor = factor_min
-        elif factor > factor_max:
-            factor = factor_max
-        return factor, err_prev, err_prev2
-
-    return next_step
-
-
 # Every kernel takes the same arguments -- the ensemble inputs, the scalar
 # step-control settings, the history and counter outputs, and the save hook's
 # output rows -- so their types and ABI kinds are declared once here.
-def solver_argtypes() -> tuple[Type, ...]:
-    """The kernel argument types, in the precision in force (:mod:`modax._precision`)."""
+def solver_argtypes(table: bool = False, publish: bool = False) -> tuple[Type, ...]:
+    """The kernel argument types, in the precision in force (:mod:`modax._precision`).
+
+    With ``table`` the kernel reads inputs: the table and each trajectory's
+    row of it come after the error weights. With ``publish`` it writes
+    outputs for another system: their nodes and each trajectory's count of
+    them come last.
+    """
     real = _precision.REAL_T
     real_1d, real_2d, int_1d = real[::1], real[:, ::1], types.int32[::1]
     return (
@@ -187,15 +157,17 @@ def solver_argtypes() -> tuple[Type, ...]:
         types.int32,  # max_steps
         types.int32,  # time_rows: 1 for a shared grid, else N
         real_2d,  # error weights
+        *((real[:, :, ::1], types.int32[:, ::1]) if table else ()),  # table, rows
         real[:, :, ::1],  # hist
         int_1d,  # accepted steps
         int_1d,  # rejected steps
         int_1d,  # loop steps
         real_2d,  # the (n, hook_size) rows a save hook writes
+        *((real[:, :, ::1], int_1d) if publish else ()),  # the outputs' nodes, count
     )
 
 
-def solver_input_kinds() -> tuple[int, ...]:
+def solver_input_kinds(table: bool = False) -> tuple[int, ...]:
     """How the launch passes each kernel argument before the outputs: an array or a scalar of its width."""
     scalar = ABI_SCALAR_F32 if _precision.is_single() else ABI_SCALAR_F64
     return (
@@ -208,6 +180,7 @@ def solver_input_kinds() -> tuple[int, ...]:
         ABI_SCALAR_I32,
         ABI_SCALAR_I32,
         ABI_ARRAY,
+        *((ABI_ARRAY, ABI_ARRAY) if table else ()),
     )
 
 
@@ -237,21 +210,3 @@ def as_cuda_device(fn: Callable[..., object] | MLIRDispatcher) -> MLIRDispatcher
     if isinstance(fn, MLIRDispatcher):
         return fn
     return cuda.jit(device=True)(fn)
-
-
-def make_cuda_local_vector_writer(fn: OdeFn, n_vars: int) -> MLIRDispatcher:
-    """Build a device function that writes ``fn``'s values into an array.
-
-    ``write_vector(y_row, t, p_row, out)`` stores all ``n_vars`` components
-    of ``fn(y_row, t, p_row)`` in ``out``. Each thread owns one trajectory,
-    so ``y_row`` and ``out`` are its own local arrays.
-    """
-    fn_device = as_cuda_device(fn)
-
-    @cuda.jit(device=True)
-    def write_vector(y_row, t, p_row, out):
-        values = fn_device(y_row, t, p_row)
-        for j in range(n_vars):
-            out[j] = values[j]
-
-    return write_vector

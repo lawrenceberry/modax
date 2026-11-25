@@ -8,6 +8,7 @@ from typing import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.custom_batching import custom_vmap
 from jax.typing import ArrayLike
 
@@ -89,6 +90,8 @@ class EnsembleInputs:
     n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
+    table: jax.Array | None = None  # the inputs' nodes, (R, capacity, width)
+    rows: jax.Array | None = None  # each trajectory's rows of the table, (N, U)
 
     @property
     def n(self) -> int:
@@ -103,8 +106,10 @@ class EnsembleInputs:
         return self.times.shape[0] // self.time_rows
 
     @property
-    def arrays(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        return self.y0, self.times, self.params, self.weights
+    def arrays(self) -> tuple[jax.Array, ...]:
+        if self.table is None or self.rows is None:
+            return self.y0, self.times, self.params, self.weights
+        return self.y0, self.times, self.params, self.weights, self.table, self.rows
 
 
 def prepare_inputs(
@@ -113,6 +118,8 @@ def prepare_inputs(
     params: Params,
     settings: SolveSettings,
     spec: SensitivitySpec | None,
+    table: jax.Array | None = None,
+    rows: jax.Array | None = None,
 ) -> EnsembleInputs:
     """Normalise a solve's arguments into the arrays the kernel reads.
 
@@ -145,7 +152,10 @@ def prepare_inputs(
         times = times.reshape(-1)
     if spec is not None:
         n_vars = spec.n_vars  # y0 is the joint [y, dy0_0, ...]
-    weights = build_error_weights(settings.error_weights, n, n_vars)
+    # One row shared by the ensemble is broadcast on the device: an (N, n_vars) copy
+    # made on the host crosses to the device on every call.
+    shared = settings.error_weights is None or np.ndim(settings.error_weights) == 1
+    weights = build_error_weights(settings.error_weights, 1 if shared else n, n_vars)
     if spec is not None:
         y0_arr = augmented_y0(y0_arr, spec)
         weights = augmented_error_weights(weights, spec)
@@ -153,10 +163,13 @@ def prepare_inputs(
         y0=y0_arr,
         times=times,
         params=params_arr,
-        weights=jnp.asarray(weights),
+        weights=jnp.broadcast_to(jnp.asarray(weights), (n, weights.shape[1])),
         n_vars=n_vars,
         n_system=n_vars if spec is None else spec.n_aug,
         time_rows=time_rows,
+        table=None if table is None else jnp.asarray(table, _precision.jnp_real()),
+        # a reader's row of every upstream, (N, n_upstreams)
+        rows=None if table is None else jnp.asarray(rows, jnp.int32).reshape(n, -1),
     )
 
 
@@ -167,6 +180,7 @@ def ensemble_ffi_call(
     *,
     n_save_hist: int,
     hook_size: int,
+    node_shape: tuple[int, int] | None = None,
 ) -> tuple[jax.Array, ...]:
     """Launch a solver kernel from JAX and return its outputs.
 
@@ -175,11 +189,14 @@ def ensemble_ffi_call(
             1 for a kernel that keeps only the final state.
         hook_size: The width of the save hook's per-trajectory output rows,
             at least 1.
+        node_shape: ``(capacity, width)`` of the nodes a kernel that
+            publishes outputs writes per trajectory, or ``None``.
 
     Returns:
         ``(hist, accepted, rejected, loop, hook_out)``: ``hist`` is ``(N,
         n_save_hist, n_system)``, the counters ``(N,)`` and ``hook_out``
-        ``(N, hook_size)``.
+        ``(N, hook_size)``. With ``node_shape``, then the nodes, ``(N,
+        capacity, width)``, and their count per trajectory, ``(N,)``.
     """
     n = inputs.n
     int_spec = jax.ShapeDtypeStruct((n,), jnp.int32)
@@ -190,11 +207,16 @@ def ensemble_ffi_call(
         int_spec,
         jax.ShapeDtypeStruct((n, hook_size), _precision.jnp_real()),
     )
+    if node_shape is not None:
+        output_specs += (
+            jax.ShapeDtypeStruct((n, *node_shape), _precision.jnp_real()),
+            int_spec,
+        )
     return ffi_abi_call(
         launch,
         inputs.arrays,
         output_specs,
-        input_kinds=solver_input_kinds(),
+        input_kinds=solver_input_kinds(inputs.table is not None),
         scalar_f64_values=(settings.dt0, settings.rtol, settings.atol),
         scalar_i32_values=(settings.max_steps, inputs.time_rows),
     )
@@ -224,7 +246,7 @@ def _broadcast_for_vmap(
 
 
 def make_custom_vmap_solver(
-    solve_impl: Callable[[jax.Array, jax.Array, jax.Array], RawOutput],
+    solve_impl: Callable[..., RawOutput],
 ) -> custom_vmap:
     """Wrap a solver so an outer ``jax.vmap`` becomes one ensemble launch.
 
@@ -240,16 +262,12 @@ def make_custom_vmap_solver(
     """
 
     @custom_vmap
-    def _solve(y0: ArrayLike, t_span: ArrayLike, params: ArrayLike) -> RawOutput:
+    def _solve(y0, t_span, params) -> RawOutput:
         return solve_impl(jnp.asarray(y0), jnp.asarray(t_span), jnp.asarray(params))
 
     @_solve.def_vmap
     def _solve_vmap(
-        axis_size: int,
-        in_batched: tuple[bool, bool, bool],
-        y0: ArrayLike,
-        t_span: ArrayLike,
-        params: ArrayLike,
+        axis_size: int, in_batched, y0, t_span, params
     ) -> tuple[RawOutput, object]:
         y0_batched, t_span_batched, params_batched = in_batched
         if t_span_batched:
@@ -291,7 +309,7 @@ def _ensemble_rows(
 
 
 def make_directional_solver(
-    run_for: Callable[..., Callable[[jax.Array, jax.Array, jax.Array], RawOutput]],
+    run_for: Callable[..., Callable[..., RawOutput]],
     n_vars: int,
     n_columns: int | None = None,
     *,
@@ -301,12 +319,11 @@ def make_directional_solver(
 
     ``run_for(n_dirs, copies)(y0, t_span, params)`` launches the joint system
     of a :class:`~modax._sensitivity.SensitivitySpec`: ``y0`` holds ``[y,
-    dy0_0, ...]`` and ``params`` the row ``(p, dp_0, ...)``, for an
-    ensemble whose trajectories ``copies`` repeats. The returned solver
-    takes ``(y0, t_span, params, dy0, dparams)`` with the tangents'
-    directions on the axis before last, and returns the :data:`RawOutput`
-    and the tangents of the history and the quantities, ``(N, n_save,
-    n_dirs, n)``.
+    dy0_0, ...]`` and ``params`` the row ``(p, dp_0, ...)``, for an ensemble
+    whose trajectories ``copies`` repeats. The returned solver takes ``(y0,
+    t_span, params, dy0, dparams)`` with the tangents' directions on the
+    axis before last, and returns the :data:`RawOutput` and the tangents of
+    the history and the quantities, ``(N, n_save, n_dirs, n)``.
 
     ``jax.jacfwd`` maps the solver over directions with the primals fixed.
     The batching rule folds the mapped axis into the direction axis and
@@ -334,8 +351,8 @@ def make_directional_solver(
         def impl(y0, t_span, params, dy0, dparams):
             lead = jnp.broadcast_shapes(y0.shape[:-1], dy0.shape[:-2])
             start = jnp.broadcast_to(dy0, lead + dy0.shape[-2:])
-            rows = jnp.broadcast_shapes(params.shape[:-1], dparams.shape[:-2])
-            moved = jnp.broadcast_to(dparams, rows + dparams.shape[-2:])
+            row_shape = jnp.broadcast_shapes(params.shape[:-1], dparams.shape[:-2])
+            moved = jnp.broadcast_to(dparams, row_shape + dparams.shape[-2:])
             hist, quantities, stats = run(
                 jnp.concatenate(
                     [
@@ -347,8 +364,8 @@ def make_directional_solver(
                 t_span,
                 jnp.concatenate(
                     [
-                        jnp.broadcast_to(params, rows + params.shape[-1:]),
-                        moved.reshape(rows + (-1,)),
+                        jnp.broadcast_to(params, row_shape + params.shape[-1:]),
+                        moved.reshape(row_shape + (-1,)),
                     ],
                     axis=-1,
                 ),
@@ -366,12 +383,13 @@ def make_directional_solver(
 
         @custom_vmap
         def _solve(y0, t_span, params, dy0, dparams):
+            real = _precision.jnp_real()
             return impl(
-                jnp.asarray(y0, dtype=_precision.jnp_real()),
+                jnp.asarray(y0, dtype=real),
                 jnp.asarray(t_span),
-                jnp.asarray(params, dtype=_precision.jnp_real()),
-                jnp.asarray(dy0, dtype=_precision.jnp_real()),
-                jnp.asarray(dparams, dtype=_precision.jnp_real()),
+                jnp.asarray(params, dtype=real),
+                jnp.asarray(dy0, dtype=real),
+                jnp.asarray(dparams, dtype=real),
             )
 
         @_solve.def_vmap
@@ -381,13 +399,14 @@ def make_directional_solver(
             )
             if not any(in_batched[:3]):
                 return _more_directions(
-                    axis_size, in_batched, y0, t_span, params, dy0, dparams
+                    axis_size, in_batched[3:], y0, t_span, params, dy0, dparams
                 )
             # Other trajectories: flatten the mapped axis into the ensemble,
             # the tangents with their directions folded into the last axis.
             tangents = [t.reshape(t.shape[:-2] + (-1,)) for t in (dy0, dparams)]
             arrays = [y0, t_span, params, *tangents]
-            bases = [a.ndim - int(b) for a, b in zip(arrays, in_batched)]
+            batched = list(in_batched)
+            bases = [a.ndim - int(b) for a, b in zip(arrays, batched)]
             sizes = {a.shape[-2] for a, base in zip(arrays, bases) if base == 2}
             if len(sizes) > 1:
                 raise ValueError(f"the mapped solve's arguments disagree on N: {sizes}")
@@ -395,9 +414,9 @@ def make_directional_solver(
             names = ("y0", "t_span", "params", "the y0 tangent", "the params tangent")
             flat = [
                 _ensemble_rows(a, b, axis_size, n, name)
-                for a, b, name in zip(arrays, in_batched, names)
+                for a, b, name in zip(arrays, batched, names)
             ]
-            if not in_batched[1] and bases[1] == 1:
+            if not batched[1] and bases[1] == 1:
                 flat[1] = t_span  # one save grid for every trajectory
             flat[3] = flat[3].reshape(-1, n_dirs, dy0.shape[-1])
             flat[4] = flat[4].reshape(-1, n_dirs, dparams.shape[-1])
@@ -419,8 +438,16 @@ def make_directional_solver(
                 tangent = jnp.moveaxis(tangent, 0, -3)
                 return tangent.reshape(tangent.shape[:-3] + (total, tangent.shape[-1]))
 
-            dy0, dparams = fold(dy0, in_batched[3]), fold(dparams, in_batched[4])
-            if n_columns is not None and total > n_columns:
+            dy0, dparams = (fold(d, b) for d, b in zip((dy0, dparams), in_batched))
+            # one trajectory may sit under more directions than it has inputs (a
+            # function of several parameters that hands it one): the columns
+            # past its own are then few, and no ensemble multiplies them
+            ensemble = max(
+                [a.shape[0] for a in (y0, params) if a.ndim == 2]
+                + [d.shape[0] for d in (dy0, dparams) if d.ndim == 3]
+                + [1]
+            )
+            if n_columns is not None and total > n_columns and ensemble > 1:
                 raise ValueError(
                     f"this derivative asks a modax solve for {total} directions, "
                     f"but only {n_columns} of each trajectory's inputs move, so "

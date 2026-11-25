@@ -145,16 +145,15 @@ def decay(y, t, p):
 def test_rodas5p_links_for_blackwell(pretend_blackwell, with_sensitivities):
     """The kernel, its Enzyme Jacobian and its hook compile for 9.0, link for 12.0."""
 
+    from modax._generated import System, make_generated_kernel
     from modax._numba_common import solver_argtypes
     from modax._options import KernelOptions
-    from modax._rodas5P import make_kernel as make_rodas5p_kernel
 
     spec = _sensitivity.SensitivitySpec(2, 2, n_dirs=1) if with_sensitivities else None
     # With a quantity hook, whose tangent is a third Enzyme derivative to link.
-    hook = _sensitivity.quantity_hook(lambda y, t, p: (y[0] + y[1],), 1, 2, 2, spec)
-    options = KernelOptions(spec=spec, save_hook=hook, hook_size=4)
+    system = System(decay, 2, 0, None, lambda y, t, p: (y[0] + y[1],), 1)
     row = 2 if spec is None else spec.row_width  # the parameters, then dp
-    kernel, _ = make_rodas5p_kernel(decay, 2, row, options)
+    kernel, _ = make_generated_kernel(system, row, KernelOptions(spec=spec))
     cres = bridge.target_kernel(kernel).compile(solver_argtypes()).cres
     assert kernel.targetoptions["chip"] == "sm_90"
     assert cres.metadata["cubin"]
@@ -165,13 +164,14 @@ def test_tsit5_sensitivities_link_for_blackwell(pretend_blackwell):
     """Tsit5's kernel links an Enzyme tangent only when it carries sensitivities."""
 
     from modax import Tsit5
+    from modax._generated import System, make_generated_kernel
     from modax._numba_common import solver_argtypes
     from modax._options import KernelOptions
-    from modax._tsit5 import make_kernel as make_tsit5_kernel
 
     spec = _sensitivity.SensitivitySpec(2, 2, n_dirs=2)
-    options = KernelOptions(method=Tsit5(backend="local"), spec=spec)
-    kernel, _ = make_tsit5_kernel(decay, 1, 2, options)
+    system = System(decay, 2, 0, None, None, 0)
+    options = KernelOptions(method=Tsit5(), spec=spec)
+    kernel, _ = make_generated_kernel(system, spec.row_width, options)
     cres = bridge.target_kernel(kernel).compile(solver_argtypes()).cres
     assert cres.metadata["cubin"]
 

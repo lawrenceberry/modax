@@ -469,10 +469,10 @@ def _launches(monkeypatch):
     seen = []
     run = solve_module._run
 
-    def recording(system, y0, t_span, params, *, options, **rest):
+    def recording(system, y0, t_span, params, *inputs, options, **rest):
         rows = [jnp.shape(x)[0] for x in (y0, params) if jnp.ndim(x) == 2]
         seen.append((max(rows, default=1), options.spec))
-        return run(system, y0, t_span, params, options=options, **rest)
+        return run(system, y0, t_span, params, *inputs, options=options, **rest)
 
     monkeypatch.setattr(solve_module, "_run", recording)
     return seen

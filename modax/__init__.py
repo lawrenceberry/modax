@@ -6,19 +6,19 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 from modax import _precision  # noqa: E402
-from modax._hierarchy import Block, Hierarchy  # noqa: E402
+from modax._blocks import Block  # noqa: E402
 from modax._methods import Auto, Rodas5P, Tsit5  # noqa: E402
 from modax._numba_common import PIDGains  # noqa: E402
 from modax._precision import set_precision  # noqa: E402
-from modax._solve import clear_caches, solve  # noqa: E402
+from modax._solve import by_forward_mode, clear_caches, solve  # noqa: E402
 
 __all__ = [
     "Auto",
     "Block",
-    "Hierarchy",
     "PIDGains",
     "Rodas5P",
     "Tsit5",
+    "by_forward_mode",
     "clear_caches",
     "precision",
     "set_precision",

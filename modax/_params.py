@@ -28,13 +28,13 @@ Params: TypeAlias = Any
 
 
 def param_leaves(params: Params) -> tuple[jax.Array, ...]:
-    """The leaves of ``params`` as float64 arrays, each 1-D or 2-D.
+    """The leaves of ``params`` as real arrays, each ``(k,)`` or ``(*batch, k)``.
 
-    A scalar leaf becomes one column, ``(1,)``.
+    A scalar leaf becomes one column, ``(1,)``. :func:`modax.solve` flattens
+    a batch of more than one axis before the leaves reach a launch.
 
     Raises:
-        ValueError: If ``params`` has no leaves, or a leaf has more than two
-            dimensions.
+        ValueError: If ``params`` has no leaves.
     """
     leaves = jax.tree.leaves(params, is_leaf=lambda x: isinstance(x, list))
     if not leaves:
@@ -44,10 +44,6 @@ def param_leaves(params: Params) -> tuple[jax.Array, ...]:
         arr = jnp.asarray(leaf, dtype=_precision.jnp_real())
         if arr.ndim == 0:
             arr = arr[None]
-        if arr.ndim > 2:
-            raise ValueError(
-                f"each params leaf must be (), (k,) or (N, k); got shape {arr.shape}"
-            )
         out.append(arr)
     return tuple(out)
 

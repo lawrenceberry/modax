@@ -1,9 +1,8 @@
 # Methods
 
-How {py:func}`modax.solve` steps: pass one of these as `method=`, or give
-one to a {py:class}`~modax.Block`. Each object holds the options of its
-method's numerics; everything about the problem and the launch is an
-argument of `solve`.
+How {py:func}`modax.solve` steps: pass one of these as `method=`. Each
+object holds the options of its method's numerics. Everything about the
+problem and the launch is an argument of `solve`.
 
 | Method | Type | Use for |
 |---|---|---|

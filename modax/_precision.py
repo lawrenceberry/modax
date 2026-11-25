@@ -183,14 +183,6 @@ def _unify_to_single():
     BaseContext.unify_pairs = unify_pairs
 
 
-def doubles(dispatcher) -> list[str]:
-    """The lines of a compiled kernel's LLVM IR that still mention ``double``."""
-
-    text = dispatcher.inspect_llvm()
-    text = text if isinstance(text, str) else "\n".join(map(str, text.values()))
-    return [line.strip() for line in text.splitlines() if "double" in line]
-
-
 def _poison_to_undef():
     """NVVM's LLVM 7 does not parse ``poison``, which newer LLVM leaves in a phi for a path where the value is unused."""
 

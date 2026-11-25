@@ -167,12 +167,15 @@ def _quantity_signature(n_outputs: int, n_vars: int, n_params: int) -> Signature
 
 
 @functools.cache
-def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -> int:
+def quantity_count(
+    quantities: Callable[..., Any], n_vars: int, n_params: int, n_inputs: int = 0
+) -> int:
     """How many values ``quantities(y, t, p)`` returns, from its inferred type.
 
     numba types the function for the tuple arguments the kernel's own state
-    and parameter row stand for, which is all it takes to read the length of
-    the tuple it returns. Nothing is launched and no derivative is built.
+    and parameter row stand for (and, with ``n_inputs``, a fourth tuple of
+    that many inputs), which is all it takes to read the length of the tuple
+    it returns. Nothing is launched and no derivative is built.
 
     Raises:
         TypeError: If the function does not return a tuple of numbers.
@@ -181,6 +184,7 @@ def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -
         types.UniTuple(_precision.REAL_T, n_vars),
         _precision.REAL_T,
         types.UniTuple(_precision.REAL_T, n_params),
+        *((types.UniTuple(_precision.REAL_T, n_inputs),) if n_inputs else ()),
     )
     returned = as_cuda_device(quantities).compile_device(args).signature.return_type
     if not (
@@ -253,47 +257,6 @@ def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.floating]:
     """
     length = max(spec.n_vars, spec.n_params)
     return np.zeros(length, dtype=_precision.REAL_NP)
-
-
-@functools.cache
-def make_augmented_local_writer(ode_fn: OdeFn, spec: SensitivitySpec) -> MLIRDispatcher:
-    """Joint ``[f, J_y s_b + J_p dp_b]`` writer for a kernel's thread-local state.
-
-    Each thread writes its own trajectory's whole augmented vector from and into
-    its own local arrays, one forward sweep per direction seeded with ``(s_b,
-    0, dp_b)``, ``dp_b`` read from the parameter row. Threads share nothing, so
-    the device function needs no synchronisation under its callers' divergent
-    ``if running``.
-    """
-    n_vars = spec.n_vars
-    n_dirs = spec.n_dirs
-    n_params = spec.n_params
-    fn_device = as_cuda_device(ode_fn)
-    tangent_of = make_tangent(ode_fn, n_vars, n_params)
-
-    @cuda.jit(device=True)
-    def write_vector(z_row, t, p_row, out):
-        values = fn_device(z_row, t, p_row)
-        for j in range(n_vars):
-            out[j] = values[j]
-
-        tangent = cuda.local.array(n_vars, _precision.REAL_T)
-        for k in range(n_dirs):
-            base = n_vars + k * n_vars
-            start = n_params * (1 + k)
-            tangent_of(
-                tangent,
-                z_row,
-                t,
-                p_row,
-                z_row[base : base + n_vars],
-                0.0,
-                p_row[start : start + n_params],
-            )
-            for r in range(n_vars):
-                out[base + r] = tangent[r]
-
-    return write_vector
 
 
 @functools.cache
@@ -402,7 +365,6 @@ def clear_caches() -> None:
     make_quantity_tangent.cache_clear()
     make_quantity_second_tangent.cache_clear()
     seed_table.cache_clear()
-    make_augmented_local_writer.cache_clear()
     quantity_hook.cache_clear()
     quantity_count.cache_clear()
 
@@ -553,7 +515,7 @@ def _transposable_tangent(
 
 def make_sensitivity_solver(
     primal_solver: Callable[..., RawOutput],
-    directional: Callable[[int], DirectionalSolver],
+    directional: Callable[[int | None], DirectionalSolver],
     n_vars: int,
     leaf_widths: Sequence[int],
 ) -> Callable[..., RawOutput]:
@@ -642,11 +604,7 @@ def make_sensitivity_solver(
         )
         # one direction: the solver takes them stacked on the axis before last
         out, (tangent, dq_out) = directional(n_columns)(
-            y0_arr,
-            t_span,
-            params,
-            dy0_arr[..., None, :],
-            dparams[..., None, :],
+            y0_arr, t_span, params, dy0_arr[..., None, :], dparams[..., None, :]
         )
         tangent = tangent[:, :, 0]
         d_stats = jax.tree_util.tree_map(_zero_tangent, out[2])

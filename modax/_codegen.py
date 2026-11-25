@@ -37,6 +37,17 @@ def compile_device_source(
     minutes of build time for a fifty-state right-hand side, while the call
     costs the kernel nothing measurable.
     """
+    return cuda.jit(device=True, inline=inline)(exec_source(name, lines, namespace))
+
+
+def exec_source(
+    name: str, lines: Sequence[str], namespace: Mapping[str, object] | None = None
+):
+    """Exec ``lines`` defining ``name`` and return the plain Python function.
+
+    The source goes into ``linecache`` under a name made from its digest, the
+    same in every process, as :func:`compile_device_source` describes.
+    """
     source = "\n".join(lines) + "\n"
     # named by the source's digest, so that the name is the same in every process
     filename = (
@@ -47,4 +58,4 @@ def compile_device_source(
     exec(compile(source, filename, "exec"), _precision.namespace(namespace), scope)  # noqa: S102
     generated = scope[name]
     generated._generated_source = source  # ty: ignore[unresolved-attribute]
-    return cuda.jit(device=True, inline=inline)(generated)
+    return generated

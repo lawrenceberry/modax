@@ -66,8 +66,8 @@ def test_a_list_is_one_array_like_leaf():
 def test_bad_leaves_raise():
     with pytest.raises(ValueError, match="disagree on N"):
         as_param_row((jnp.zeros((2, 1)), jnp.zeros((3, 1))))
-    with pytest.raises(ValueError, match=r"\(\), \(k,\) or \(N, k\)"):
-        as_param_row(jnp.zeros((2, 2, 2)))
+    # a leaf of more axes is a batch, (*batch, k), which solve flattens
+    assert as_param_row(jnp.zeros((2, 2, 2))).shape == (2, 2, 2)
     with pytest.raises(ValueError, match="no leaves"):
         as_param_row(())
 

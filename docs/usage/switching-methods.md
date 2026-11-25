@@ -1,60 +1,35 @@
-# Switching between methods
+# Switching methods
 
-If your problem is stiff in some regions and non-stiff in others, you can use `Auto(Tsit5(), Rodas5P())` to switch between the explicit Tsit5 method and the implicit Rodas5P method automatically. The block will step explicitly while it is not stiff and implicitly while it is stiff, similar to how OrdinaryDiffEq.jl's `AutoSwitch` works.
+Many systems are stiff in some regions and non-stiff in others. For these,
+`modax` offers `Auto(Tsit5(), Rodas5P())`, which steps a system explicitly
+with Tsit5 while it is not stiff and implicitly with Rodas5P while it is. The
+design draws on the `AutoSwitch` algorithm of OrdinaryDiffEq.jl
+([Rackauckas & Nie 2017](https://doi.org/10.5334/jors.151);
+[Rackauckas 2018](https://sciml.ai/news/2018/04/09/AutoSwitch);
+[SciML contributors 2018](https://github.com/SciML/OrdinaryDiffEq.jl/blob/master/lib/OrdinaryDiffEqCore/src/composite_algs.jl)),
+a descendant of LSODA ([Petzold 1983](https://doi.org/10.1137/0904010)).
 
-## Stiffness switching
+After every attempted step, the system estimates the magnitude $\rho$ of its
+Jacobian's largest eigenvalue. It obtains this either from Tsit5's last two
+stages, $\mathbf{k}_6 = f(t_{n+1}, \mathbf{g}_6)$ and
+$\mathbf{k}_7 = f(t_{n+1}, \mathbf{y}_{n+1})$ using the formula of
+[Hairer & Wanner (1991, Section IV.2)](https://doi.org/10.1007/978-3-662-09947-6),
+or from Rodas5P's Jacobian itself using Gershgorin's circle theorem
+([Gerschgorin 1931](https://www.mathnet.ru/eng/im5235)). A step is stiff when
+$\rho$ is large enough that the next step size $h$ would exceed the stability
+region of Tsit5. After more than ten such stiff steps in a row the solver
+switches to Rodas5P and doubles the step size. More than three non-stiff
+steps in a row it switches back to Tsit5 and halves the step. On the GPU, all
+32 trajectories of a warp step with Rodas5P if any one of them requires it,
+which keeps the warp in lockstep (see
+[SIMT parallelism and thread divergence](../design.md#simt-parallelism-and-thread-divergence)).
 
-After every attempted step, accepted or rejected, the block estimates its
-Jacobian's largest eigenvalue magnitude. Tsit5 gets it for free from its last
-two stages, $\max_j |k_{7,j} - k_{6,j}| / |y_{n+1,j} - g_{6,j}|$ (Hairer and
-Wanner II, p. 22). Rodas5P uses $\|J\|_\infty$. A step is stiff when the
-estimate times the next step size exceeds 0.9 of Tsit5's stability size.
-
-More than `maxstiffstep` (10) stiff steps in a row switch the block to
-Rodas5P and double the step (`dtfac`). More than `maxnonstiffstep` (3)
-non-stiff steps switch it back and halve the step, including rejected attempts.
-On the GPU, the entire 32 thread warp steps with Rodas5P if any lane requires it.
-
-## Why is this helpful?
-
-A component that couples one-way to many other components in the state produces a full column of the joint
-Jacobian, and a full column fills in a sparse factorisation. Split, each
-block factorises only its own matrix, and upstream quantities enter a
-reader's right-hand side as known functions of time. Sub-systems can take longer steps
-without being bound by the dynamics of other stiff sub-systems, reducing the number of right hand side
-evaluations that are needed.
-
-## How is this implemented?
-
-Each block runs ahead of its readers under its own error control. After each
-accepted step it stores a node: its state, rate and second derivative
-($y'' = J y' + \partial_t f$), and the values and first two time derivatives
-of the quantities it publishes. Between nodes, a quintic Hermite interpolant
-gives $O(H^6)$ dense output over a step $H$, one order beyond either
-method's local error.
-
-Before a reader steps over $[t, t + h]$, it writes the quintic's
-coefficients into its copy of the parameter row. Its stages and Jacobian
-sweeps then see the upstream as a polynomial in $t$. When any lane needs
-a further time step of an upstream block, every lane steps that block, keeping the warp
-together.
-
-## Error control
-
-Each block holds its own error to `rtol` and `atol`. A reader also estimates
-the error it inherits from upstream: an extra direction in its Jacobian sweep
-returns $\partial f / \partial q \cdot \epsilon$, the rate at which the
-upstream error $\epsilon$ enters each row. A shorter reader step cannot
-reduce this error, so the reader passes it to the upstream controller, which
-shortens its own steps instead. Every block's local error, own and
-inherited, then stays within tolerance.
-
-## Sensitivities
-
-Every block carries forward sensitivities for the parameters and for the
-initial states of itself and its upstream blocks. The parameter seeds include
-the Hermite coefficients of the upstream sensitivities, so one forward sweep
-returns $J_y S_y + J_p + \partial f / \partial q \, S_q$. A published
-quantity's sensitivity and its rate come from first- and second-order sweeps.
-Its second derivative comes from a quintic fit through the sensitivity's
-value and rate at both nodes and the midpoint, still $O(H^6)$.
+Both estimates of $\rho$ reuse quantities the step has already computed, so
+switching adds almost no runtime cost. However, the switching is sensitive to
+the accuracy of the estimates of $\rho$. Large couplings can lead to
+overestimates of the stiffness of the system, and prevent the solver from
+ever switching to an explicit method. In addition, a GPU-compiled Rodas5P
+step with sparsity optimisations enabled is not significantly slower than a
+Tsit5 step. For these reasons, automatic switching only pays off for very
+large, densely coupled systems for which the Rodas5P step is significantly
+slower, and that are only very transiently stiff.
