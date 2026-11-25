@@ -1795,7 +1795,8 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(1, "table_eval(table, row, jq, t, qa, qa1, qa2)")
         w(1, "hermite(p_local, hseed, t, 1.0, qa, qa1, qa2, qa, qa1, qa2)")
     if HAS_HOOK:
-        w(1, f"for j in range({max(1, options.hook_size)}):")
+        # (its extent is read from the array: the kernel does not depend on the number of saves)
+        w(1, "for j in range(hook_out.shape[1]):")
         w(2, "hook_out[i, j] = 0.0")
         w(1, f"for j in range({size}):")
         w(2, "y_save[j] = y0[i, j]")

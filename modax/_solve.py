@@ -516,13 +516,15 @@ def _run(
     spec = options.spec
     n_dirs = 1 + (spec.n_sens if spec is not None else 0)
     n_out, n_kept = 0, inputs.n_save
+    hook_size = 0
     if isinstance(system, System):
-        # the generated kernel builds its own hook from the system's quantities
+        # The generated kernel builds its own hook from the system's quantities and reads the
+        # rows' extent from the array, so one kernel serves any number of saves.
         n_out = system.n_hook
         if system.tabulated is not None:
             # a node per step, of a time and two numbers a quantity
             n_out, n_kept = 1 + 2 * system.n_tabulated, options.save_steps
-        options = replace(options, hook_size=n_out * n_dirs * n_kept)
+        hook_size = n_out * n_dirs * n_kept
         width = n_dirs * (1 + 2 * system.n_inputs)
         if inputs.table is not None and inputs.table.shape[-1] != width:
             raise ValueError("the table of inputs does not hold a column per direction")
@@ -538,6 +540,7 @@ def _run(
             ),
             hook_size=n_out * n_dirs * n_kept,
         )
+        hook_size = options.hook_size
     launch = _make_jax_launch(
         system, inputs.n, inputs.n_vars, inputs.n_params, options, reads
     )
@@ -548,7 +551,7 @@ def _run(
         inputs,
         settings,
         n_save_hist=inputs.n_save if options.save_history else 1,
-        hook_size=max(1, options.hook_size),
+        hook_size=max(1, hook_size),
     )
     quantities = (
         None if n_out == 0 else hook_out.reshape(inputs.n, n_kept, n_dirs, n_out)
