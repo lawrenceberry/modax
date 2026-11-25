@@ -549,11 +549,14 @@ def _transposable_tangent(
         [jnp.broadcast_to(d, (n, jnp.shape(d)[-1])) for d in moving], axis=-1
     )
     # jac is (n_columns, N, n_save, 1, n_vars), one direction per launch row
-    tangent = jnp.einsum("cnsv,nc->nsv", jac[:, :, :, 0], dtheta)
+    # in the outputs' own precision: the inputs' tangents may be wider (single precision)
+    tangent = jnp.einsum("cnsv,nc->nsv", jac[:, :, :, 0], dtheta).astype(out[0].dtype)
     dq_out = (
         None
         if jac_q is None
-        else jnp.einsum("cnso,nc->nso", jac_q[:, :, :, 0], dtheta)[:, :, None]
+        else jnp.einsum("cnso,nc->nso", jac_q[:, :, :, 0], dtheta)[:, :, None].astype(
+            jac_q.dtype
+        )
     )
     d_stats = jax.tree_util.tree_map(_zero_tangent, out[2])
     return out, (tangent, dq_out, d_stats)
