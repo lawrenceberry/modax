@@ -728,14 +728,6 @@ def make_kernel(
         else {"max_registers": options.max_registers}
     )
 
-    # A side launch runs beside the launch that reads its output while it is written.
-    SIDE = bool(options.side_stream)
-    # With a hook: call it after every accepted step, not at the save times, for at most STEPS
-    # nodes, and count them in ``accepted_out`` through atomics, for the kernel that reads them
-    # meanwhile. CAP caps a step at that share of |t|.
-    STEPS = int(options.save_steps)
-    CAP = float(options.max_relative_step)
-
     @cuda.jit(**jit_options)
     def kernel(
         y0,
@@ -809,24 +801,15 @@ def make_kernel(
         p_row = params[i]
 
         if HAS_HOOK:
-            if (
-                not SIDE
-            ):  # a side launch's reader takes only what has been counted as written
-                for j in range(hook_size):
-                    hook_out[i, j] = 0.0
+            for j in range(hook_size):
+                hook_out[i, j] = 0.0
             save_hook(0, y, times[0], p_row, hook_out[i])
-        n_nodes = 1
-        lost = False
-        if STEPS:
-            cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
 
         # Purely this thread's loop: it steps until its own trajectory is done
         # and then falls out, with no reference to what the rest of the block is
         # doing.
         while save_idx < n_save and t < tf and n_steps < max_steps:
             dt_use = dt
-            if CAP > 0.0 and dt_use > CAP * math.fabs(t):
-                dt_use = CAP * math.fabs(t)
             if dt_use > tf - t:
                 dt_use = tf - t
             if dt_use < 1e-30:
@@ -1032,49 +1015,30 @@ def make_kernel(
                             hist[i, save_idx, j] = val
                         if HAS_HOOK:
                             y_save[j] = val
-                    if HAS_HOOK and not STEPS:
+                    if HAS_HOOK:
                         save_hook(save_idx, y_save, times[save_idx], p_row, hook_out[i])
                     save_idx += 1
                 for j in range(size):
                     y[j] = u[j] + k_stages[7, j]
                 t += dt_use
                 accepted += 1
-                if STEPS and n_nodes >= STEPS - 1:
-                    lost = True  # no place left for this step's node
-                if STEPS and n_nodes < STEPS - 1:
-                    # a node at this step's end; the last one sits at the end time exactly
-                    t_node = t
-                    if save_idx >= n_save:
-                        t_node = tf
-                    save_hook(n_nodes, y, t_node, p_row, hook_out[i])
-                    n_nodes += 1
-                    cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
             else:
                 rejected += 1
             n_steps += 1
 
-        reached = save_idx >= n_save
         # Save times past this trajectory's own end time hold its final state.
         while save_idx < n_save:
             if SAVE_HISTORY:
                 for j in range(size):
                     hist[i, save_idx, j] = y[j]
-            if HAS_HOOK and not STEPS:
+            if HAS_HOOK:
                 save_hook(save_idx, y, times[save_idx], p_row, hook_out[i])
             save_idx += 1
         if not SAVE_HISTORY:
             # Without the history the one slot holds the final state.
             for j in range(size):
                 hist[i, 0, j] = y[j]
-        if STEPS and (not reached or lost):
-            # It gave up, or ran out of places for its nodes. A last node at the end time lets no
-            # reader wait, and its state is not a number, so that whatever reads it shows the failure.
-            for j in range(size):
-                y[j] = (t - t) / (t - t)
-            save_hook(n_nodes, y, tf, p_row, hook_out[i])
-            cuda.atomic.add(accepted_out, i, 1)  # ty: ignore[unresolved-attribute]
-        if not STEPS:  # with step nodes the counter holds the number of nodes
-            accepted_out[i] = accepted
+        accepted_out[i] = accepted
         rejected_out[i] = rejected
         loop_out[i] = n_steps
 

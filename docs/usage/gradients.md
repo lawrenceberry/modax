@@ -158,6 +158,32 @@ knowing:
 for `jax.jacfwd`. Second derivatives through the solve are not supported in
 either mode.
 
+### Through a table of inputs
+
+A solve that reads another solve's {py:class}`~modax.Table` (`inputs=`, see
+[Composing solves](composing.md)) differentiates through it in forward mode.
+The table's nodes carry the tangents of the solve that made them, and the
+reader adds $\partial f/\partial u \cdot \partial u/\partial\theta$ to each
+direction's right-hand side. `jax.jvp`, `jax.jacfwd` and
+`jax.vmap(jax.jacfwd(...))` need no change.
+
+Reverse mode through a table raises `NotImplementedError`, because the
+reader's Jacobian in the table has a column per node. Wrap the function that
+makes the table and reads it in `modax.by_forward_mode`:
+
+```python
+def model(theta):
+    _, table = modax.solve(background, b0, t_span, theta[:1],
+                           tabulate=modax.Tabulate(quantities))
+    return modax.solve(reader, y0, t_span, theta[1:], inputs=table)[0, -1]
+
+grad = jax.grad(lambda theta: jnp.sum(modax.by_forward_mode(model)(theta)))(theta)
+```
+
+The wrapper takes `jax.jacfwd` of `model`, a column per element of `theta`,
+and gives JAX the product $S\,\dot\theta$ to transpose, as a single solve does
+for its own inputs.
+
 ### Implicit methods
 
 For implicit methods, `modax` integrates $[y, s]$ one Rosenbrock step at a

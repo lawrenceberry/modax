@@ -7,18 +7,16 @@ Tsit5's memory backend. Options that belong to the problem or the launch
 sensitivities) are arguments of :func:`modax.solve`. A method is hashable, so
 it forms part of the kernel's identity.
 
-* :class:`Rodas5P`: linearly implicit, for stiff blocks. A Jacobian and an LU
+* :class:`Rodas5P`: linearly implicit, for stiff systems. A Jacobian and an LU
   every step.
-* :class:`Tsit5`: explicit, for non-stiff blocks. Seven right-hand sides a
+* :class:`Tsit5`: explicit, for non-stiff systems. Seven right-hand sides a
   step (the last reused as the next step's first), no Jacobian, no LU.
 * :class:`Auto`: one of each, switched by a stiffness estimate like
   OrdinaryDiffEq.jl's ``AutoSwitch``.
 
-In a hierarchy, a block option left ``None`` takes the value from the method
-passed to :func:`modax.solve`: its ``gains``, its ``ordering``, and its
-``lu_precision`` on the final block (a block others read factorises in double
-precision). If that is ``None`` too, the defaults are the integral
-controller, AMD and single precision.
+An option left ``None`` on a method inside :class:`Auto` takes the value of
+the other method's, and failing that the default: the integral controller,
+AMD and single precision for the factorisation.
 """
 
 from __future__ import annotations
@@ -47,8 +45,7 @@ class Rodas5P:
         lu_precision: ``"fp32"`` (the default) or ``"fp64"``, the precision of
             the iteration matrix's factorisation. Single precision halves the
             LU's footprint. As a W-method, Rodas5P stays convergent with an
-            inexact matrix and the step controller absorbs the difference. A
-            block others read always factorises in double.
+            inexact matrix and the step controller absorbs the difference.
         gains: The step controller's :class:`PIDGains`. The default is the
             integral controller ``(0, 1, 0)``.
         ordering: The sparse LU's fill-reducing permutation when
@@ -111,10 +108,10 @@ TSIT5_STABILITY_SIZE = 3.5068
 
 @dataclass(frozen=True)
 class Auto:
-    """Explicit while the block is not stiff, implicit while it is.
+    """Explicit while the system is not stiff, implicit while it is.
 
     The switch follows OrdinaryDiffEq.jl's ``AutoSwitch``. After every attempted
-    step, accepted or rejected, the block estimates the largest eigenvalue
+    step, accepted or rejected, the solver estimates the largest eigenvalue
     magnitude of its Jacobian. An explicit step gets it for free as ``max_j
     |k7_j - k6_j| / |y_new,j - g6_j|`` over the two stages Tsit5 evaluates at
     the step's end (Hairer and Wanner II, p. 22, in the infinity norm). An

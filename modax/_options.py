@@ -35,8 +35,7 @@ class KernelOptions:
     changes it.
 
     Attributes:
-        method: The solve's method. A hierarchy's blocks that name no method
-            of their own step with it.
+        method: The solve's method.
         trajectories_per_block: Threads per CUDA block, one trajectory each.
         sparsity: The Jacobian's normalised pattern, or ``None``.
         max_registers: The kernel's cap on registers per thread.
@@ -45,8 +44,9 @@ class KernelOptions:
             after (:func:`~modax._sensitivity.quantity_hook`).
         hook_size: The width of each trajectory's hook output row.
         save_history: ``False`` keeps the final state in place of the history.
-        split_max_driver: The most states a split system's driver holds; a
-            hierarchy's upstream block that small factorises densely.
+        save_steps: The most nodes a tabulating system keeps, one after every
+            accepted step (the generated kernel).
+        node_spacing: The most two of its nodes may lie apart, as a share of ``|t|``.
         cache: Keep the compiled kernel on disk (:mod:`modax._kernel_cache`).
         spec: The forward-sensitivity system to integrate, or ``None``.
     """
@@ -58,16 +58,10 @@ class KernelOptions:
     save_hook: Any = None
     hook_size: int = 0
     save_history: bool = True
-    split_max_driver: int = 16
     cache: bool = False
     spec: SensitivitySpec | None = None
-    # Launch beside the caller's stream (see CudaLaunch.side).
-    side_stream: bool = False
-    # Rodas5P with a hook: call the hook after every accepted step, not at the save times, for
-    # at most ``save_steps`` nodes, and count them in ``accepted_out`` through atomics.
-    # ``max_relative_step`` caps a step at that share of |t|.
     save_steps: int = 0
-    max_relative_step: float = 0.0
+    node_spacing: float = 0.0
 
     def __post_init__(self) -> None:
         if self.trajectories_per_block < 1:
@@ -76,8 +70,7 @@ class KernelOptions:
                 f"got {self.trajectories_per_block}"
             )
 
-    # The solve-level defaults a hierarchy's blocks fall back to. An Auto
-    # contributes its stiff method's options.
+    # An Auto contributes its stiff method's options.
     @property
     def gains(self) -> PIDGains:
         rodas, tsit = method_parts(self.method)

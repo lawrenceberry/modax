@@ -80,12 +80,12 @@ def _recording(plain: list, calls: list):
     """Stand-ins for the kernels: the plain solve notes each call, the
     directional one the columns that move and the directions it is given."""
 
-    def primal_solver(y0, t_span, params):
+    def primal_solver(y0, t_span, params, table, rows):
         plain.append(np.asarray(params).shape)
         return jnp.zeros((jnp.shape(params)[0], N_SAVE, N_VARS)), None, None
 
     def directional(n_columns):
-        def solve(y0, t_span, params, dy0, dparams):
+        def solve(y0, t_span, params, table, rows, dy0, dparams, dtable):
             # under reverse mode's vmap the directions are a mapped axis
             calls.append(
                 (n_columns, *(np.asarray(getattr(d, "val", d)) for d in (dy0, dparams)))
@@ -103,7 +103,9 @@ def _solve_with_leaves(plain, calls, leaves, y0=None):
     widths = [leaf.shape[-1] for leaf in leaves]
     fn = make_sensitivity_solver(*_recording(plain, calls), N_VARS, widths)
     y0 = jnp.zeros((1, N_VARS)) if y0 is None else y0
-    hist, _, _ = fn(y0, jnp.arange(N_SAVE * 1.0), *leaves)
+    # no inputs: the table and the rows are the placeholders ``solve`` passes
+    table, rows = jnp.zeros((1, 1, 1)), jnp.zeros((1,), jnp.int32)
+    hist, _, _ = fn(y0, jnp.arange(N_SAVE * 1.0), table, rows, *leaves)
     return hist
 
 

@@ -218,10 +218,11 @@ A method's numerics live on its object (`modax/_methods.py`): `Rodas5P`'s
 `solve` builds one `KernelOptions` (`modax/_options.py`: the method plus the
 launch options, hashable, the key every kernel cache uses) and `_run`
 launches it. The kernel follows from the system and the method alone, never
-from the launch options (`_make_jax_launch`): a hierarchy or a split system
-runs on the hierarchy kernel, a plain system on Rodas5P's or Tsit5's own,
-and a plain `Auto` solve as a one-block hierarchy (`_one_block`). Every
-kernel takes the same arguments (`SOLVER_ARGTYPES`), the save hook's rows
+from the launch options (`_make_jax_launch`): a plain Rodas5P or Tsit5 solve
+runs on that method's own kernel, and `Auto`, `regimes`, `inputs` and
+`tabulate` on the generated kernel (`modax/_generated.py`, a `System` from
+`_system`). Every kernel takes the same arguments (`solver_argtypes()`, with
+the table and its rows when the system reads inputs), the save hook's rows
 included, and every one has the save hook, `save_history`,
 `trajectories_per_block`, `max_registers` and `cache`. Tsit5 ignores
 `sparsity`. `modax.clear_caches()` drops every compiled kernel.
@@ -660,100 +661,80 @@ stiff sensitivity system; this is what to know before touching the code.
   per thread, so each writes its own local arrays with no barrier inside a
   device function its callers invoke under a divergent `if running`.
 
-### Hierarchies of one-way-coupled blocks (`modax/_hierarchy.py`, `Hierarchy.from_sparsity`)
+### The generated kernel and tables of inputs (`modax/_generated.py`)
 
-- `Block(rhs, n, reads=(...), outputs=..., n_outputs=..., sparsity=...)` and
-  `Hierarchy(root, layout=None)` (exported from `modax`) describe a DAG of
-  blocks: a block's `rhs(y, t, p[, q])` takes the quantities the blocks it
-  reads publish (`q`, block after block), and publishes through `outputs(y,
-  t, p[, q])` (its states when `None`). `solve(Hierarchy(root), ...)` takes
-  the blocks' states upstream first (or in `layout`'s order).
-  `modax.solve(Hierarchy.from_sparsity(ode_fn, n, pattern, max_driver), ...)`
-  (`modax/_split.py`) finds a two-block hierarchy from a single `ode_fn`: the strongly connected
-  components of the pattern, in topological order, that read only
-  components already taken, within `max_driver` states, publish their
-  states (the *driver*);
-  the rest reads them. The driver is closed under dependence (a row that only
-  integrates driver states joins it). `from_sparsity` compiles nothing,
-  so its `driver` and `main` show the split before any solve. Both generated right-hand sides come
-  from the user's `ode_fn`: zeros for the other block's states (dead code
-  after inlining) or the quintic read from the parameter row
-  (`reads_from_params=True`, which spares the main block a wrapper and the
-  cold build a copy of the 55-state IR).
-- **The kernel is generated source** (`_emit_kernel`): per block its
-  buffers, its node ring (`NODES`, `NODES_SENS` with directions), and an
-  *advance* loop emitted recursively -- a block advances until its dense
-  output reaches what its reader needs, stepping its own upstream first.
-  Every block but the sink keeps nodes (state, rate, `y'' = J y' + df/dt`,
-  the same for its sensitivity rows, and for its published quantities their
-  values and first two derivatives); a reader's step is clamped to the last
-  node of every block it reads; the quintic Hermite over the reader's step
-  is built from the dense outputs at the step's ends and written into the
-  thread's local parameter row (`hermite_slot`), where the reader's generated
-  `rhs_b` evaluates it. The per-block device functions (`_block_functions`)
-  are the step, the joint writer, the Jacobian writer with coupling
-  directions, the second derivatives, and the quantity sweeps.
-- **Inherited error.** A reader's estimate takes the upstream's dense output
-  as exact, so the upstream's error reaches it unmeasured. The reader's
-  Jacobian sweep carries one more direction per upstream, the upstream's
-  (signed) error estimate over the piece the step lies in, seeded through
-  the Hermite values (and through the quantity function: a published
-  quantity's error is `D o[(eps_y, 0, eps_upstream)]`), which returns `b =
-  df/dq . epsilon` for free; over the upstream step `H` that moves a slow row
-  by `H b` and a self-damping row by `b / |J_rr|`, so `H |b| / (1 + H gamma
-  |J_rr|)` against the row's tolerance is the inherited error. It goes into
-  the *upstream's* step proposal (the largest since its last step counts like
-  its own estimate), never into the reader's norm: the upstream's error is
-  already made when the reader sees it, and a term that does not shrink with
-  the reader's step only makes its controller cut steps without end (ten
-  times the steps when tried). Passing `b` through the reader's own `M^-1`
-  instead was a runaway once the step was clamped to a shrinking upstream
-  step. On DISCO-EB at thermal weight 0.1 it costs 11 percent and takes P(k)
-  from 5.5e-4 to 3.2e-4 of the weight-1 answer.
-- The inherited error counts in the upstream's proposal and, capped at 1,
-  in its controller history. Uncapped, ``SAFETY err^E1 ep1^E2`` stopped
-  contracting on a rejection once ``ep1 > 1`` (PI gains), and three
-  trajectories of a 128-cosmology CMB batch rejected the same recombination
-  step 20 000 times at ``z ~ 1000``; the block's own error alone in the
-  history contracted but cost DISCO-EB 20 percent (0.46 to 0.55 s).
-- **Sensitivities.** A block carries the parameter directions and the
-  initial-state directions of its own and its upstream states (`dirs`,
-  `pos`); its parameter seed for a direction carries the Hermite
-  coefficients of the upstream quantities' sensitivities (`hseed`), so one
-  sweep returns `J_y S + J_p + df/dq S_q`. A published quantity's `S_q` and
-  `S_q'` are first- and second-order sweeps of the quantity function at the
-  node; `S_q''` would be a third-order sweep, which numba-enzyme does not
-  compose (depth 3 miscounts the level arguments), so each piece's end
-  curvatures of `S_q` come from the quintic through value and rate at the
-  piece's start, midpoint and end (`_CURV_LEFT/_RIGHT`, `nQ2` right of a
-  node and `nQ2l` left of it).
-- **Warp vote.** Lanes advance an upstream block together (`cuda.any_sync`
-  over the warp's `lane_mask`; every lane with room in its ring steps when
-  any lane needs to). Without it each lane advanced when its own step ran
-  out of dense output, the warp executed the upstream code at nearly every
-  step, and the saving over a lockstep split vanished (0.75 s against 0.62 s
-  for DISCO-EB's 128 x 128 batch). Every lane stays in every loop that votes
-  until all are done, so the generated code guards per-lane work with `if`,
-  never `continue`, around a nested vote.
-- The eight Rosenbrock stages of a block are one loop that dispatches to
-  literal-coefficient stage functions: numba's untyped inlining deep-copies
-  the inlined right-hand side at every call site at every level of the call
-  tree, and eight call sites per block cost a 50-state system ten minutes of
-  `copy.deepcopy`; one site per block builds in under three. The generated
-  right-hand sides, the sparse solver, the Jacobian writers and the steps are
-  compiled on their own (`inline="never"`): DISCO-EB's 55-state kernel builds
-  in 35-40 s.
+- **One system per kernel.** `make_generated_kernel(System, n_params,
+  options)` writes the kernel's source (`_emit_kernel`) for one right-hand
+  side and compiles it. It serves what the hand-written kernels do not:
+  `Auto` (the warp votes on the method), `regimes` (the warp votes on the
+  approximations every lane is in, and the right-hand side, the Jacobian
+  sweeps, the factorisation and the solves skip the settled states),
+  `inputs` and `tabulate`. The hierarchy of blocks that used to live here
+  (`Block`, `Hierarchy`, `Hierarchy.from_sparsity`, node rings, inherited
+  error) was removed on 2026-11-25. Two solves now compose through a
+  `Table`.
+- **Tabulating** (`solve(..., tabulate=Tabulate(q, capacity, max_spacing))`,
+  Rodas5P). After every accepted step the lane calls `node_hook`
+  (`_make_node_hook`): the time, `q` and `dq/dt = D q[(f, 1, 0)]`, one
+  forward sweep, and per direction `D q[(S, 0, dp)]` and its rate `D2 q[(S,
+  0, dp), (f, 1, 0)] + D q[(S', 0, 0)]`. A step longer than `max_spacing
+  |t|` gets nodes inside it from the continuous extension. The node count
+  goes out in `accepted_out`. A lane that gives up or runs out of places
+  writes a last node of NaN. `_solve._table` pads past the last node with
+  its values a long time later, so a reader's search stops without a count.
+- **Reading** (`solve(..., inputs=table, input_rows=rows)`). The callbacks
+  become `(y, t, p, u)`. Before a step the lane finds the table's piece
+  around `t + h` (a forward scan from the piece the step starts in),
+  evaluates its cubic Hermite for value, slope and curvature
+  (`table_eval_fn`), and writes the quintic through those at both ends of
+  the step into the local parameter row (`_hermite_writer`,
+  `hermite_slot`). The generated `rhs` wrapper (`_wrap`) evaluates the
+  quintic, so the step sees one polynomial in `t` and the `t`-seeded sweep
+  returns `df/du du/dt`. At a save the lane reads the table's own piece,
+  since inside a long step the step's polynomial is not the table. A NaN
+  input stops the lane and fills its remaining saves with NaN.
+- **Sensitivities.** The table holds every direction's tangents beside the
+  values (`(1 + n_dirs)` blocks of `1 + 2 m` a node). The lane's seed for a
+  direction is its window of the parameter row plus the Hermite
+  coefficients of the inputs' tangents (`hseed`, `seed`), so one sweep
+  returns `J S + J_p dp + df/du du/dtheta`. The JAX side threads `(table,
+  rows)` and `dtable` through the vmap rule, the directional solver and the
+  JVP rule (`_jax_common.py`, `_sensitivity.py`). Reverse mode through a
+  table raises: wrap the composite in `modax.by_forward_mode`.
+- The hand-written Rodas5P kernel cannot take the sensitivities of
+  DISCO-EB's background (it rejected every step at helium recombination),
+  which is why tabulation lives in the generated kernel.
+- **Warp vote.** Every lane stays in the loop until all are done, so the
+  generated code guards per-lane work with `if`, never `continue`, around
+  a vote.
+- The eight Rosenbrock stages are one loop that dispatches to
+  literal-coefficient stage functions: numba's untyped inlining copies the
+  inlined right-hand side at every call site. The generated right-hand
+  sides, the sparse solver, the Jacobian writers and the steps are compiled
+  on their own (`inline="never"`).
 - numba-cuda-mlir's LLVM 7 translation: an array element re-read inside the
   branch of a comparison on it (`if fabs(a[q, j]) > ...: x = a[q, j]`)
-  comes out as bitcode libNVVM cannot parse ("Invalid record"); read it into
-  a local first. A ternary over two arrays becomes a select of memrefs; use
+  comes out as bitcode libNVVM cannot parse ("Invalid record"). Read it into
+  a local first. A ternary over two arrays becomes a select of memrefs. Use
   two loops.
-- Write exponentials with a capped argument in an upstream block's
-  providers: an `exp` that overflows to `inf` makes the sweep's derivative
-  `inf/inf = NaN`, and a NaN error norm rejects the block's step forever.
-- `tests/test_hierarchy.py` pins a three-block diamond with nonlinear
-  published quantities (and its sensitivities) against the joint solve;
-  `tests/test_split.py` the pattern split.
+- Write exponentials with a capped argument in a differentiated right-hand
+  side: an `exp` that overflows to `inf` makes the sweep's derivative
+  `inf/inf = NaN`, and a NaN error norm rejects the step forever. Single
+  precision overflows at `e^88`.
+- numba-enzyme cannot differentiate a function that calls one of its own
+  derivative products (a hook that calls `jvp(f)`), and it does not follow
+  a plain Python function called from generated code two levels down: pass
+  device functions.
+- `tests/test_table.py` pins tabulate, inputs and their derivatives against
+  analytic solutions, `tests/test_regimes.py` the regimes.
+
+### Precision (`modax/_precision.py`)
+
+- `modax.set_precision("single" | "double")`, double by default, once per
+  process and before any kernel is built. Kernel code reads
+  `_precision.REAL_T` and `_precision.REAL_NP` at build time. Single
+  precision installs a patch of numba-cuda-mlir's typing (float literals
+  and integer conversions to float32).
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 

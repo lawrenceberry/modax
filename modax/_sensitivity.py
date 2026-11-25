@@ -167,12 +167,15 @@ def _quantity_signature(n_outputs: int, n_vars: int, n_params: int) -> Signature
 
 
 @functools.cache
-def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -> int:
+def quantity_count(
+    quantities: Callable[..., Any], n_vars: int, n_params: int, n_inputs: int = 0
+) -> int:
     """How many values ``quantities(y, t, p)`` returns, from its inferred type.
 
     numba types the function for the tuple arguments the kernel's own state
-    and parameter row stand for, which is all it takes to read the length of
-    the tuple it returns. Nothing is launched and no derivative is built.
+    and parameter row stand for (and, with ``n_inputs``, a fourth tuple of
+    that many inputs), which is all it takes to read the length of the tuple
+    it returns. Nothing is launched and no derivative is built.
 
     Raises:
         TypeError: If the function does not return a tuple of numbers.
@@ -181,6 +184,7 @@ def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -
         types.UniTuple(_precision.REAL_T, n_vars),
         _precision.REAL_T,
         types.UniTuple(_precision.REAL_T, n_params),
+        *((types.UniTuple(_precision.REAL_T, n_inputs),) if n_inputs else ()),
     )
     returned = as_cuda_device(quantities).compile_device(args).signature.return_type
     if not (
@@ -487,10 +491,11 @@ def _reverse_mode(tangents: Sequence[Any]) -> bool:
 
 
 DirectionalSolver = Callable[..., tuple[RawOutput, tuple[Any, Any]]]
-"""``(y0, t_span, params, dy0, dparams)`` to the :data:`RawOutput` and the
-tangents of its history and quantities. The tangents hold the directions on
-the axis before last, ``(..., n_dirs, n_vars)`` and ``(..., n_dirs,
-n_params)``, and so do the results."""
+"""``(y0, t_span, params, table, rows, dy0, dparams, dtable)`` to the
+:data:`RawOutput` and the tangents of its history and quantities. The
+tangents hold the directions on the axis before last, ``(..., n_dirs,
+n_vars)``, ``(..., n_dirs, n_params)`` and ``(R, capacity, n_dirs, width)``,
+and so do the results."""
 
 
 def _transposable_tangent(
@@ -498,6 +503,8 @@ def _transposable_tangent(
     y0: jax.Array,
     t_span: ArrayLike,
     params: jax.Array,
+    table: jax.Array,
+    rows: Any,
     moving: Sequence[Any],
     n_state_columns: int,
     param_columns: npt.NDArray[np.int64],
@@ -525,8 +532,12 @@ def _transposable_tangent(
     unit_params = np.zeros((n_columns, params.shape[-1]))
     unit_params[n_state_columns + np.arange(len(param_columns)), param_columns] = 1.0
 
+    still = jnp.zeros((1, 1, 1, table.shape[-1]), table.dtype)
+
     def along(dy0: jax.Array, dparams: jax.Array):
-        return solver(y0, t_span, params, dy0[None, :], dparams[None, :])
+        return solver(
+            y0, t_span, params, table, rows, dy0[None, :], dparams[None, :], still
+        )
 
     # The primal comes out unmapped, as jacfwd's does: every column shares it.
     out, (jac, jac_q) = jax.vmap(along, out_axes=(None, 0))(
@@ -550,21 +561,24 @@ def _transposable_tangent(
 
 def make_sensitivity_solver(
     primal_solver: Callable[..., RawOutput],
-    directional: Callable[[int], DirectionalSolver],
+    directional: Callable[[int | None], DirectionalSolver],
     n_vars: int,
     leaf_widths: Sequence[int],
 ) -> Callable[..., RawOutput]:
     """Attach a forward-sensitivity JVP rule to one solver implementation.
 
-    ``primal_solver`` is the plain solve, ``(y0, t_span, params)``, and
-    ``directional(n_columns)`` the solver of the joint system along given
-    directions, for a derivative that moves ``n_columns`` inputs of each
-    trajectory. Both return a :data:`RawOutput` and must already handle
+    ``primal_solver`` is the plain solve, ``(y0, t_span, params, table,
+    rows)``, and ``directional(n_columns)`` the solver of the joint system
+    along given directions, for a derivative that moves ``n_columns`` inputs
+    of each trajectory (``None`` when the table of inputs moves, which counts
+    for any number). Both return a :data:`RawOutput` and must already handle
     ``vmap``. The rule sits *outside* ``custom_vmap`` because that JVP path
     traces to a jaxpr and instantiates every symbolic zero, hiding which
     inputs move.
 
-    The returned function takes ``(y0, t_span, *leaves)``, the leaves of a
+    The returned function takes ``(y0, t_span, table, rows, *leaves)``: the
+    nodes of the inputs' table and each trajectory's row of it (placeholders
+    for a solve without inputs), and the leaves of a
     ``params`` pytree (:mod:`modax._params`) with ``leaf_widths`` columns
     each. A leaf whose tangent is a ``SymbolicZero`` moves no column.
 
@@ -581,21 +595,24 @@ def make_sensitivity_solver(
     (:func:`_transposable_tangent`).
 
     Raises:
-        NotImplementedError: When differentiating with respect to ``t_span``.
+        NotImplementedError: When differentiating with respect to ``t_span``,
+            or in reverse mode with respect to a table of inputs.
     """
     widths = tuple(int(w) for w in leaf_widths)
 
     @jax.custom_jvp
-    def solve_fn(y0: ArrayLike, t_span: ArrayLike, *leaves: jax.Array) -> RawOutput:
-        return primal_solver(y0, t_span, combine_params(leaves))
+    def solve_fn(
+        y0: ArrayLike, t_span: ArrayLike, table: Any, rows: Any, *leaves: jax.Array
+    ) -> RawOutput:
+        return primal_solver(y0, t_span, combine_params(leaves), table, rows)
 
     @functools.partial(solve_fn.defjvp, symbolic_zeros=True)
     def solve_jvp(
         primals: tuple[ArrayLike, ...],
         tangents: tuple[ArrayLike | SymbolicZero, ...],
     ) -> tuple[RawOutput, Any]:
-        y0, t_span, *leaves = primals
-        dy0, dt_span, *dleaves = tangents
+        y0, t_span, table, rows, *leaves = primals
+        dy0, dt_span, dtable, _, *dleaves = tangents
         params = combine_params(tuple(jnp.asarray(leaf) for leaf in leaves))
 
         if not isinstance(dt_span, SymbolicZero):
@@ -607,12 +624,28 @@ def make_sensitivity_solver(
 
         live = [i for i, d in enumerate(dleaves) if not isinstance(d, SymbolicZero)]
         wrt_y0 = not isinstance(dy0, SymbolicZero)
-        if not (wrt_y0 or live):
-            out = primal_solver(y0, t_span, params)
+        wrt_table = not isinstance(dtable, SymbolicZero)
+        if not (wrt_y0 or wrt_table or live):
+            out = primal_solver(y0, t_span, params, table, rows)
             return out, jax.tree_util.tree_map(_zero_tangent, out)
         y0_arr = jnp.asarray(y0, dtype=_precision.jnp_real())
-        n_columns = (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
+        table = jnp.asarray(table, dtype=_precision.jnp_real())
+        # a table's nodes are not columns of a trajectory's own: any number may move
+        n_columns = (
+            None
+            if wrt_table
+            else (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
+        )
         moving = ([dy0] if wrt_y0 else []) + [dleaves[i] for i in live]
+        if wrt_table and _reverse_mode([dtable, *moving]):
+            raise NotImplementedError(
+                "reverse mode cannot pass through a modax solve's table of "
+                "inputs: its Jacobian in the table has a column per node. Wrap "
+                "the function of the parameters that makes the table and reads "
+                "it in modax.by_forward_mode, which takes its Jacobian in "
+                "forward mode, a column per parameter, and gives JAX that to "
+                "transpose"
+            )
         if _reverse_mode(moving):
             # The row's columns that move, after the state's when it does.
             offsets = np.concatenate([[0], np.cumsum(widths)])
@@ -625,6 +658,8 @@ def make_sensitivity_solver(
                 y0_arr,
                 t_span,
                 params,
+                table,
+                rows,
                 moving,
                 n_vars if wrt_y0 else 0,
                 columns,
@@ -638,12 +673,20 @@ def make_sensitivity_solver(
             )
         )
         # one direction: the solver takes them stacked on the axis before last
+        dtable_arr = (
+            jnp.asarray(dtable)[:, :, None, :]
+            if wrt_table
+            else jnp.zeros((1, 1, 1, table.shape[-1]), table.dtype)
+        )
         out, (tangent, dq_out) = directional(n_columns)(
             y0_arr,
             t_span,
             params,
+            table,
+            rows,
             dy0_arr[..., None, :],
             dparams[..., None, :],
+            dtable_arr,
         )
         tangent = tangent[:, :, 0]
         d_stats = jax.tree_util.tree_map(_zero_tangent, out[2])

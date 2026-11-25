@@ -55,6 +55,13 @@ Tsit5 for non-stiff problems, Rodas5P for stiff ones.
 Speeding up solves using knowledge of which inputs affect which outputs.
 :::
 
+:::{grid-item-card} Composing solves
+:link: usage/composing
+:link-type: doc
+
+A shared background solved once, tabulated, and read by many trajectories.
+:::
+
 :::{grid-item-card} Computing gradients
 :link: usage/gradients
 :link-type: doc
@@ -82,6 +89,7 @@ usage/solvers
 usage/running
 usage/sparse
 usage/switching-methods
+usage/composing
 usage/gradients
 ```
 

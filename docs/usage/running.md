@@ -26,11 +26,15 @@ y = modax.solve(
     error_weights=None,                  # optional per-component weights (0 = ignore)
     sens_error_control=True,             # error-control the sensitivities too
     sparsity=None,                       # Jacobian pattern; see "Exploiting sparsity"
+    regimes=None,                        # states that settle (see "Exploiting sparsity")
+    tabulate=None,                       # keep quantities at every step (see "Composing solves")
+    inputs=None,                         # read another solve's table (see "Composing solves")
+    input_rows=None,                     # each trajectory's row of that table
 )
 # y has shape (N, n_save, n_vars)
 ```
 
-Importing `modax` enables JAX float64. All arguments and their defaults are documented in the [API reference](../api/solve.md).
+Importing `modax` enables JAX float64, and the solvers compute in double precision unless you [ask for single](#precision). All arguments and their defaults are documented in the [API reference](../api/solve.md).
 
 ## Initial state, integration timespan and parameters
 
@@ -60,6 +64,35 @@ final, q = modax.solve(ode_fn, y0, t_span, params,
 
 The quantities differentiate as normal: `jax.jacfwd` of a loss of `q` integrates the sensitivities and stores each quantity's tangents in the kernel.
 
+A save hook keeps quantities at the save times. To keep them at every step of
+the solve, for another solve to read as functions of time, use `tabulate=`
+(see [Composing solves](composing.md)).
+
+## Precision
+
+The kernels compute in double precision by default. `modax.set_precision`
+switches the process to single precision:
+
+```python
+import modax
+
+modax.set_precision("single")    # before the first solve
+modax.precision()                # "single"
+```
+
+In single precision `y0`, `params`, the save times and every output are
+float32, and the kernel compiler types the real constants and the integers
+that meet reals in your callbacks as float32 too. Single precision halves the
+memory a trajectory moves, and consumer GPUs have many more FP32 than FP64
+cores (see [Design](../design.md#floating-point-precision)). float32 carries
+about seven digits, so keep `rtol` well above $10^{-7}$.
+
+The setting holds for the process. Call `set_precision` before any solve
+builds a kernel. Afterwards a change raises `RuntimeError`, and single
+precision cannot be undone. `Rodas5P(lu_precision=...)` is a separate, smaller
+choice: it sets the precision of the factorisation and the triangular solves
+within a double-precision solve.
+
 ## Writing ODE function callbacks
 
 The right-hand side of the ODE is compiled with
@@ -75,7 +108,9 @@ def ode_fn(y, t, p):
 ```
 
 A plain Python function is compiled automatically, and one already decorated
-with `cuda.jit(device=True)` is used as it is. It has to follow these rules.
+with `cuda.jit(device=True)` is used as it is. A solve that reads a table of
+`inputs` passes their values at `t` as a fourth argument, `(y, t, p, u)` (see
+[Composing solves](composing.md)). The callback has to follow these rules.
 
 - *Fixed-size tuples of scalars, in and out.* Arrays are not accepted. The
   tuple's length is the dimension of the system and has to be known when the

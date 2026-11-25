@@ -173,8 +173,12 @@ def make_step_controller(
 # Every kernel takes the same arguments -- the ensemble inputs, the scalar
 # step-control settings, the history and counter outputs, and the save hook's
 # output rows -- so their types and ABI kinds are declared once here.
-def solver_argtypes() -> tuple[Type, ...]:
-    """The kernel argument types, in the precision in force (:mod:`modax._precision`)."""
+def solver_argtypes(table: bool = False) -> tuple[Type, ...]:
+    """The kernel argument types, in the precision in force (:mod:`modax._precision`).
+
+    With ``table`` the kernel reads inputs: the table and each trajectory's
+    row of it come after the error weights.
+    """
     real = _precision.REAL_T
     real_1d, real_2d, int_1d = real[::1], real[:, ::1], types.int32[::1]
     return (
@@ -187,6 +191,7 @@ def solver_argtypes() -> tuple[Type, ...]:
         types.int32,  # max_steps
         types.int32,  # time_rows: 1 for a shared grid, else N
         real_2d,  # error weights
+        *((real[:, :, ::1], int_1d) if table else ()),  # the inputs' table and rows
         real[:, :, ::1],  # hist
         int_1d,  # accepted steps
         int_1d,  # rejected steps
@@ -195,7 +200,7 @@ def solver_argtypes() -> tuple[Type, ...]:
     )
 
 
-def solver_input_kinds() -> tuple[int, ...]:
+def solver_input_kinds(table: bool = False) -> tuple[int, ...]:
     """How the launch passes each kernel argument before the outputs: an array or a scalar of its width."""
     scalar = ABI_SCALAR_F32 if _precision.is_single() else ABI_SCALAR_F64
     return (
@@ -208,6 +213,7 @@ def solver_input_kinds() -> tuple[int, ...]:
         ABI_SCALAR_I32,
         ABI_SCALAR_I32,
         ABI_ARRAY,
+        *((ABI_ARRAY, ABI_ARRAY) if table else ()),
     )
 
 

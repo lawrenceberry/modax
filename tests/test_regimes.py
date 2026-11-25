@@ -1,4 +1,4 @@
-"""A block whose trajectories hold some states still, against the same block stepped in full."""
+"""A solve whose trajectories hold some states still, against the same system stepped in full."""
 
 import math
 
@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from modax import Block, Hierarchy, Regimes, Rodas5P, solve
+from modax import Regimes, Rodas5P, Tabulate, solve
 
 jax.config.update("jax_enable_x64", True)
 cuda = pytest.importorskip("numba_cuda_mlir.cuda")
@@ -46,16 +46,20 @@ def driver(y, t, p):
     return (-0.5 * y[0] + math.sin(t),)
 
 
-def full_reading(y, t, p, q):
+def driver_state(y, t, p):
+    return (y[0],)
+
+
+def full_reading(y, t, p, u):
     on = 0.5 - 0.5 * math.copysign(1.0, t - p[0])
     return (
         on * (-3.0 * (y[0] - y[1])),
-        -p[1] * (y[1] - q[0]) + on * y[0],
+        -p[1] * (y[1] - u[0]) + on * y[0],
         on * (y[1] - 2.0 * y[2]),
     )
 
 
-def wish_reading(y, t, p, q):
+def wish_reading(y, t, p, u):
     return 0.5 + 0.5 * math.copysign(1.0, t - p[0])
 
 
@@ -71,33 +75,38 @@ P = jnp.asarray(
 
 
 def test_the_masked_step_matches_the_full_one():
-    plain = Block(full, 3, sparsity=PATTERN)
-    masking = Block(full, 3, sparsity=PATTERN, regimes=Regimes(REGIME, wish, ((0, 2),)))
-    whole = np.asarray(solve(plain, Y0, T_SPAN, P, **TOL))
-    masked = np.asarray(solve(masking, Y0, T_SPAN, P, **TOL))
-    assert np.abs(masked - whole).max() < 1e-8
-
-
-def test_a_block_that_reads_another_takes_regimes():
-    def hierarchy(regimes):
-        upstream = Block(driver, 1, name="driver")
-        return Hierarchy(
-            Block(
-                full_reading,
-                3,
-                reads=(upstream,),
-                sparsity=PATTERN,
-                regimes=regimes,
-                name="main",
-            )
-        )
-
-    y0 = jnp.concatenate([jnp.full((N, 1), 0.1), Y0], axis=1)
-    whole = np.asarray(solve(hierarchy(None), y0, T_SPAN, P, **TOL))
+    kw = dict(sparsity=PATTERN, **TOL)
+    full_steps = np.asarray(solve(full, Y0, T_SPAN, P, **kw))
     masked = np.asarray(
-        solve(hierarchy(Regimes(REGIME, wish_reading, ((0, 2),))), y0, T_SPAN, P, **TOL)
+        solve(full, Y0, T_SPAN, P, regimes=Regimes(REGIME, wish, ((0, 2),)), **kw)
     )
-    assert np.abs(masked - whole).max() < 1e-8
+    assert np.abs(masked - full_steps).max() < 1e-8
+
+
+def test_a_solve_that_reads_inputs_takes_regimes():
+    # One driver trajectory, tabulated at its own steps, for every reader.
+    _, table = solve(
+        driver,
+        jnp.array([0.1]),
+        T_SPAN,
+        jnp.zeros(1),
+        tabulate=Tabulate(driver_state, capacity=1024),
+        **TOL,
+    )
+    kw = dict(inputs=table, sparsity=PATTERN, **TOL)
+    full_steps = np.asarray(solve(full_reading, Y0, T_SPAN, P, **kw))
+    masked = np.asarray(
+        solve(
+            full_reading,
+            Y0,
+            T_SPAN,
+            P,
+            regimes=Regimes(REGIME, wish_reading, ((0, 2),)),
+            **kw,
+        )
+    )
+    assert np.isfinite(full_steps).all()
+    assert np.abs(masked - full_steps).max() < 1e-8
 
 
 def test_a_word_names_only_the_approximations_there_are():

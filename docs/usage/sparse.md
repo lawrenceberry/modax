@@ -130,63 +130,67 @@ exchange is index loads for instruction count. On a small ensemble of a
 about a fifth, and unrolling the factorisation as well by a quarter. The two
 emissions are tested against each other and required to agree bit for bit.
 
-## Hierarchies of one-way-coupled blocks
+## Regimes: holding settled states still
 
-Some stiff systems contain a block of equations that couple one-way to many other components in the state. modax can integrate such a system as a
-*hierarchy* of sub-systems, each with their own steps and if need be, their own method, instead of as one system.
+Some systems pass through approximations in which a set of states stops
+changing: a species that has frozen out, a multipole tail that a closed-form
+expression replaces. The right-hand side returns zero for those states from
+then on, yet the Jacobian sweeps, the factorisation and the triangular solves
+still carry their rows and columns. `regimes=` removes that work:
 
 ```python
+import math
 import modax
-from modax import Block, Hierarchy
 
-def thermal(y, t, p):                      # a root block: states y, parameters p
-    return (-p[0] * y[0] + math.cos(t),)
+SWITCH, WORD = 0, 2          # parameter columns: the switch time, the warp's word
 
-def published(y, t, p):                    # what the others read of it
-    return (math.sin(y[0]), y[0] * t)
+def rhs(y, t, p):
+    on = 0.5 - 0.5 * math.copysign(1.0, t - p[SWITCH])   # 1 before the switch, 0 after
+    return (
+        on * (-3.0 * (y[0] - y[1])),              # frozen after the switch
+        -p[1] * y[1] + on * y[0] + math.cos(t),   # reads y[0] before it only
+        on * (y[1] - 2.0 * y[2]),                 # frozen after the switch
+    )
 
-def hierarchy(y, t, p, q):                 # q: the upstream quantities, in order
-    return (-p[1] * (y[0] - q[0]) + q[1],)
+def wish(y, t, p):
+    return 0.5 + 0.5 * math.copysign(1.0, t - p[SWITCH])  # the word: bit 0 set after the switch
 
-driver = Block(thermal, n=1, outputs=published, n_outputs=2)
-main = Block(hierarchy, n=1, reads=(driver,), sparsity=pattern)
-sol = modax.solve(Hierarchy(main), y0, t_span, params)   # y0: the blocks' states, upstream first
+y = modax.solve(
+    rhs, y0, t_span, params,
+    method=modax.Rodas5P(),
+    sparsity=pattern,
+    regimes=modax.Regimes(column=WORD, wish=wish, masked=((0, 2),)),
+)
 ```
 
-A `Block` is a set of `n` states with a right-hand side of its own. It may
-`read` other blocks, whose published quantities it receives as the tuple `q`
-(block after block, in the order of `reads`), and it may publish quantities
-of its own through `outputs` (its states when `None`). The blocks form a
-directed acyclic graph: nothing feeds back. `Hierarchy(root)` collects the
-blocks the root reaches, upstream first; the flat state the solve takes and
-returns holds their states in that order (or in the order of `layout`, when
-given). Each block carries its own `sparsity`, the pattern of its right-hand
-side with respect to its own states.
+A {py:class}`~modax.Regimes` names up to four approximations. Approximation
+$b$ holds the states `masked[b]` still, and a trajectory is in it when bit $b$
+of its regime word is set. `wish(y, t, p)` returns the word a trajectory wants
+as a float (`1.0` for bit 0, `2.0` for bit 1, `3.0` for both). The kernel
+evaluates it at both ends of every step and keeps the bits set at both.
 
-Each sub-system may use a different method, and the blocks step independently:
+Trajectories of a warp step together, so the warp takes the bits that all of
+its trajectories about to step have set. The kernel writes that word to
+parameter column `column`, and compiles one factorisation and one pair of
+triangular solves per word, each without the rows and columns of the states
+the word holds still. Three rules keep the result correct:
 
-```python
-import modax
-from modax import Auto, Block, Hierarchy, Rodas5P, Tsit5
+- *The right-hand side decides the approximation by itself.* A trajectory in
+  approximation $b$ returns zero for the states `masked[b]` and reads none of
+  them in its other rates, whether or not its warp has taken the bit. With no
+  bit set the kernel takes the full step, which is then still correct.
+- *The word only skips work.* The right-hand side may read `p[column]` to skip
+  the arithmetic of states the warp holds still. It must not change any rate
+  of a state that still moves.
+- *A set bit holds over the step.* `wish` sets a bit only when the
+  approximation holds from `t` on.
 
-background = Block(expansion, 3, outputs=rates, n_outputs=2, method=Tsit5())
-thermal = Block(recombination, 4, reads=(background,), outputs=opacity,
-                n_outputs=4, method=Rodas5P())
-main = Block(boltzmann, 51, reads=(background, thermal), sparsity=pattern,
-             method=Rodas5P(lu_precision="fp32"))
+`words` lists the words a warp may take, for a system whose approximations
+occur in a fixed order: `words=(0, 1, 3)` compiles three variants in place of
+four. A warp whose trajectories agree on an unlisted word takes the listed
+word with the most of its bits.
 
-sol = modax.solve(Hierarchy(main), y0, t_span, params, rtol=1e-4, atol=1e-4)
-```
-
-A system written as one right-hand side can be split for you along its
-sparsity pattern. `Hierarchy.from_sparsity` takes the leading states that
-nothing else feeds back into, up to `max_driver` of them, as a driver block
-and the rest as a main block that reads it:
-
-```python
-split = Hierarchy.from_sparsity(ode_fn, n_vars, pattern, max_driver=16)
-split.driver, split.main                    # which states each block holds
-sol = modax.solve(split, y0, t_span, params)  # y0 and the history in ode_fn's order
-```
-
-It raises if the pattern has no such block.
+Regimes need `Rodas5P` and a `sparsity` pattern. Without either, and in a
+differentiated solve, the kernel takes every step in full and leaves the
+column as `params` gave it, so set that column to 0 in `params`. `wish` takes
+`(y, t, p, u)` when the solve reads [inputs](composing.md).
