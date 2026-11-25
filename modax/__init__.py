@@ -6,7 +6,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 from modax._generated import Regimes  # noqa: E402
-from modax._methods import Auto, Rodas5P, Tsit5  # noqa: E402
+from modax._methods import Auto, Rodas4PW, Rodas5P, Tsit5  # noqa: E402
 from modax._numba_common import PIDGains  # noqa: E402
 from modax._precision import precision, set_precision  # noqa: E402
 from modax._solve import (  # noqa: E402
@@ -21,6 +21,7 @@ __all__ = [
     "Auto",
     "PIDGains",
     "Regimes",
+    "Rodas4PW",
     "Rodas5P",
     "Table",
     "Tabulate",

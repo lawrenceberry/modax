@@ -730,6 +730,18 @@ stiff sensitivity system; this is what to know before touching the code.
   device functions.
 - `tests/test_table.py` pins tabulate, inputs and their derivatives against
   analytic solutions, `tests/test_regimes.py` the regimes.
+- **Tableaus.** The implicit step is generic in `_Tableau` (`tableau_of`):
+  Rodas5P (eight stages) and Rodas4PW (nine, `modax/_rodas4PW.py`, a
+  W-method of order 4 for any matrix). `Rodas4PW` subclasses `Rodas5P` for
+  its options and always runs in the generated kernel. No sensitivities.
+- **Explicit states.** `Regimes(explicit=..., detect=...)`: a bit's explicit
+  states leave the matrix (`Regimes.outside` = settled or explicit) and take
+  their stage as `h gamma` times their right-hand side entry. With `detect`
+  the kernel judges the bit by Auto's test on those states (`jn[1 + bit]`,
+  `matrix_estimates` / `stage_estimates`). The test sees a stability-limited
+  step, not an accuracy-limited one: hence `nonstifftol = 0.3` and the
+  loose tolerance of `tests/test_rodas4pw.py`. A regime whose matrix is
+  empty has no sweep but the one for `df/dt`.
 
 ### Precision (`modax/_precision.py`)
 

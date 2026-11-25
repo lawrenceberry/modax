@@ -190,7 +190,71 @@ occur in a fixed order: `words=(0, 1, 3)` compiles three variants in place of
 four. A warp whose trajectories agree on an unlisted word takes the listed
 word with the most of its bits.
 
-Regimes need `Rodas5P` and a `sparsity` pattern. Without either, and in a
-differentiated solve, the kernel takes every step in full and leaves the
-column as `params` gave it, so set that column to 0 in `params`. `wish` takes
-`(y, t, p, u)` when the solve reads [inputs](composing.md).
+Regimes need `Rodas5P` or `Rodas4PW` and a `sparsity` pattern. Without
+either, and in a differentiated solve, the kernel takes every step in full
+and leaves the column as `params` gave it, so set that column to 0 in
+`params`. `wish` takes `(y, t, p, u)` when the solve reads
+[inputs](composing.md).
+
+## Taking states that are not stiff out of the matrix
+
+Many stiff systems are stiff in part of their state only. The states that
+are not stiff can leave the iteration matrix: their stages are then solved
+against $I/(h\gamma)$, as an explicit method would, and the sweeps, the
+factorisation and the solves cover the rest.
+
+{py:class}`~modax.Rodas4PW` is the method for this. It is a Rosenbrock-W
+method: nine stages, and order 4 for any matrix in place of the Jacobian.
+Rodas5P keeps only order 2 with an inexact matrix and pays with smaller
+steps.
+
+*Upfront.* Give `sparsity` a pattern without the rows and columns of the
+states that are never stiff:
+
+```python
+stiff_only = np.array([[1, 0, 0], [0, 0, 0], [0, 0, 0]], dtype=bool)
+modax.solve(f, y0, t_span, params, method=modax.Rodas4PW(), sparsity=stiff_only)
+```
+
+*At run time.* A bit of {py:class}`~modax.Regimes` may name `explicit`
+states. While the warp holds the bit they leave the matrix and keep moving.
+`wish` sets the bit like any other, and with `detect` the kernel must agree:
+it applies [Auto's stiffness test](switching-methods.md) to those states
+only.
+
+```python
+def always(y, t, p):
+    return 1.0   # the kernel decides
+
+
+regimes = modax.Regimes(
+    column=WORD, wish=always, masked=((),), explicit=((1, 2),), detect=(True,)
+)
+modax.solve(f, y0, t_span, params, method=modax.Rodas4PW(), sparsity=pattern, regimes=regimes)
+```
+
+While the states are in the matrix the estimate is the largest absolute row
+sum of their rows of the Jacobian. While they are out it is the largest
+$|f_j(u_b) - f_j(u_a)| / |u_{b,j} - u_{a,j}|$ among them over the arguments
+of the step's last two stages. The estimate times the next step size, over
+the reach of the explicit stages on the negative real axis (2.69 for
+Rodas4PW, 2.0 for Rodas5P), is stiff above `stifftol` (0.9) while the states
+are in and above `nonstifftol` (0.3) while they are out. `maxstiffstep` and
+`maxnonstiffstep` count as in `Auto`.
+
+Three limits:
+
+- *The test sees stability, not accuracy.* With a tight tolerance the
+  explicit stages are held by their accuracy at a fraction of the stability
+  bound, the test does not fire and the solve takes many small steps. On
+  the system of `tests/test_rodas4pw.py` at `rtol=1e-4` the judged solve
+  takes 234 steps against 87 with the full matrix. At `1e-8` it takes 7,700
+  against 833.
+- *Oscillations.* Without its matrix Rodas4PW is unstable on the imaginary
+  axis from $h|\lambda| = 0.03$. States that oscillate without being stiff
+  can leave the matrix only while $h|\lambda|$ is far below one.
+- *The saving is the matrix's share of a step.* Every stage still evaluates
+  the right-hand side.
+
+On the Einstein-Boltzmann system of DISCO-EB neither route pays
+(2026-11-25): Rodas5P with the full matrix stays fastest.

@@ -35,13 +35,14 @@ import math
 import os
 import sys
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _precision
+from modax import _rodas4PW as R4
 from modax import _tsit5 as T
 from modax._codegen import compile_device_source
 from modax._kernel_cache import enable_content_cache
@@ -49,6 +50,7 @@ from modax._methods import (
     TSIT5_STABILITY_SIZE,
     Auto,
     Ordering,
+    Rodas4PW,
     method_parts,
     option_or,
 )
@@ -86,14 +88,42 @@ class Regimes:
     step is the full one, so a lane's own approximations must not depend
     on the warp's word, only what it skips.
 
-    Regimes take Rodas5P and a sparsity pattern. A differentiated solve takes
-    every step in full.
+    **States that leave the matrix.** A bit may also name ``explicit``
+    states: while it is set they keep moving, but their rows and columns
+    leave the iteration matrix, whose sweeps, factorisation and solves then
+    cover the other states alone. A stage of such a state is solved against
+    ``I / (h gamma)``, as an explicit method would. This is for the part of
+    a system that is not stiff over some stretch of the solve (an additive
+    splitting chosen at run time). The step stays of order 4 with
+    :class:`~modax.Rodas4PW`, a W-method. Rodas5P meets the W conditions to
+    second order only and pays with smaller steps.
+
+    A lane sets such a bit through ``wish`` like any other. With ``detect``
+    the kernel also judges it, by the stiffness test of
+    :class:`~modax.Auto` on those states alone: while they are in the
+    matrix, the largest absolute row sum of their rows of the Jacobian, and
+    while they are out, the largest ``|f_j(u_b) - f_j(u_a)| / |u_b,j -
+    u_a,j|`` among them for the arguments of the step's last two stages,
+    which share the time ``t + h``. The estimate times the next step size,
+    over the reach of the explicit stages on the negative real axis, counts
+    as stiff above ``stifftol`` (``nonstifftol`` while the states are out).
+    After more than ``maxstiffstep`` stiff attempts in a row the lane clears
+    the bit, after more than ``maxnonstiffstep`` others it allows it again,
+    and the bit of the word is ``wish``'s and the kernel's together.
+    ``nonstifftol`` is well below one: the error control of the explicit
+    stages holds the step under their stability bound, at a third of it or
+    so, and a step that close is limited by the states that are out.
+
+    Regimes take Rodas5P or Rodas4PW and a sparsity pattern. A
+    differentiated solve takes every step in full.
 
     Args:
         column: The parameter column the kernel writes the warp's word to.
         wish: ``wish(y, t, p[, u]) -> float``, the lane's regime word. A bit
             it sets must hold over the step that starts at ``t``.
         masked: Per bit, the indices of the states that hold still.
+        explicit: Per bit, the indices of the states that leave the matrix.
+        detect: Per bit, whether the kernel's stiffness test must agree.
     """
 
     column: int
@@ -105,12 +135,35 @@ class Regimes:
     # whose lanes agree on a word outside the list takes the listed word
     # with the most of its bits.
     words: tuple[int, ...] | None = None
+    explicit: tuple[tuple[int, ...], ...] | None = None
+    detect: tuple[bool, ...] | None = None
+    stifftol: float = 0.9
+    nonstifftol: float = 0.3
+    maxstiffstep: int = 10
+    maxnonstiffstep: int = 3
 
     def __post_init__(self) -> None:
         masked = tuple(tuple(int(i) for i in bit) for bit in self.masked)
         if not 1 <= len(masked) <= 4:
             raise ValueError("regimes take one to four approximations")
         object.__setattr__(self, "masked", masked)
+        explicit = tuple(
+            tuple(int(i) for i in bit) for bit in (self.explicit or ((),) * len(masked))
+        )
+        detect = tuple(bool(d) for d in (self.detect or (False,) * len(masked)))
+        if len(explicit) != len(masked) or len(detect) != len(masked):
+            raise ValueError("explicit and detect have one entry per approximation")
+        for bit, (still, out, judged) in enumerate(zip(masked, explicit, detect)):
+            if set(still) & set(out):
+                raise ValueError(
+                    f"bit {bit} both holds a state still and steps it explicitly"
+                )
+            if judged and not out:
+                raise ValueError(
+                    f"bit {bit} has no explicit states for the kernel to judge"
+                )
+        object.__setattr__(self, "explicit", explicit)
+        object.__setattr__(self, "detect", detect)
         words = (
             tuple(range(1 << len(masked)))
             if self.words is None
@@ -130,6 +183,22 @@ class Regimes:
             )
             for word in self.words
         )
+
+    @property
+    def explicit_sets(self) -> tuple[frozenset[int], ...]:
+        """The states out of the matrix but moving under every allowed word, in the order of ``words``."""
+        assert self.words is not None and self.explicit is not None
+        return tuple(
+            frozenset(
+                i for b, bit in enumerate(self.explicit) if word >> b & 1 for i in bit
+            )
+            for word in self.words
+        )
+
+    @property
+    def outside(self) -> tuple[frozenset[int], ...]:
+        """The states the iteration matrix leaves out under every allowed word: settled or explicit."""
+        return tuple(a | b for a, b in zip(self.masks, self.explicit_sets))
 
     @property
     def variant(self) -> tuple[int, ...]:
@@ -258,6 +327,122 @@ class _Plan:
         return sum(4 * self.blocks[u].m for u in self.blocks[b].reads)
 
 
+class _Tableau(NamedTuple):
+    """A Rosenbrock method as the generated step reads it.
+
+    Stage ``s`` solves ``(I / (h gamma) - J) k_s = f(u_s) + h d_s f_t + sum_j
+    c[s][j] k_j / h``. Its argument is ``u_s = y + sum_j a[s - 1][j] k_j``
+    for the first ``len(a)`` stages after stage 0 and ``u_{s-1} + k_{s-1}``
+    after them, evaluated at ``t + after[s - 1] h``. The step ends at the
+    last stage's argument plus its increment, which is also the error
+    estimate, and ``h1, h2, h3`` weight the stages into the continuous
+    extension ``(1 - theta) y + theta (y_new + (1 - theta) (h1 + theta (h2 +
+    theta h3)))``.
+    """
+
+    gamma: float
+    c: tuple[tuple[float, ...], ...]
+    d: tuple[float, ...]
+    a: tuple[tuple[float, ...], ...]
+    after: tuple[float, ...]
+    extension: tuple[tuple[float, ...], ...]
+    order: int
+    factor_min: float
+    factor_max: float
+    reach: float  # how far the stages with an empty matrix are stable on the negative real axis
+
+    @property
+    def stages(self) -> int:
+        return len(self.d)
+
+
+def _rows(coeff_rows):
+    return tuple(tuple(float(c) for c in row) for row in coeff_rows)
+
+
+@functools.cache
+def tableau_of(name: str) -> _Tableau:
+    """The tableau ``"rodas5p"`` or ``"rodas4pw"``."""
+    from modax import _rodas5P as R
+
+    if name == "rodas4pw":
+        return _Tableau(
+            gamma=R4.GAMMA,
+            c=_rows(R4.C_ROWS),
+            d=tuple(float(x) for x in R4.D_ROW),
+            a=_rows(R4.A_ROWS[1:8]),
+            after=tuple(float(x) for x in R4.C_NODES[1:]),
+            extension=_rows((*R4.H_ROWS, (0.0,) * R4.N_STAGES)),
+            order=R4.ORDER,
+            factor_min=R4.FACTOR_MIN,
+            factor_max=R4.FACTOR_MAX,
+            reach=R4.JACOBIAN_FREE_REAL_STABILITY,
+        )
+    return _Tableau(
+        gamma=R.GAMMA,
+        c=_rows(
+            (
+                (),
+                (R.C21,),
+                (R.C31, R.C32),
+                (R.C41, R.C42, R.C43),
+                (R.C51, R.C52, R.C53, R.C54),
+                (R.C61, R.C62, R.C63, R.C64, R.C65),
+                (R.C71, R.C72, R.C73, R.C74, R.C75, R.C76),
+                (R.C81, R.C82, R.C83, R.C84, R.C85, R.C86, R.C87),
+            )
+        ),
+        d=(R.D1, R.D2, R.D3, R.D4, R.D5, 0.0, 0.0, 0.0),
+        a=_rows(
+            (
+                (R.A21,),
+                (R.A31, R.A32),
+                (R.A41, R.A42, R.A43),
+                (R.A51, R.A52, R.A53, R.A54),
+                (R.A61, R.A62, R.A63, R.A64, R.A65),
+            )
+        ),
+        after=(R.C2, R.C3, R.C4, R.C5, 1.0, 1.0, 1.0),
+        extension=(
+            (
+                25.948786856663858,
+                -2.5579724845846235,
+                10.433815404888879,
+                -2.3679251022685204,
+                0.524948541321073,
+                1.1241088310450404,
+                0.4272876194431874,
+                -0.17202221070155493,
+            ),
+            (
+                -9.91568850695171,
+                -0.9689944594115154,
+                3.0438037242978453,
+                -24.495224566215796,
+                20.176138334709044,
+                15.98066361424651,
+                -6.789040303419874,
+                -6.710236069923372,
+            ),
+            (
+                11.419903575922262,
+                2.8879645146136994,
+                72.92137995996029,
+                80.12511834622643,
+                -52.072871366152654,
+                -59.78993625266729,
+                -0.15582684282751913,
+                4.883087185713722,
+            ),
+        ),
+        order=R.ORDER,
+        factor_min=R.FACTOR_MIN,
+        factor_max=R.FACTOR_MAX,
+        # Rodas5P with an empty matrix is an explicit method of order 2
+        reach=2.0,
+    )
+
+
 @dataclass(frozen=True)
 class _Method:
     """A block's method resolved against the solve: which steps it takes, with what options."""
@@ -268,6 +453,11 @@ class _Method:
     tsit_gains: PIDGains
     auto: Auto | None = None
     ordering: Ordering = "amd"  # the sparse LU's fill-reducing permutation
+    tableau_name: str = "rodas5p"  # the implicit steps' method
+
+    @property
+    def tableau(self) -> _Tableau:
+        return tableau_of(self.tableau_name)
 
     @property
     def implicit(self) -> bool:
@@ -297,6 +487,10 @@ def resolve_method(bp: _BlockPlan, options) -> _Method:
         raise NotImplementedError(
             f"forward sensitivities through an explicit ({type(method).__name__}) step are not implemented"
         )
+    if isinstance(rodas, Rodas4PW) and bp.ns > 0:
+        raise NotImplementedError(
+            "forward sensitivities through a Rodas4PW step are not implemented"
+        )
     return _Method(
         kind=kind,
         lu_fp32=options.lu_precision == "fp32",
@@ -304,6 +498,7 @@ def resolve_method(bp: _BlockPlan, options) -> _Method:
         tsit_gains=option_or(tsit, "gains", options.gains),
         auto=method if isinstance(method, Auto) else None,
         ordering=option_or(rodas, "ordering", options.ordering),
+        tableau_name="rodas4pw" if isinstance(rodas, Rodas4PW) else "rodas5p",
     )
 
 
@@ -610,10 +805,6 @@ def _make_node_hook(plan: _Plan, bp: _BlockPlan) -> MLIRDispatcher:
                 acc[out + 1 + m + j] = q1[j]
 
     return node_values_and_tangents
-
-
-def _rows(coeff_rows):
-    return tuple(tuple(float(c) for c in row) for row in coeff_rows)
 
 
 def _dense_or_pattern(bp: _BlockPlan):
@@ -955,7 +1146,7 @@ def _block_functions(
             assert bp.block.regimes is not None
             masked = masked_solver_for(
                 bp.pattern,
-                bp.block.regimes.masks,
+                bp.block.regimes.outside,
                 meth.ordering,
                 "never",
             )
@@ -999,11 +1190,14 @@ def _block_functions(
         zero_row = structure.n_colours
         variants: list[tuple[list[int], list[list[tuple[int, int]]]]] = []
         next_row = structure.n_colours + 1
-        for mask in regimes.masks:
+        for mask in regimes.outside:
             moving = [i for i in range(n) if i not in mask]
             if not mask:
                 colour, n_col = structure.colour, structure.n_colours
                 rows = list(range(n_col))
+            elif not moving:
+                # nothing is left in the matrix: no sweep but the one for df/dt
+                colour, n_col, rows = {}, 0, []
             else:
                 place = {i: q for q, i in enumerate(moving)}
                 sub = colour_sparsity(
@@ -1074,33 +1268,12 @@ def _block_functions(
         def jinf(neg_a):
             return 0.0
 
-    # -- one Rodas5P step ---------------------------------------------------------------
-    c_rows = _rows(
-        (
-            (),
-            (R.C21,),
-            (R.C31, R.C32),
-            (R.C41, R.C42, R.C43),
-            (R.C51, R.C52, R.C53, R.C54),
-            (R.C61, R.C62, R.C63, R.C64, R.C65),
-            (R.C71, R.C72, R.C73, R.C74, R.C75, R.C76),
-            (R.C81, R.C82, R.C83, R.C84, R.C85, R.C86, R.C87),
-        )
-    )
-    d_row = (R.D1, R.D2, R.D3, R.D4, R.D5, 0.0, 0.0, 0.0)
-    a_rows = _rows(
-        (
-            (R.A21,),
-            (R.A31, R.A32),
-            (R.A41, R.A42, R.A43),
-            (R.A51, R.A52, R.A53, R.A54),
-            (R.A61, R.A62, R.A63, R.A64, R.A65),
-        )
-    )
-    T_AFTER = np.asarray(
-        (R.C2, R.C3, R.C4, R.C5, 1.0, 1.0, 1.0, 0.0), dtype=_precision.REAL_NP
-    )
-    GAMMA = R.GAMMA
+    # -- one Rosenbrock step ------------------------------------------------------------
+    tab = meth.tableau
+    N_ST = tab.stages
+    c_rows, d_row, a_rows = tab.c, tab.d, tab.a
+    T_AFTER = np.asarray((*tab.after, 0.0), dtype=_precision.REAL_NP)
+    GAMMA = tab.gamma
 
     if ns == 0:
 
@@ -1300,50 +1473,63 @@ def _block_functions(
 
         return advance
 
-    s0, s1, s2, s3, s4, s5, s6, s7 = (make_stage(s) for s in range(8))
-    a0, a1, a2, a3, a4 = (make_advance(s) for s in range(5))
+    stage_fns = [make_stage(s) for s in range(N_ST)]
+    advance_fns = [make_advance(s) for s in range(len(a_rows))]
+    DETECT = False
     if has_regimes(bp, meth):
         # The stage sums again, over the moving states of the warp's regime
         # only (ipiv[0]): one copy of each loop per regime, its bounds
         # literal. A settled state's stage values stay zero, which the kernel
         # sets when the regime changes, and its right-hand side entry is
-        # never read by the regime's solve.
+        # never read by the regime's solve. An explicit state's row of the
+        # matrix is its diagonal 1 / (h gamma) alone, so its stage value is
+        # its right-hand side entry times h gamma.
         regimes = bp.block.regimes
         assert regimes is not None
 
-        def runs(mask) -> list[tuple[int, int]]:
+        def runs(indices) -> list[tuple[int, int]]:
             out: list[tuple[int, int]] = []
-            for i in range(n):
-                if i in mask:
-                    continue
+            for i in sorted(indices):
                 if out and out[-1][1] == i:
                     out[-1] = (out[-1][0], i + 1)
                 else:
                     out.append((i, i + 1))
             return out
 
-        def per_regime(body: str) -> list[str]:
+        every = set(range(n))
+
+        def per_regime(body: str, sets, also: str = "", also_sets=None) -> list[str]:
             lines = ["    reg = ipiv[0]"]
-            for word, mask in enumerate(regimes.masks):
+            for word in range(len(regimes.masks)):
                 lines.append(f"    if reg == {word}:")
-                for lo, hi in runs(mask):
-                    lines += [
-                        f"        for j in range({lo}, {hi}):",
-                        f"            {body}",
-                    ]
-                if not runs(mask):
+                filled = False
+                for text, chosen in ((body, sets), (also, also_sets)):
+                    for lo, hi in runs(chosen[word]) if chosen is not None else ():
+                        lines += [
+                            f"        for j in range({lo}, {hi}):",
+                            f"            {text}",
+                        ]
+                        filled = True
+                if not filled:
                     lines.append("        pass")
             return lines
 
+        moving = [every - mask for mask in regimes.masks]
+        inside = [every - mask for mask in regimes.outside]
         args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
         solved = []
-        for st in range(8):
+        for st in range(N_ST):
             copy = compile_device_source(
                 "stage_solve",
                 [
-                    "def stage_solve(lu, ipiv, rhs_buf, k_stages):",
+                    "def stage_solve(lu, ipiv, rhs_buf, k_stages, dtg):",
                     "    solve_local(lu, ipiv, rhs_buf)",
-                    *per_regime(f"k_stages[{st}, j] = float64(rhs_buf[j])"),
+                    *per_regime(
+                        f"k_stages[{st}, j] = float64(rhs_buf[j])",
+                        inside,
+                        f"k_stages[{st}, j] = float64(rhs_buf[j] * dtg)",
+                        regimes.explicit_sets,
+                    ),
                 ],
                 dict(solve_local=solve_local, float64=_precision.REAL_NP),
             )
@@ -1360,189 +1546,114 @@ def _block_functions(
                     "stage",
                     [
                         f"def stage({args}):",
-                        *per_regime(f"rhs_buf[j] = lu_dtype({total})"),
-                        "    stage_solve(lu, ipiv, rhs_buf, k_stages)",
+                        *per_regime(f"rhs_buf[j] = lu_dtype({total})", moving),
+                        f"    stage_solve(lu, ipiv, rhs_buf, k_stages, lu_dtype(dt_use * {GAMMA!r}))",
                     ],
                     dict(stage_solve=copy, lu_dtype=lu_dtype),
                 )
             )
-        s0, s1, s2, s3, s4, s5, s6, s7 = solved
+        stage_fns = solved
+        DETECT = any(regimes.detect)
+
+    if DETECT:
+        # The stiffness of the states a judged bit steps explicitly, as Auto
+        # estimates a system's: from their rows of the Jacobian while they are
+        # in the matrix, from the last two stages' arguments while they are out.
+        assert regimes is not None and bp.pattern is not None
+        in_matrix = ["def matrix_estimates(lu, ipiv, jn):", "    reg = ipiv[0]"]
+        from_stages = [
+            "def stage_estimates(ipiv, jn, work, fprev, k_stages):",
+            "    reg = ipiv[0]",
+        ]
+        for v, word in enumerate(regimes.words):
+            in_matrix.append(f"    if reg == {v}:")
+            from_stages.append(f"    if reg == {v}:")
+            first, second_ = ["        pass"], ["        pass"]
+            for bit, judged in enumerate(regimes.detect):
+                if not judged:
+                    continue
+                block_rows = regimes.explicit[bit]
+                if word >> bit & 1:
+                    # as Auto's estimate of an explicit step: 0 where neither the rate nor the
+                    # state moved, huge where only the rate did
+                    second_.append("        largest = 0.0")
+                    for lo, hi in runs(block_rows):
+                        second_ += [
+                            f"        for j in range({lo}, {hi}):",
+                            f"            du = max(math.fabs(float64(k_stages[{N_ST - 2}, j])), 1.0e-30)",
+                            "            ratio = math.fabs(work[j] - fprev[j]) / du",
+                            "            if ratio > largest:",
+                            "                largest = ratio",
+                        ]
+                    second_.append(f"        jn[{1 + bit}] = largest")
+                else:
+                    first.append("        largest = 0.0")
+                    for r in block_rows:
+                        cols = [c for c in bp.pattern[r] if c not in regimes.outside[v]]
+                        if not cols:
+                            continue
+                        terms = " + ".join(
+                            f"math.fabs(float64(lu[{slots.slot(r, c)}]))" for c in cols
+                        )
+                        first += [
+                            f"        row = {terms}",
+                            "        if row > largest:",
+                            "            largest = row",
+                        ]
+                    first.append(f"        jn[{1 + bit}] = largest")
+            in_matrix += first
+            from_stages += second_
+        names = dict(math=math, float64=_precision.REAL_NP)
+        matrix_estimates = compile_device_source(
+            "matrix_estimates", in_matrix, names, inline="never"
+        )
+        stage_estimates = compile_device_source(
+            "stage_estimates", from_stages, names, inline="never"
+        )
+    else:
+        # numba types the branch that never runs: stubs keep the estimates out of the build
+
+        @cuda.jit(device=True)
+        def matrix_estimates(lu, ipiv, jn):
+            pass
+
+        @cuda.jit(device=True)
+        def stage_estimates(ipiv, jn, work, fprev, k_stages):
+            pass
 
     # The step is one loop over the stages with the block's right-hand side
     # called at one place in it: unrolled into eight call sites, numba copied
     # the inlined right-hand side eight times over at every level of the call
     # tree. The stage number picks the literal stage function.
-    @cuda.jit(device=True, inline="never")
-    def stage(
-        s,
-        lu,
-        ipiv,
-        rhs_buf,
-        k_stages,
-        work,
-        dT,
-        y,
-        p_local,
-        t,
-        dt_use,
-        inv_dt,
-        pbuf,
-        hseed,
-        zero,
-    ):
-        if s == 0:
-            s0(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 1:
-            s1(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 2:
-            s2(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 3:
-            s3(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 4:
-            s4(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 5:
-            s5(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        elif s == 6:
-            s6(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-        else:
-            s7(
-                lu,
-                ipiv,
-                rhs_buf,
-                k_stages,
-                work,
-                dT,
-                y,
-                p_local,
-                t,
-                dt_use,
-                inv_dt,
-                pbuf,
-                hseed,
-                zero,
-            )
-
-    @cuda.jit(device=True)
-    def advance(s, u, y, k_stages):
-        """``u`` after stage ``s``: ``y + sum_k a[s, k] k_k`` for the first five, ``u + k_s`` after."""
-        if s == 0:
-            a0(u, y, k_stages)
-        elif s == 1:
-            a1(u, y, k_stages)
-        elif s == 2:
-            a2(u, y, k_stages)
-        elif s == 3:
-            a3(u, y, k_stages)
-        elif s == 4:
-            a4(u, y, k_stages)
-        else:
-            for j in range(size):
-                u[j] += k_stages[s, j]
+    stage_args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
+    chain = [f"def stage(s, {stage_args}):"]
+    for st in range(N_ST):
+        chain += [
+            f"    {'if' if st == 0 else 'elif'} s == {st}:",
+            f"        s{st}({stage_args})",
+        ]
+    stage = compile_device_source(
+        "stage",
+        chain,
+        {f"s{st}": fn for st, fn in enumerate(stage_fns)},
+        inline="never",
+    )
+    # ``u`` after stage ``s``: ``y + sum_k a[s, k] k_k`` for the first ones, ``u + k_s`` after
+    chain = ["def advance(s, u, y, k_stages):"]
+    for st in range(len(a_rows)):
+        chain += [
+            f"    {'if' if st == 0 else 'elif'} s == {st}:",
+            f"        a{st}(u, y, k_stages)",
+        ]
+    chain += [
+        "    else:",
+        f"        for j in range({size}):",
+        "            u[j] += k_stages[s, j]",
+    ]
+    advance = compile_device_source(
+        "advance", chain, {f"a{st}": fn for st, fn in enumerate(advance_fns)}
+    )
+    LAST = N_ST - 1
 
     @cuda.jit(device=True, inline="never")
     def step(
@@ -1568,15 +1679,18 @@ def _block_functions(
         jac(y, t, p_local, lu, dT)
         if AUTO:
             jn[0] = jinf(lu)
+        if DETECT:
+            matrix_estimates(lu, ipiv, jn)
         sens_dt(y, t, p_local, dT, pbuf, hseed, zero)
         for d_ in range(n):
             lu[diag[d_]] += lu_dtype(dtgamma_inv)
         factorize(lu, ipiv)
         t_after = cuda.const.array_like(T_AFTER)
+        fprev = cuda.local.array(n, _precision.REAL_T)
         for j in range(size):
             u[j] = y[j]
         write(u, t, p_local, work, pbuf, hseed, zero)
-        for s in range(8):
+        for s in range(N_ST):
             stage(
                 s,
                 lu,
@@ -1594,9 +1708,15 @@ def _block_functions(
                 hseed,
                 zero,
             )
-            if s < 7:
+            if s < LAST:
                 advance(s, u, y, k_stages)
+                if DETECT and s == LAST - 1:
+                    # the rates at the argument of the stage before the last
+                    for j in range(n):
+                        fprev[j] = work[j]
                 write(u, t + t_after[s] * dt_use, p_local, work, pbuf, hseed, zero)
+        if DETECT:
+            stage_estimates(ipiv, jn, work, fprev, k_stages)
 
     return {
         f"step_{b}": step,
@@ -1670,7 +1790,6 @@ class _Source:
 
 def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
     """The kernel's source: the lane's buffers, the warp's votes, the step and the saves."""
-    from modax import _rodas5P as R
 
     S = plan.blocks[-1]
     s, n, size = S.b, S.n, S.size
@@ -1686,6 +1805,11 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
     SPACING = float(options.node_spacing)
     REG = has_regimes(S, meth)
     real = "_precision.REAL_NP"
+    tab = meth.tableau
+    LAST = (
+        tab.stages - 1
+    )  # the stage whose increment ends the step and estimates its error
+    judged = [bit for bit, on in enumerate(S.block.regimes.detect) if on] if REG else []
     src = _Source()
     w = src
 
@@ -1733,8 +1857,10 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(1, f"lu = cuda.local.array(LU_SIZE, {lu_t})")
         w(1, f"rhsb = cuda.local.array({n}, {lu_t})")
         w(1, "ipiv = cuda.local.array(IPIV_SIZE, np.int32)")
-        w(1, f"k = cuda.local.array((8, {size}), {lu_t})")
-        w(1, f"jn = cuda.local.array(1, {real})")
+        w(1, f"k = cuda.local.array(({tab.stages}, {size}), {lu_t})")
+        w(1, f"jn = cuda.local.array(5, {real})")
+        w(1, "for c in range(5):")
+        w(2, "jn[c] = 0.0")
         for name in ("work", "dT", "h3"):
             w(1, f"{name} = cuda.local.array({size}, {real})")
     for name in ("y", "u", "wl"):
@@ -1765,6 +1891,14 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
     if REG:
         w(1, "wish_s = 0")
         w(1, "reg_prev = 0")
+        w(1, "regw = 0")
+        for bit in judged:
+            w(
+                1,
+                f"# whether the kernel lets bit {bit}'s states out of the matrix, and its count of stiff steps",
+            )
+            w(1, f"free{bit} = False")
+            w(1, f"cnt{bit} = 0")
     if IN is not None:
         mq = IN.mq
         w(
@@ -1831,7 +1965,7 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(indent, "else:")
         w(indent + 1, "own_err = err_norm")
         gains, order = (
-            (meth.rodas_gains, R.ORDER) if kind == "r" else (meth.tsit_gains, T.ORDER)
+            (meth.rodas_gains, tab.order) if kind == "r" else (meth.tsit_gains, T.ORDER)
         )
         e3 = gains.exponents(order)[2]
         w(indent, "lse = math.log(own_err)")
@@ -1965,6 +2099,9 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
             3,
             "wish_s = int(wish(y, t, p_local) + 0.5) & int(wish(y, t_end, p_local) + 0.5)",
         )
+        for bit in judged:
+            w(3, f"if not free{bit}:")
+            w(4, f"wish_s = wish_s & {~(1 << bit) & 0xF}")
         w(2, "# the warp's regime: the approximations every lane about to step is in")
         w(2, "reg = 0")
         for bit in range(len(regimes.masked)):
@@ -1979,10 +2116,11 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(2, "reg = REGVAR[reg]  # the variant compiled for the word")
         w(2, f"p_local[{column}] = float(REGWORD[reg])")
         w(2, "ipiv[0] = reg")
+        w(2, "regw = REGWORD[reg]")
         w(2, "if reg != reg_prev:")
         w(3, "# the stage values of the states that settle now are zero from here on")
         w(3, f"for jj in range({n}):")
-        w(4, "for st in range(8):")
+        w(4, f"for st in range({tab.stages}):")
         w(5, "k[st, jj] = 0.0")
         w(3, "reg_prev = reg")
 
@@ -1992,7 +2130,9 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
                 ind,
                 "step(y, u, work, dT, k, lu, ipiv, rhsb, p_local, t, dt_use, pbuf, hseed, zero, jn)",
             )
-            error_norm(lambda j: f"u[{j}] + k[7, {j}]", lambda j: f"k[7, {j}]", ind)
+            error_norm(
+                lambda j: f"u[{j}] + k[{LAST}, {j}]", lambda j: f"k[{LAST}, {j}]", ind
+            )
         else:
             w(ind, "if not tok:")
             w(ind + 1, "write(y, t, p_local, tfb, pbuf, hseed, zero)")
@@ -2014,6 +2154,30 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
     w(2, "if accept and clamped and dt_new < dt:")
     w(3, "dt_new = dt")
     w(2, "dt = dt_new")
+    if judged:
+        regimes = S.block.regimes
+        assert regimes is not None
+        for bit in judged:
+            w(
+                2,
+                f"# bit {bit}: would its states, stepped explicitly, be stable over the next step?",
+            )
+            w(2, f"stf = jn[{1 + bit}] * dt / {float(tab.reach)!r}")
+            w(2, f"stol = {float(regimes.stifftol)!r}")
+            w(2, f"if ((regw >> {bit}) & 1) == 1:")
+            w(3, f"stol = {float(regimes.nonstifftol)!r}")
+            w(2, "if stf > stol:")
+            w(3, f"if cnt{bit} < 0:")
+            w(4, f"cnt{bit} = 0")
+            w(3, f"cnt{bit} += 1")
+            w(2, "if not (stf > stol):")
+            w(3, f"if cnt{bit} > 0:")
+            w(4, f"cnt{bit} = 0")
+            w(3, f"cnt{bit} -= 1")
+            w(2, f"if cnt{bit} > {int(regimes.maxstiffstep)}:")
+            w(3, f"free{bit} = False")
+            w(2, f"if cnt{bit} < -{int(regimes.maxnonstiffstep)}:")
+            w(3, f"free{bit} = True")
     w(2, "if accept:")
     w(3, "t_old = t")
 
@@ -2046,33 +2210,17 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
             else "if save_idx < n_save and times[save_idx] <= t_end + 1e-12 * max(1.0, math.fabs(times[save_idx])):",
         )
         w(ind + 1, f"for jj in range({size}):")
-        w(
-            ind + 2,
-            "work[jj] = (25.948786856663858 * k[0, jj] - 2.5579724845846235 * k[1, jj]"
-            " + 10.433815404888879 * k[2, jj] - 2.3679251022685204 * k[3, jj]"
-            " + 0.524948541321073 * k[4, jj] + 1.1241088310450404 * k[5, jj]"
-            " + 0.4272876194431874 * k[6, jj] - 0.17202221070155493 * k[7, jj])",
-        )
-        w(
-            ind + 2,
-            "dT[jj] = (-9.91568850695171 * k[0, jj] - 0.9689944594115154 * k[1, jj]"
-            " + 3.0438037242978453 * k[2, jj] - 24.495224566215796 * k[3, jj]"
-            " + 20.176138334709044 * k[4, jj] + 15.98066361424651 * k[5, jj]"
-            " - 6.789040303419874 * k[6, jj] - 6.710236069923372 * k[7, jj])",
-        )
-        w(
-            ind + 2,
-            "h3[jj] = (11.419903575922262 * k[0, jj] + 2.8879645146136994 * k[1, jj]"
-            " + 72.92137995996029 * k[2, jj] + 80.12511834622643 * k[3, jj]"
-            " - 52.072871366152654 * k[4, jj] - 59.78993625266729 * k[5, jj]"
-            " - 0.15582684282751913 * k[6, jj] + 4.883087185713722 * k[7, jj])",
-        )
+        for name, row in zip(("work", "dT", "h3"), tab.extension):
+            terms = " + ".join(
+                f"{c!r} * k[{st}, jj]" for st, c in enumerate(row) if c != 0.0
+            )
+            w(ind + 2, f"{name}[jj] = ({terms or '0.0'})")
 
     def save(kind: str, ind: int) -> None:
         if kind == "r":
             w(ind, "# the Rosenbrock continuous extension")
             w(ind, f"for jj in range({size}):")
-            w(ind + 1, "y_new = u[jj] + k[7, jj]")
+            w(ind + 1, f"y_new = u[jj] + k[{LAST}, jj]")
             w(
                 ind + 1,
                 "val = theta1 * y[jj] + theta * (y_new + theta1 * (work[jj] + theta * (dT[jj] + theta * h3[jj])))",
@@ -2091,7 +2239,7 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
                 w(ind, "eig = jn[0]")
                 w(ind, "tok = False")
             w(ind, f"for jj in range({size}):")
-            w(ind + 1, "y[jj] = u[jj] + k[7, jj]")
+            w(ind + 1, f"y[jj] = u[jj] + k[{LAST}, jj]")
         else:
             if auto:
                 w(ind, "eig = teig(u, tg6, tk)")
@@ -2153,7 +2301,7 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(5, "theta = part / parts")
         w(5, "theta1 = 1.0 - theta")
         w(5, f"for jj in range({size}):")
-        w(6, "y_new = u[jj] + k[7, jj]")
+        w(6, f"y_new = u[jj] + k[{LAST}, jj]")
         w(
             6,
             "y_save[jj] = theta1 * y[jj] + theta * (y_new + theta1 * (work[jj] + theta * (dT[jj] + theta * h3[jj])))",
@@ -2260,12 +2408,13 @@ def make_generated_kernel(system: System, n_params: int, options):
         types=types,
         math=math,
         SAFETY=SAFETY,
-        GAMMA=R.GAMMA,
+        GAMMA=meth.tableau.gamma,
         TPB=tpb,
     )
     # the controller of each method: its error order, gains and step-ratio bounds
+    tab = meth.tableau
     for kind, gains, order, fmin, fmax in (
-        ("r", meth.rodas_gains, R.ORDER, R.FACTOR_MIN, R.FACTOR_MAX),
+        ("r", meth.rodas_gains, tab.order, tab.factor_min, tab.factor_max),
         ("t", meth.tsit_gains, T.ORDER, T.FACTOR_MIN, T.FACTOR_MAX),
     ):
         namespace[f"E1_{kind}"], namespace[f"E2_{kind}"], namespace[f"E3_{kind}"] = (

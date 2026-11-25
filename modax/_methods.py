@@ -9,6 +9,7 @@ it forms part of the kernel's identity.
 
 * :class:`Rodas5P`: linearly implicit, for stiff systems. A Jacobian and an LU
   every step.
+* :class:`Rodas4PW`: linearly implicit, of order 4 for any iteration matrix.
 * :class:`Tsit5`: explicit, for non-stiff systems. Seven right-hand sides a
   step (the last reused as the next step's first), no Jacobian, no LU.
 * :class:`Auto`: one of each, switched by a stiffness estimate like
@@ -102,6 +103,20 @@ class Tsit5:
             )
 
 
+@dataclass(frozen=True)
+class Rodas4PW(Rodas5P):
+    """Rodas4PW, a linearly implicit Rosenbrock-W method of order 4, for stiff systems with an inexact matrix.
+
+    Nine stages against Rodas5P's eight and one order less, but the order
+    holds for any matrix in place of the Jacobian. It is the method for an
+    iteration matrix that leaves part of the Jacobian out: a ``sparsity``
+    pattern without the couplings that are not stiff, or
+    :class:`~modax.Regimes` whose ``explicit`` states leave the matrix while
+    they are not stiff. It takes Rodas5P's options and runs in the generated
+    kernel. Forward sensitivities are not implemented for it.
+    """
+
+
 TSIT5_STABILITY_SIZE = 3.5068
 """How far Tsit5's stability region reaches along the negative real axis, ``|h lambda|``."""
 
@@ -167,7 +182,7 @@ class Auto:
             raise ValueError("Auto needs non-negative step counts and a positive dtfac")
 
 
-Method = Rodas5P | Tsit5 | Auto
+Method = Rodas5P | Rodas4PW | Tsit5 | Auto
 
 
 def method_parts(method: Method | None) -> tuple[Rodas5P | None, Tsit5 | None]:

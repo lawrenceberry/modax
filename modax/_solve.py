@@ -21,7 +21,7 @@ from modax._jax_common import (
     prepare_inputs,
 )
 from modax._jax_numba_custom_call import CudaLaunch, make_launch
-from modax._methods import Auto, Method, Rodas5P, Tsit5
+from modax._methods import Auto, Method, Rodas4PW, Rodas5P, Tsit5
 from modax._numba_common import (
     HookedOutput,
     OdeFn,
@@ -302,7 +302,7 @@ def solve(
     n_params = param_width(params)
     n_inputs = 0 if inputs is None else inputs.n_quantities
     if tabulate is not None:
-        if not isinstance(method, Rodas5P) or regimes is not None or inputs is not None:
+        if type(method) is not Rodas5P or regimes is not None or inputs is not None:
             raise ValueError("tabulate takes Rodas5P, without regimes or inputs")
         if save_hook is not None:
             raise ValueError(
@@ -319,7 +319,7 @@ def solve(
     # has to arrive as the same hashable value twice.
     pattern = None if sparsity is None else normalize_sparsity(sparsity, n_vars)
     generated = (
-        isinstance(method, Auto)
+        isinstance(method, (Auto, Rodas4PW))
         or regimes is not None
         or inputs is not None
         or tabulate is not None
