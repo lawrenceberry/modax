@@ -12,12 +12,14 @@ hand-written kernels (:mod:`modax._rodas5P`, :mod:`modax._tsit5`) do not do:
 * **Inputs.** Functions of time that the right-hand side reads, given as a
   table (:class:`modax.Table`): a trajectory another solve computed once for
   many of this one's. Before a step over ``[t, t + h]`` a lane evaluates the
-  table's piecewise cubic at ``t + h``: the value, the slope and the
-  curvature of every input. With the same three numbers at ``t`` it writes
-  six Hermite coefficients per input into its local parameter row, and its
-  generated right-hand side evaluates the quintic through them. The whole
-  step sees each input as one polynomial in ``t``, whatever the number of
-  table nodes it spans, and the Enzyme sweeps differentiate it with the rest.
+  table's piecewise cubic at ``t + h``: the value and the slope of every
+  input. With the same two numbers at ``t`` it writes four Hermite
+  coefficients per input into its local parameter row, and its generated
+  right-hand side evaluates the cubic through them. The step sees each
+  input as one polynomial in ``t``, whatever the number of table nodes it
+  spans, and the Enzyme sweeps differentiate it with the rest. A save reads
+  the table's own piece, since inside a long step that polynomial is not
+  the table.
 
 Forward sensitivities. The lane carries a column per direction. Each
 direction's parameter seed is its window of the parameter row plus the
@@ -183,17 +185,13 @@ class _Inputs:
 
 # --- the plan: layout and bookkeeping ---------------------------------------------------
 
-QUINTIC_LINES = [
+CUBIC_LINES = [
     "    s2 = s * s",
     "    s3 = s2 * s",
-    "    s4 = s3 * s",
-    "    s5 = s4 * s",
-    "    b0 = 1.0 - 10.0 * s3 + 15.0 * s4 - 6.0 * s5",
-    "    b1 = s - 6.0 * s3 + 8.0 * s4 - 3.0 * s5",
-    "    b2 = 0.5 * (s2 - 3.0 * s3 + 3.0 * s4 - s5)",
-    "    b3 = 10.0 * s3 - 15.0 * s4 + 6.0 * s5",
-    "    b4 = -4.0 * s3 + 7.0 * s4 - 3.0 * s5",
-    "    b5 = 0.5 * (s3 - 2.0 * s4 + s5)",
+    "    b0 = 1.0 - 3.0 * s2 + 2.0 * s3",
+    "    b1 = s - 2.0 * s2 + s3",
+    "    b2 = 3.0 * s2 - 2.0 * s3",
+    "    b3 = s3 - s2",
 ]
 
 
@@ -253,11 +251,11 @@ class _Plan:
         for u in self.blocks[b].reads:
             if u == w:
                 return off
-            off += 6 * self.blocks[u].m
+            off += 4 * self.blocks[u].m
         raise KeyError(w)
 
     def hcols(self, b: int) -> int:
-        return sum(6 * self.blocks[u].m for u in self.blocks[b].reads)
+        return sum(4 * self.blocks[u].m for u in self.blocks[b].reads)
 
 
 @dataclass(frozen=True)
@@ -315,15 +313,15 @@ def _table(seq) -> np.ndarray:
 
 
 def hermite_slot(hslot: int, j: int) -> int:
-    """First of the six Hermite coefficients of quantity ``j`` in the Hermite block at ``hslot``."""
-    return hslot + 2 + 6 * j
+    """First of the four Hermite coefficients of quantity ``j`` in the Hermite block at ``hslot``."""
+    return hslot + 2 + 4 * j
 
 
 def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> _Plan:
     """Lay the system out: its directions and, with inputs, their Hermite slots.
 
     The local parameter row is the launch's row followed by the inputs'
-    Hermite block: the step's start, its length and six coefficients per
+    Hermite block: the step's start, its length and four coefficients per
     input. Every direction moves the whole initial state, the parameters and
     the inputs.
     """
@@ -351,7 +349,7 @@ def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> 
                 pattern=None,
             )
         )
-        p_local += 2 + 6 * system.n_inputs
+        p_local += 2 + 4 * system.n_inputs
     blocks.append(
         _BlockPlan(
             b=len(blocks),
@@ -373,32 +371,31 @@ def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> 
 # --- generated wrappers: the upstream quantities as polynomials of t ------------------
 
 
-def quintic_read_lines(hslot: int, names: list[str], suffix: str) -> list[str]:
+def cubic_read_lines(hslot: int, names: list[str], suffix: str) -> list[str]:
     """Lines evaluating the quantities of the Hermite block at ``hslot`` of ``p`` into ``names``."""
-    hh, hh2 = f"hh{suffix}", f"hh2{suffix}"
+    hh = f"hh{suffix}"
     lines = [
         f"    {hh} = p[{hslot + 1}]",
         f"    s = (t - p[{hslot}]) / {hh}",
-        *QUINTIC_LINES,
-        f"    {hh2} = {hh} * {hh}",
+        *CUBIC_LINES,
     ]
     for j, name in enumerate(names):
         c = hermite_slot(hslot, j)
         lines.append(
-            f"    {name} = b0 * p[{c}] + {hh} * b1 * p[{c + 1}] + {hh2} * b2 * p[{c + 2}]"
-            f" + b3 * p[{c + 3}] + {hh} * b4 * p[{c + 4}] + {hh2} * b5 * p[{c + 5}]"
+            f"    {name} = b0 * p[{c}] + {hh} * b1 * p[{c + 1}]"
+            f" + b2 * p[{c + 2}] + {hh} * b3 * p[{c + 3}]"
         )
     return lines
 
 
-def _quintic_reads(plan: _Plan, bp: _BlockPlan) -> tuple[list[str], str]:
+def _cubic_reads(plan: _Plan, bp: _BlockPlan) -> tuple[list[str], str]:
     """Lines evaluating every upstream quantity from ``p``, and the tuple expression ``q``."""
     lines: list[str] = []
     names: list[str] = []
     for u in bp.reads:
         up = plan.blocks[u]
         values = [f"q_{u}_{j}" for j in range(up.m)]
-        lines += quintic_read_lines(up.hslot, values, f"_{u}")
+        lines += cubic_read_lines(up.hslot, values, f"_{u}")
         names += values
     return lines, "(" + ", ".join(names) + ",)"
 
@@ -407,7 +404,7 @@ def _wrap(
     plan: _Plan, bp: _BlockPlan, name: str, user: str, fn, width: int
 ) -> MLIRDispatcher:
     """``{name}_b(y, t, p)``: ``fn`` with the block's upstream read from ``p``."""
-    reads, q = _quintic_reads(plan, bp)
+    reads, q = _cubic_reads(plan, bp)
     lines = [
         f"def {name}_{bp.b}(y, t, p):",
         *reads,
@@ -440,13 +437,13 @@ def table_eval_fn(m: int, ns: int) -> MLIRDispatcher:
     A node holds, for the values and then for every direction's tangents,
     a time (the values' alone is read), ``m`` values and ``m`` slopes. The
     piece is the cubic Hermite interpolant of the two nodes. This writes its
-    value, slope and curvature at ``t``, the values' first and then each
-    direction's, ``m`` apiece.
+    value and slope at ``t``, the values' first and then each direction's,
+    ``m`` apiece.
     """
     width = 1 + 2 * m
 
     @cuda.jit(device=True)
-    def table_eval(table, row, j, t, q, q1, q2):
+    def table_eval(table, row, j, t, q, q1):
         t0 = table[row, j, 0]
         h = table[row, j + 1, 0] - t0
         s = (t - t0) / h
@@ -459,9 +456,6 @@ def table_eval_fn(m: int, ns: int) -> MLIRDispatcher:
         d0 = (6.0 * s - 6.0 * s2) / h
         d1 = 1.0 - 4.0 * s + 3.0 * s2
         d3 = 3.0 * s2 - 2.0 * s
-        e0 = (6.0 - 12.0 * s) / h
-        e1 = 6.0 * s - 4.0
-        e3 = 6.0 * s - 2.0
         for d in range(1 + ns):
             off = d * width + 1
             for k in range(m):
@@ -472,7 +466,6 @@ def table_eval_fn(m: int, ns: int) -> MLIRDispatcher:
                 out = d * m + k
                 q[out] = v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3
                 q1[out] = d0 * (c2 - c0) + d1 * c1 + d3 * c3
-                q2[out] = (e0 * (c2 - c0) + e1 * c1 + e3 * c3) / h
 
     return table_eval
 
@@ -831,7 +824,7 @@ def _block_functions(
     dirs_t = _table(bp.dirs)
     dpc_t = _table(plan.dir_param_col)
     copies = tuple(
-        (plan.hoff(b, u), hermite_slot(plan.blocks[u].hslot, 0), 6 * plan.blocks[u].m)
+        (plan.hoff(b, u), hermite_slot(plan.blocks[u].hslot, 0), 4 * plan.blocks[u].m)
         for u in bp.reads
     )
 
@@ -1636,32 +1629,28 @@ def _hermite_writer(plan: _Plan, u: int, b: int) -> MLIRDispatcher:
     ns = rp.ns
 
     @cuda.jit(device=True)
-    def hermite(p_local, hseed, t, h, qa, qa1, qa2, qb, qb1, qb2):
+    def hermite(p_local, hseed, t, h, qa, qa1, qb, qb1):
         p_local[hslot] = t
         p_local[hslot + 1] = h
         for j in range(m):
-            c = hslot + 2 + 6 * j
+            c = hslot + 2 + 4 * j
             p_local[c] = qa[j]
             p_local[c + 1] = qa1[j]
-            p_local[c + 2] = qa2[j]
-            p_local[c + 3] = qb[j]
-            p_local[c + 4] = qb1[j]
-            p_local[c + 5] = qb2[j]
+            p_local[c + 2] = qb[j]
+            p_local[c + 3] = qb1[j]
         for kk in range(ns):
             k = cuda.const.array_like(dirs_t)[kk]
             ku = cuda.const.array_like(upos_t)[k]
             for j in range(m):
-                c = hoff + 6 * j
+                c = hoff + 4 * j
                 if ku >= 0:
                     base = m + ku * m + j
                     hseed[kk, c] = qa[base]
                     hseed[kk, c + 1] = qa1[base]
-                    hseed[kk, c + 2] = qa2[base]
-                    hseed[kk, c + 3] = qb[base]
-                    hseed[kk, c + 4] = qb1[base]
-                    hseed[kk, c + 5] = qb2[base]
+                    hseed[kk, c + 2] = qb[base]
+                    hseed[kk, c + 3] = qb1[base]
                 else:
-                    for e in range(6):
+                    for e in range(4):
                         hseed[kk, c + e] = 0.0
 
     return hermite
@@ -1784,16 +1773,16 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         )
         w(1, "row = rows[i]")
         w(1, "jq = 0")
-        for name in ("qa", "qa1", "qa2", "qb", "qb1", "qb2"):
+        for name in ("qa", "qa1", "qb", "qb1"):
             w(1, f"{name} = cuda.local.array({mq}, {real})")
         if HAS_HOOK:
             w(1, "js = 0  # the piece the last save lay in, and the inputs there")
-            for name in ("qs", "qs1", "qs2"):
+            for name in ("qs", "qs1"):
                 w(1, f"{name} = cuda.local.array({mq}, {real})")
         w(1, "while table[row, jq + 1, 0] < t:")
         w(2, "jq += 1")
-        w(1, "table_eval(table, row, jq, t, qa, qa1, qa2)")
-        w(1, "hermite(p_local, hseed, t, 1.0, qa, qa1, qa2, qa, qa1, qa2)")
+        w(1, "table_eval(table, row, jq, t, qa, qa1)")
+        w(1, "hermite(p_local, hseed, t, 1.0, qa, qa1, qa, qa1)")
     if HAS_HOOK:
         # (its extent is read from the array: the kernel does not depend on the number of saves)
         w(1, "for j in range(hook_out.shape[1]):")
@@ -1948,7 +1937,7 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(g, "je = jq")
         w(g, "while table[row, je + 1, 0] < t_end:")
         w(g + 1, "je += 1")
-        w(g, "table_eval(table, row, je, t_end, qb, qb1, qb2)")
+        w(g, "table_eval(table, row, je, t_end, qb, qb1)")
         w(g, "if math.isnan(qb[0]):")
         w(
             g + 1,
@@ -1958,7 +1947,7 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(g + 1, f"for jj in range({size}):")
         w(g + 2, "y[jj] = qb[0]")
         w(g + 1, "n_steps = max_steps")
-        w(g, "hermite(p_local, hseed, t, dt_use, qa, qa1, qa2, qb, qb1, qb2)")
+        w(g, "hermite(p_local, hseed, t, dt_use, qa, qa1, qb, qb1)")
     if REG:
         regimes = S.block.regimes
         assert regimes is not None
@@ -2136,10 +2125,10 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
             w(5, "js = jq")
             w(4, "while table[row, js + 1, 0] < times[save_idx]:")
             w(5, "js += 1")
-            w(4, "table_eval(table, row, js, times[save_idx], qs, qs1, qs2)")
+            w(4, "table_eval(table, row, js, times[save_idx], qs, qs1)")
             w(
                 4,
-                "hermite(p_local, hseed, times[save_idx], 1.0, qs, qs1, qs2, qs, qs1, qs2)",
+                "hermite(p_local, hseed, times[save_idx], 1.0, qs, qs1, qs, qs1)",
             )
         w(
             4,
@@ -2195,7 +2184,6 @@ def _emit_kernel(plan: _Plan, options, meth: _Method) -> str:
         w(3, f"for j in range({IN.mq}):")
         w(4, "qa[j] = qb[j]")
         w(4, "qa1[j] = qb1[j]")
-        w(4, "qa2[j] = qb2[j]")
         w(3, "jq = je")
     if meth.kind == "auto":
         auto_update(3)

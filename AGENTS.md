@@ -684,12 +684,15 @@ stiff sensitivity system; this is what to know before touching the code.
   its values a long time later, so a reader's search stops without a count.
 - **Reading** (`solve(..., inputs=table, input_rows=rows)`). The callbacks
   become `(y, t, p, u)`. Before a step the lane finds the table's piece
-  around `t + h` (a forward scan from the piece the step starts in),
-  evaluates its cubic Hermite for value, slope and curvature
-  (`table_eval_fn`), and writes the quintic through those at both ends of
-  the step into the local parameter row (`_hermite_writer`,
-  `hermite_slot`). The generated `rhs` wrapper (`_wrap`) evaluates the
-  quintic, so the step sees one polynomial in `t` and the `t`-seeded sweep
+  around `t + h` (a forward scan from the piece the step starts in: a fixed
+  number of probes with the step capped to match cost DISCO-EB 16 ms of 70,
+  and holding the piece's nodes in thread-local memory 6 ms),
+  evaluates its cubic Hermite for value and slope (`table_eval_fn`), and
+  writes the cubic through those at both ends of the step into the local
+  parameter row (`_hermite_writer`, `hermite_slot`). A quintic through
+  value, slope and curvature was 3 ms slower on DISCO-EB (67 against 70 ms)
+  and no more accurate. The generated `rhs` wrapper (`_wrap`) evaluates the
+  cubic, so the step sees one polynomial in `t` and the `t`-seeded sweep
   returns `df/du du/dt`. At a save the lane reads the table's own piece,
   since inside a long step the step's polynomial is not the table. A NaN
   input stops the lane and fills its remaining saves with NaN.

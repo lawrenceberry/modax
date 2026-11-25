@@ -143,10 +143,11 @@ of a table that has one. Each row must reach from the reader's first save
 time to its last. It may reach further.
 
 A reader takes any method: `Rodas5P`, `Tsit5` or `Auto`. Before a step over
-$[t, t + h]$ it evaluates the table's cubic at both ends: the value, the slope
-and the curvature of every input. Through those six numbers it puts a quintic,
-and the stages and the Jacobian sweeps of the step read each input as that one
-polynomial in $t$, however many nodes the step spans.
+$[t, t + h]$ it evaluates the table's cubic at both ends: the value and the
+slope of every input. Through those four numbers it puts the cubic of the
+step, and the stages and the Jacobian sweeps read each input as that one
+polynomial in $t$, however many nodes the step spans. A save hook reads the
+table's own piece at its save time.
 
 ```python
 def hook(y, t, p, u):
