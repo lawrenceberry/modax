@@ -30,6 +30,8 @@ import numpy.typing as npt
 from jax.typing import ArrayLike
 from scipy.sparse import coo_array, sparray, spmatrix
 
+from modax import _precision
+
 Pattern: TypeAlias = tuple[tuple[int, ...], ...]
 """A normalised sparsity pattern: the sorted column indices of each row."""
 
@@ -150,7 +152,7 @@ class CompressedJacobian:
             return None
         return np.asarray(self.packed, dtype=np.int32)
 
-    def seed_table(self, min_width: int = 0) -> npt.NDArray[np.float64]:
+    def seed_table(self, min_width: int = 0) -> npt.NDArray[np.floating]:
         """``(n_colours + 1, max(n_vars, min_width))`` of tangent directions.
 
         Row ``g`` is the indicator of colour group ``g``, so one sweep seeded with it
@@ -160,7 +162,7 @@ class CompressedJacobian:
         the widening to ``min_width``.
         """
         width = max(self.n_vars, min_width)
-        seeds = np.zeros((self.n_colours + 1, width), dtype=np.float64)
+        seeds = np.zeros((self.n_colours + 1, width), dtype=_precision.REAL_NP)
         for c, g in enumerate(self.colour):
             seeds[g, c] = 1.0
         return seeds

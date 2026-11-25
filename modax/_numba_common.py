@@ -16,11 +16,20 @@ from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 from numba_cuda_mlir.numba_cuda.types import Type
 
+from modax import _precision
 from modax._compile_once import install as _compile_callees_once
-from modax._jax_numba_custom_call import ABI_ARRAY, ABI_SCALAR_F64, ABI_SCALAR_I32
+from modax._compile_once import install_inliner as _install_inliner
+from modax._jax_numba_custom_call import (
+    ABI_ARRAY,
+    ABI_SCALAR_F32,
+    ABI_SCALAR_F64,
+    ABI_SCALAR_I32,
+)
 
 # numba-cuda-mlir compiles every device callee twice without it (modax._compile_once)
 _compile_callees_once()
+# and its inliner rebuilds and copies a callee at every call site
+_install_inliner()
 
 OdeFn: TypeAlias = (
     Callable[[Sequence[float], float, Sequence[float]], tuple[float, ...]]
@@ -76,7 +85,7 @@ class SolveSettings:
     error_weights: ArrayLike | None = None
 
     @property
-    def dt0(self) -> np.float64:
+    def dt0(self) -> float:
         """The kernel's initial step, from ``first_step``.
 
         The host can't derive it from the save times, which are tracers under
@@ -84,7 +93,7 @@ class SolveSettings:
         a sentinel that makes each kernel start from 1e-6 of its own
         integration window.
         """
-        return np.float64(0.0 if self.first_step is None else self.first_step)
+        return float(0.0 if self.first_step is None else self.first_step)
 
 
 @dataclass(frozen=True)
@@ -164,41 +173,47 @@ def make_step_controller(
 # Every kernel takes the same arguments -- the ensemble inputs, the scalar
 # step-control settings, the history and counter outputs, and the save hook's
 # output rows -- so their types and ABI kinds are declared once here.
-_F64_1D = types.float64[::1]
-_F64_2D = types.float64[:, ::1]
-_I32_1D = types.int32[::1]
-SOLVER_ARGTYPES: tuple[Type, ...] = (
-    _F64_2D,  # y0
-    _F64_1D,  # times: n_save shared, or N * n_save, one row per trajectory
-    _F64_2D,  # params
-    types.float64,  # dt0
-    types.float64,  # rtol
-    types.float64,  # atol
-    types.int32,  # max_steps
-    types.int32,  # time_rows: 1 for a shared grid, else N
-    _F64_2D,  # error weights
-    types.float64[:, :, ::1],  # hist
-    _I32_1D,  # accepted steps
-    _I32_1D,  # rejected steps
-    _I32_1D,  # loop steps
-    _F64_2D,  # the (n, hook_size) rows a save hook writes
-)
-SOLVER_INPUT_KINDS: tuple[int, ...] = (
-    ABI_ARRAY,
-    ABI_ARRAY,
-    ABI_ARRAY,
-    ABI_SCALAR_F64,
-    ABI_SCALAR_F64,
-    ABI_SCALAR_F64,
-    ABI_SCALAR_I32,
-    ABI_SCALAR_I32,
-    ABI_ARRAY,
-)
+def solver_argtypes() -> tuple[Type, ...]:
+    """The kernel argument types, in the precision in force (:mod:`modax._precision`)."""
+    real = _precision.REAL_T
+    real_1d, real_2d, int_1d = real[::1], real[:, ::1], types.int32[::1]
+    return (
+        real_2d,  # y0
+        real_1d,  # times: n_save shared, or N * n_save, one row per trajectory
+        real_2d,  # params
+        real,  # dt0
+        real,  # rtol
+        real,  # atol
+        types.int32,  # max_steps
+        types.int32,  # time_rows: 1 for a shared grid, else N
+        real_2d,  # error weights
+        real[:, :, ::1],  # hist
+        int_1d,  # accepted steps
+        int_1d,  # rejected steps
+        int_1d,  # loop steps
+        real_2d,  # the (n, hook_size) rows a save hook writes
+    )
+
+
+def solver_input_kinds() -> tuple[int, ...]:
+    """How the launch passes each kernel argument before the outputs: an array or a scalar of its width."""
+    scalar = ABI_SCALAR_F32 if _precision.is_single() else ABI_SCALAR_F64
+    return (
+        ABI_ARRAY,
+        ABI_ARRAY,
+        ABI_ARRAY,
+        scalar,
+        scalar,
+        scalar,
+        ABI_SCALAR_I32,
+        ABI_SCALAR_I32,
+        ABI_ARRAY,
+    )
 
 
 def build_error_weights(
     error_weights: ArrayLike | None, n: int, n_vars: int
-) -> npt.NDArray[np.float64]:
+) -> npt.NDArray[np.floating]:
     """Broadcast a user ``error_weights`` argument to an ``(n, n_vars)`` array.
 
     ``None`` gives all ones. A 1-D array of length ``n_vars`` applies to every
@@ -206,11 +221,11 @@ def build_error_weights(
     kernel reads it per component as the weight in each error contribution.
     """
     if error_weights is None:
-        return np.ones((n, n_vars), dtype=np.float64)
-    weights = np.asarray(error_weights, dtype=np.float64)
+        return np.ones((n, n_vars), dtype=_precision.REAL_NP)
+    weights = np.asarray(error_weights, dtype=_precision.REAL_NP)
     if weights.ndim == 1:
         weights = np.broadcast_to(weights, (n, n_vars))
-    return np.ascontiguousarray(weights, dtype=np.float64)
+    return np.ascontiguousarray(weights, dtype=_precision.REAL_NP)
 
 
 @functools.cache

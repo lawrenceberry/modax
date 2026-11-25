@@ -6,9 +6,10 @@ import functools
 import math
 from typing import Any
 
-from numba_cuda_mlir import cuda, types
+from numba_cuda_mlir import cuda
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
+from modax import _precision
 from modax._kernel_cache import enable_content_cache
 from modax._methods import Backend, Tsit5
 from modax._numba_common import (
@@ -224,7 +225,7 @@ def _make_kernel(
                 hist[i, 0, j] = y[j]
         # The dense-output state a save hook is handed; a single dummy slot
         # when there is no hook.
-        y_save = cuda.local.array(n_system if HAS_HOOK else 1, types.float64)
+        y_save = cuda.local.array(n_system if HAS_HOOK else 1, _precision.REAL_T)
 
         # one save grid shared by the ensemble, or one row per trajectory,
         # read at an offset into the whole array
@@ -457,15 +458,15 @@ def _make_kernel(
             i = cuda.grid(1)  # ty: ignore[unresolved-attribute]
             if i >= y0.shape[0]:
                 return
-            y = cuda.local.array(n_system, types.float64)
-            u = cuda.local.array(n_system, types.float64)
-            k1 = cuda.local.array(n_system, types.float64)
-            k2 = cuda.local.array(n_system, types.float64)
-            k3 = cuda.local.array(n_system, types.float64)
-            k4 = cuda.local.array(n_system, types.float64)
-            k5 = cuda.local.array(n_system, types.float64)
-            k6 = cuda.local.array(n_system, types.float64)
-            k7 = cuda.local.array(n_system, types.float64)
+            y = cuda.local.array(n_system, _precision.REAL_T)
+            u = cuda.local.array(n_system, _precision.REAL_T)
+            k1 = cuda.local.array(n_system, _precision.REAL_T)
+            k2 = cuda.local.array(n_system, _precision.REAL_T)
+            k3 = cuda.local.array(n_system, _precision.REAL_T)
+            k4 = cuda.local.array(n_system, _precision.REAL_T)
+            k5 = cuda.local.array(n_system, _precision.REAL_T)
+            k6 = cuda.local.array(n_system, _precision.REAL_T)
+            k7 = cuda.local.array(n_system, _precision.REAL_T)
             body(
                 y0,
                 times,
@@ -580,15 +581,15 @@ def _make_kernel(
             tx = cuda.threadIdx.x  # ty: ignore[unresolved-attribute]
             if i >= y0.shape[0]:
                 return
-            y = cuda.shared.array(shape, types.float64)
-            u = cuda.shared.array(shape, types.float64)
-            k1 = cuda.shared.array(shape, types.float64)
-            k2 = cuda.shared.array(shape, types.float64)
-            k3 = cuda.shared.array(shape, types.float64)
-            k4 = cuda.shared.array(shape, types.float64)
-            k5 = cuda.shared.array(shape, types.float64)
-            k6 = cuda.shared.array(shape, types.float64)
-            k7 = cuda.shared.array(shape, types.float64)
+            y = cuda.shared.array(shape, _precision.REAL_T)
+            u = cuda.shared.array(shape, _precision.REAL_T)
+            k1 = cuda.shared.array(shape, _precision.REAL_T)
+            k2 = cuda.shared.array(shape, _precision.REAL_T)
+            k3 = cuda.shared.array(shape, _precision.REAL_T)
+            k4 = cuda.shared.array(shape, _precision.REAL_T)
+            k5 = cuda.shared.array(shape, _precision.REAL_T)
+            k6 = cuda.shared.array(shape, _precision.REAL_T)
+            k7 = cuda.shared.array(shape, _precision.REAL_T)
             run_column(
                 y0,
                 times,

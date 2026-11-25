@@ -15,6 +15,7 @@ import numpy.typing as npt
 from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
+from modax import _precision
 from modax._codegen import compile_device_source
 from modax._kernel_cache import enable_content_cache
 from modax._numba_common import (
@@ -330,9 +331,9 @@ def make_kernel(
     # Rodas5P satisfies the Rosenbrock-W order conditions to second order, so
     # the FP32 rounding in the factorisation costs an error that scales with
     # that rounding, absorbed by the step controller, rather than convergence.
-    lu_dtype = np.float32 if lu_precision == "fp32" else np.float64
+    lu_dtype = np.float32 if lu_precision == "fp32" else _precision.REAL_NP
     # cuda.local.array wants the numba type rather than the numpy dtype.
-    lu_local_dtype = types.float32 if lu_precision == "fp32" else types.float64
+    lu_local_dtype = types.float32 if lu_precision == "fp32" else _precision.REAL_T
     if sparsity is None:
         structure = dense_jacobian(n_vars)
         # The dense LU pivots the whole state; the sparse one pivots nothing.
@@ -379,7 +380,7 @@ def make_kernel(
             in time.
             """
             seed = cuda.const.array_like(seeds)
-            column = cuda.local.array(n_vars, types.float64)
+            column = cuda.local.array(n_vars, _precision.REAL_T)
             for k in range(n_sens):
                 base = n_vars + k * n_vars
                 start = n_params * (1 + k)
@@ -458,7 +459,7 @@ def make_kernel(
         store_table=store_table,
         namespace=dict(
             cuda=cuda,
-            float64=types.float64,
+            float64=_precision.REAL_T,
             tangent_of=tangent_of,
             colour_seeds=colour_seeds,
             clear_matrix=clear_matrix,
@@ -473,7 +474,7 @@ def make_kernel(
         def stage_solve(lu, ipiv, rhs, k_stages, s, work, y, p_row, t):
             solve_local(lu, ipiv, rhs)
             for j in range(n_vars):
-                k_stages[s, j] = np.float64(rhs[j])
+                k_stages[s, j] = _precision.REAL_NP(rhs[j])
 
     else:
 
@@ -495,16 +496,16 @@ def make_kernel(
             outer direction changes per stage.
             """
             seed = cuda.const.array_like(seeds)
-            coupling = cuda.local.array(n_vars, types.float64)
+            coupling = cuda.local.array(n_vars, _precision.REAL_T)
             # The stage vectors carry lu_precision, but Enzyme's endpoint is
             # built for float64 directions, so the state increment is widened
             # here rather than the stages being stored wider throughout.
-            k_state = cuda.local.array(n_vars, types.float64)
+            k_state = cuda.local.array(n_vars, _precision.REAL_T)
             solve_local(lu, ipiv, rhs)
             for j in range(n_vars):
-                k_stages[s, j] = np.float64(rhs[j])
+                k_stages[s, j] = _precision.REAL_NP(rhs[j])
             for j in range(n_vars):
-                k_state[j] = np.float64(k_stages[s, j])
+                k_state[j] = _precision.REAL_NP(k_stages[s, j])
             for k in range(n_sens):
                 base = n_vars + k * n_vars
                 start = n_params * (1 + k)
@@ -529,7 +530,7 @@ def make_kernel(
                     rhs[j] = lu_dtype(work[base + j] + coupling[j])
                 solve_local(lu, ipiv, rhs)
                 for j in range(n_vars):
-                    k_stages[s, base + j] = np.float64(rhs[j])
+                    k_stages[s, base + j] = _precision.REAL_NP(rhs[j])
 
     if spec is None:
 
@@ -686,10 +687,10 @@ def make_kernel(
         rhs_buf = cuda.local.array(n_vars, lu_local_dtype)
         ipiv_buf = cuda.local.array(ipiv_per, np.int32)
 
-        y = cuda.local.array(size, np.float64)
-        u = cuda.local.array(size, np.float64)
-        work = cuda.local.array(size, np.float64)
-        dT = cuda.local.array(size, np.float64)
+        y = cuda.local.array(size, _precision.REAL_NP)
+        u = cuda.local.array(size, _precision.REAL_NP)
+        work = cuda.local.array(size, _precision.REAL_NP)
+        dT = cuda.local.array(size, _precision.REAL_NP)
         # The stage increments are what came out of the linear solve, so they
         # already carry only lu_precision; storing them wider keeps rounding
         # that is not there and doubles the thread's local-memory footprint,
@@ -698,7 +699,7 @@ def make_kernel(
         # The dense-output state a save hook is handed; a single dummy slot
         # when there is no hook, so the default kernel carries no extra local
         # memory.
-        y_save = cuda.local.array(size if HAS_HOOK else 1, np.float64)
+        y_save = cuda.local.array(size if HAS_HOOK else 1, _precision.REAL_NP)
 
         for j in range(size):
             y[j] = y0[i, j]

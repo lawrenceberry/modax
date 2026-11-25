@@ -77,6 +77,7 @@ import numpy as np
 from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
+from modax import _precision
 from modax import _tsit5 as T
 from modax._codegen import compile_device_source
 from modax._kernel_cache import enable_content_cache
@@ -776,7 +777,8 @@ def _jacobian_inf_norm(bp: _BlockPlan, structure) -> MLIRDispatcher:
         if not pattern[r]:
             continue
         terms = " + ".join(
-            f"math.fabs(np.float64(neg_a[{structure.slot(r, c)}]))" for c in pattern[r]
+            f"math.fabs(_precision.REAL_NP(neg_a[{structure.slot(r, c)}]))"
+            for c in pattern[r]
         )
         lines += [
             f"    row = {terms}",
@@ -808,7 +810,7 @@ def _explicit_functions(plan: _Plan, bp: _BlockPlan, write, tangent) -> dict[str
             (T.B1, T.B2, T.B3, T.B4, T.B5, T.B6),
         )
     )
-    c_t = np.asarray((T.C2, T.C3, T.C4, T.C5, T.C6, T.C7))
+    c_t = np.asarray((T.C2, T.C3, T.C4, T.C5, T.C6, T.C7), dtype=_precision.REAL_NP)
 
     def make_combine(s):
         row = rows[s - 1]
@@ -882,9 +884,7 @@ def _explicit_functions(plan: _Plan, bp: _BlockPlan, write, tangent) -> dict[str
         for j in range(n):
             # branch-free (the LLVM 7 translation rejects what numba makes of the branches):
             # 0 where neither moved, huge where only the rate did
-            ratio = math.fabs(k[6, j] - k[5, j]) / max(
-                math.fabs(u[j] - g6[j]), 1.0e-300
-            )
+            ratio = math.fabs(k[6, j] - k[5, j]) / max(math.fabs(u[j] - g6[j]), 1.0e-30)
             if ratio > largest:
                 largest = ratio
         return largest
@@ -900,13 +900,13 @@ def _explicit_functions(plan: _Plan, bp: _BlockPlan, write, tangent) -> dict[str
         """
         for j in range(n):
             jdiag[j] = -math.fabs(k[6, j] - k[5, j]) / max(
-                math.fabs(u[j] - g6[j]), 1.0e-300
+                math.fabs(u[j] - g6[j]), 1.0e-30
             )
 
     @cuda.jit(device=True)
     def tcurv(y, g, t, p_local, s2, zero):
         """``y'' = J y' + df/dt`` at a node, one forward sweep along ``(y', 1)``."""
-        column = cuda.local.array(n, types.float64)
+        column = cuda.local.array(n, _precision.REAL_T)
         tangent(column, y, t, p_local, g[0:n], 1.0, zero[0:P_LOCAL])
         for r in range(n):
             s2[r] = column[r]
@@ -916,7 +916,7 @@ def _explicit_functions(plan: _Plan, bp: _BlockPlan, write, tangent) -> dict[str
         @cuda.jit(device=True)
         def tcoup(y, t, p_local, p_seed, coup, jdiag, pbuf, zero):
             """The rates ``df/dq . eps`` at which each upstream's error enters, one sweep each."""
-            column = cuda.local.array(n, types.float64)
+            column = cuda.local.array(n, _precision.REAL_T)
             for e in range(n_reads):
                 for c in range(P_LOCAL):
                     pbuf[c] = p_seed[e, c]
@@ -1002,7 +1002,7 @@ def _block_functions(
     b, n, size, ns, m, mq = bp.b, bp.n, bp.size, bp.ns, bp.m, bp.mq
     P_LOCAL = plan.p_local
     n_reads = len(bp.reads)
-    lu_dtype = np.float32 if meth.lu_fp32 else np.float64
+    lu_dtype = np.float32 if meth.lu_fp32 else _precision.REAL_NP
     rhs = _wrap_rhs(plan, bp)
     out_fn = _wrap_outputs(plan, bp)
     tangent = make_tangent(rhs, n, P_LOCAL)
@@ -1066,7 +1066,7 @@ def _block_functions(
             values = rhs_device(z, t, p_local)
             for j in range(n):
                 out[j] = values[j]
-            tan = cuda.local.array(n, types.float64)
+            tan = cuda.local.array(n, _precision.REAL_T)
             for kk in range(ns):
                 base = n + kk * n
                 seed(kk, p_local, pbuf, hseed)
@@ -1076,7 +1076,7 @@ def _block_functions(
 
         @cuda.jit(device=True)
         def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
-            column = cuda.local.array(n, types.float64)
+            column = cuda.local.array(n, _precision.REAL_T)
             for kk in range(ns):
                 base = n + kk * n
                 seed(kk, p_local, pbuf, hseed)
@@ -1115,8 +1115,8 @@ def _block_functions(
         # -- the published quantities at a node ---------------------------------------------
         if out_fn is not None:
             out_device = as_cuda_device(out_fn)
-            curv_left = np.asarray(_CURV_LEFT)
-            curv_right = np.asarray(_CURV_RIGHT)
+            curv_left = np.asarray(_CURV_LEFT, dtype=_precision.REAL_NP)
+            curv_right = np.asarray(_CURV_RIGHT, dtype=_precision.REAL_NP)
 
             @cuda.jit(device=True)
             def outputs_primal(th, g, s2, t, p_local, Q, Q1, Q2, zero):
@@ -1124,7 +1124,7 @@ def _block_functions(
                 values = out_device(th, t, p_local)
                 for j in range(m):
                     Q[j] = values[j]
-                column = cuda.local.array(m, types.float64)
+                column = cuda.local.array(m, _precision.REAL_T)
                 out_tangent(column, th, t, p_local, g[0:n], 1.0, zero[0:P_LOCAL])
                 for j in range(m):
                     Q1[j] = column[j]
@@ -1150,7 +1150,7 @@ def _block_functions(
             @cuda.jit(device=True)
             def outputs_error(th, t, p_local, err_y, p_seed, errq, zero):
                 """The quantities' error ``D o[(eps_y, 0, eps_upstream)]`` from the block's error and its upstream's."""
-                column = cuda.local.array(m, types.float64)
+                column = cuda.local.array(m, _precision.REAL_T)
                 out_tangent(column, th, t, p_local, err_y, 0.0, p_seed)
                 for j in range(m):
                     errq[j] = column[j]
@@ -1160,7 +1160,7 @@ def _block_functions(
                 @cuda.jit(device=True)
                 def outputs_sens(th, g, t, p_local, Q, Q1, pbuf, hseed, zero):
                     """Every direction's quantity sensitivity and its rate at ``(th, g, t)``."""
-                    column = cuda.local.array(m, types.float64)
+                    column = cuda.local.array(m, _precision.REAL_T)
                     for kk in range(ns):
                         base = n + kk * n
                         qb = m + kk * m
@@ -1302,7 +1302,7 @@ def _block_functions(
         store_table=store,
         namespace=dict(
             cuda=cuda,
-            float64=types.float64,
+            float64=_precision.REAL_T,
             tangent_of=tangent,
             colour_seeds=structure.seed_table(P_LOCAL),
             clear_matrix=clear,
@@ -1346,7 +1346,9 @@ def _block_functions(
             (R.A61, R.A62, R.A63, R.A64, R.A65),
         )
     )
-    T_AFTER = np.asarray((R.C2, R.C3, R.C4, R.C5, 1.0, 1.0, 1.0, 0.0))
+    T_AFTER = np.asarray(
+        (R.C2, R.C3, R.C4, R.C5, 1.0, 1.0, 1.0, 0.0), dtype=_precision.REAL_NP
+    )
     GAMMA = R.GAMMA
 
     if ns == 0:
@@ -1357,7 +1359,7 @@ def _block_functions(
         ):
             solve_local(lu, ipiv, rhs_buf)
             for j in range(n):
-                k_stages[s, j] = np.float64(rhs_buf[j])
+                k_stages[s, j] = _precision.REAL_NP(rhs_buf[j])
 
     else:
 
@@ -1367,11 +1369,11 @@ def _block_functions(
         ):
             solve_local(lu, ipiv, rhs_buf)
             for j in range(n):
-                k_stages[s, j] = np.float64(rhs_buf[j])
-            coupling = cuda.local.array(n, types.float64)
-            k_state = cuda.local.array(n, types.float64)
+                k_stages[s, j] = _precision.REAL_NP(rhs_buf[j])
+            coupling = cuda.local.array(n, _precision.REAL_T)
+            k_state = cuda.local.array(n, _precision.REAL_T)
             for j in range(n):
-                k_state[j] = np.float64(k_stages[s, j])
+                k_state[j] = _precision.REAL_NP(k_stages[s, j])
             for kk in range(ns):
                 base = n + kk * n
                 seed(kk, p_local, pbuf, hseed)
@@ -1394,7 +1396,7 @@ def _block_functions(
                     rhs_buf[j] = lu_dtype(work[base + j] + coupling[j])
                 solve_local(lu, ipiv, rhs_buf)
                 for j in range(n):
-                    k_stages[s, base + j] = np.float64(rhs_buf[j])
+                    k_stages[s, base + j] = _precision.REAL_NP(rhs_buf[j])
 
     # The state rows go to the solver's buffer, the sensitivity rows stay in
     # ``work`` until their own solve -- as two loops, never as a branch
@@ -1763,7 +1765,7 @@ def _block_functions(
                     )  # ||J||_inf, the stiffness estimate, before the step's 1/(h gamma)
                 sens_dt(y, t, p_local, dT, pbuf, hseed, zero)
                 for d_ in range(n):
-                    jdiag[d_] = -np.float64(
+                    jdiag[d_] = -_precision.REAL_NP(
                         lu[diag[d_]]
                     )  # the Jacobian's diagonal, before the step's 1/(h gamma)
                     lu[diag[d_]] += lu_dtype(dtgamma_inv)
@@ -1910,7 +1912,7 @@ def _block_functions(
         def second_derivatives(th, g, neg_a, dT, t, p_local, s2, pbuf, hseed, zero):
             """``y'' = J g + dg/dt`` for the state and, by the second-order sweep, ``S''`` for every direction."""
             jacobian_times(neg_a, g, dT, s2)
-            column = cuda.local.array(n, types.float64)
+            column = cuda.local.array(n, _precision.REAL_T)
             for kk in range(ns):
                 base = n + kk * n
                 seed(kk, p_local, pbuf, hseed)
@@ -2059,15 +2061,15 @@ def _emit_kernel(
     w(1, "times = times_all[t_row : t_row + n_save]")
     w(1, "tf = times[n_save - 1]")
     w(1, "dt_init = dt0 if dt0 > 0.0 else (tf - times[0]) * 1e-6")
-    w(1, f"p_local = cuda.local.array({P}, np.float64)")
-    w(1, f"pbuf = cuda.local.array({P}, np.float64)")
+    w(1, f"p_local = cuda.local.array({P}, _precision.REAL_NP)")
+    w(1, f"pbuf = cuda.local.array({P}, _precision.REAL_NP)")
     w(
         1,
-        f"zero = cuda.local.array({max(P, max(bp.size for bp in plan.blocks))}, np.float64)",
+        f"zero = cuda.local.array({max(P, max(bp.size for bp in plan.blocks))}, _precision.REAL_NP)",
     )
     w(
         1,
-        f"y_save = cuda.local.array({n_vars * (1 + n_sens) if HAS_HOOK else 1}, np.float64)",
+        f"y_save = cuda.local.array({n_vars * (1 + n_sens) if HAS_HOOK else 1}, _precision.REAL_NP)",
     )
     w(1, f"for c in range({max(P, max(bp.size for bp in plan.blocks))}):")
     w(2, "zero[c] = 0.0")
@@ -2089,45 +2091,45 @@ def _emit_kernel(
         )
         w(
             1,
-            f"hseed_{b} = cuda.local.array(({max(1, bp.ns)}, {max(1, plan.hcols(b))}), np.float64)",
+            f"hseed_{b} = cuda.local.array(({max(1, bp.ns)}, {max(1, plan.hcols(b))}), _precision.REAL_NP)",
         )
         w(1, f"for kk in range({max(1, bp.ns)}):")
         w(2, f"for c in range({max(1, plan.hcols(b))}):")
         w(3, f"hseed_{b}[kk, c] = 0.0")
-        w(1, f"pseed_{b} = cuda.local.array(({max(1, nr)}, {P}), np.float64)")
-        w(1, f"coup_{b} = cuda.local.array(({max(1, nr)}, {n}), np.float64)")
-        w(1, f"jdiag_{b} = cuda.local.array({n}, np.float64)")
+        w(1, f"pseed_{b} = cuda.local.array(({max(1, nr)}, {P}), _precision.REAL_NP)")
+        w(1, f"coup_{b} = cuda.local.array(({max(1, nr)}, {n}), _precision.REAL_NP)")
+        w(1, f"jdiag_{b} = cuda.local.array({n}, _precision.REAL_NP)")
         w(1, f"for e in range({max(1, nr)}):")
         w(2, f"for c in range({P}):")
         w(3, f"pseed_{b}[e, c] = 0.0")
         meth = methods[b]
         if meth.explicit:
-            w(1, f"tk_{b} = cuda.local.array((7, {n}), np.float64)")
+            w(1, f"tk_{b} = cuda.local.array((7, {n}), _precision.REAL_NP)")
             for name in ("tg6", "tfb", "te"):
-                w(1, f"{name}_{b} = cuda.local.array({n}, np.float64)")
+                w(1, f"{name}_{b} = cuda.local.array({n}, _precision.REAL_NP)")
         if bp.sink:
             if meth.implicit:
-                lu_t = "types.float32" if meth.lu_fp32 else "types.float64"
+                lu_t = "types.float32" if meth.lu_fp32 else "_precision.REAL_T"
                 w(1, f"lu_{b} = cuda.local.array(lu_size_{b}, {lu_t})")
                 w(1, f"rhsb_{b} = cuda.local.array({n}, {lu_t})")
                 w(1, f"ipiv_{b} = cuda.local.array(ipiv_size_{b}, np.int32)")
                 w(1, f"k_{b} = cuda.local.array((8, {size}), {lu_t})")
-                w(1, f"jn_{b} = cuda.local.array(1, np.float64)")
+                w(1, f"jn_{b} = cuda.local.array(1, _precision.REAL_NP)")
                 for name in ("work", "dT", "h3"):
-                    w(1, f"{name}_{b} = cuda.local.array({size}, np.float64)")
+                    w(1, f"{name}_{b} = cuda.local.array({size}, _precision.REAL_NP)")
             for name in ("y", "u"):
-                w(1, f"{name}_{b} = cuda.local.array({size}, np.float64)")
+                w(1, f"{name}_{b} = cuda.local.array({size}, _precision.REAL_NP)")
             continue
         N = n_nodes[b]
         if meth.implicit:
-            w(1, f"lu_{b} = cuda.local.array(lu_size_{b}, np.float64)")
-            w(1, f"nega_{b} = cuda.local.array(lu_size_{b}, np.float64)")
-            w(1, f"nega1_{b} = cuda.local.array(lu_size_{b}, np.float64)")
-            w(1, f"rhsb_{b} = cuda.local.array({n}, np.float64)")
+            w(1, f"lu_{b} = cuda.local.array(lu_size_{b}, _precision.REAL_NP)")
+            w(1, f"nega_{b} = cuda.local.array(lu_size_{b}, _precision.REAL_NP)")
+            w(1, f"nega1_{b} = cuda.local.array(lu_size_{b}, _precision.REAL_NP)")
+            w(1, f"rhsb_{b} = cuda.local.array({n}, _precision.REAL_NP)")
             w(1, f"ipiv_{b} = cuda.local.array(ipiv_size_{b}, np.int32)")
-            w(1, f"k_{b} = cuda.local.array((8, {size}), np.float64)")
+            w(1, f"k_{b} = cuda.local.array((8, {size}), _precision.REAL_NP)")
             for name in ("work", "dT0", "dT1"):
-                w(1, f"{name}_{b} = cuda.local.array({size}, np.float64)")
+                w(1, f"{name}_{b} = cuda.local.array({size}, _precision.REAL_NP)")
         for name in (
             "th",
             "th1",
@@ -2143,12 +2145,12 @@ def _emit_kernel(
             "gb",
             "s2b",
         ):
-            w(1, f"{name}_{b} = cuda.local.array({size}, np.float64)")
-        w(1, f"nt_{b} = cuda.local.array({N}, np.float64)")
+            w(1, f"{name}_{b} = cuda.local.array({size}, _precision.REAL_NP)")
+        w(1, f"nt_{b} = cuda.local.array({N}, _precision.REAL_NP)")
         for name in ("ny", "ng", "ns2"):
-            w(1, f"{name}_{b} = cuda.local.array(({N}, {size}), np.float64)")
-        w(1, f"nerr_{b} = cuda.local.array(({N}, {n}), np.float64)")
-        w(1, f"erry_{b} = cuda.local.array({n}, np.float64)")
+            w(1, f"{name}_{b} = cuda.local.array(({N}, {size}), _precision.REAL_NP)")
+        w(1, f"nerr_{b} = cuda.local.array(({N}, {n}), _precision.REAL_NP)")
+        w(1, f"erry_{b} = cuda.local.array({n}, _precision.REAL_NP)")
         if bp.identity:
             # the published quantities are the states: the same arrays
             w(1, f"nQ_{b} = ny_{b}")
@@ -2158,16 +2160,16 @@ def _emit_kernel(
             w(1, f"nerrq_{b} = nerr_{b}")
         else:
             for name in ("nQ", "nQ1", "nQ2"):
-                w(1, f"{name}_{b} = cuda.local.array(({N}, {mq}), np.float64)")
+                w(1, f"{name}_{b} = cuda.local.array(({N}, {mq}), _precision.REAL_NP)")
             if bp.ns > 0:
-                w(1, f"nQ2l_{b} = cuda.local.array(({N}, {mq}), np.float64)")
+                w(1, f"nQ2l_{b} = cuda.local.array(({N}, {mq}), _precision.REAL_NP)")
                 for name in ("Qm", "Q1m"):
-                    w(1, f"{name}_{b} = cuda.local.array({mq}, np.float64)")
+                    w(1, f"{name}_{b} = cuda.local.array({mq}, _precision.REAL_NP)")
             else:
                 w(1, f"nQ2l_{b} = nQ2_{b}")
-            w(1, f"nerrq_{b} = cuda.local.array(({N}, {m}), np.float64)")
+            w(1, f"nerrq_{b} = cuda.local.array(({N}, {m}), _precision.REAL_NP)")
         for name in ("qa", "qa1", "qa2", "qb", "qb1", "qb2"):
-            w(1, f"{name}_{b} = cuda.local.array({mq}, np.float64)")
+            w(1, f"{name}_{b} = cuda.local.array({mq}, _precision.REAL_NP)")
 
     # -- the initial state, from the user's layout --
     w(1, "# the initial state, from the user's layout")
@@ -2187,7 +2189,7 @@ def _emit_kernel(
     w(1, "# every block's error weights, read once into thread-local memory")
     for bp in plan.blocks:
         b = bp.b
-        w(1, f"wl_{b} = cuda.local.array({bp.size}, np.float64)")
+        w(1, f"wl_{b} = cuda.local.array({bp.size}, _precision.REAL_NP)")
         w(1, f"for r in range({bp.n}):")
         w(2, f"wl_{b}[r] = weights[i, idx_{b}[r]]")
         if bp.ns:
@@ -3167,7 +3169,7 @@ def _compile_kernel(
     )
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
     scope: dict[str, Any] = {}
-    exec(compile(source, filename, "exec"), namespace, scope)  # noqa: S102
+    exec(compile(source, filename, "exec"), _precision.namespace(namespace), scope)  # noqa: S102
     kernel = scope["kernel"]
     kernel._generated_source = source
     return cuda.jit(**jit_options)(kernel)

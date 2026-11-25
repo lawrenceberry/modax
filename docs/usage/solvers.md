@@ -116,7 +116,8 @@ perturbation is at the level of FP32 rounding: `Rodas5P(lu_precision="fp32")`
 is the default, and it halves the matrix buffer's footprint and uses the FP32 cores
 that outnumber the FP64 ones, while `"fp64"` is there for ill-conditioned
 systems. The state, right-hand side, Jacobian and error estimate stay in double
-precision throughout.
+precision throughout, unless `modax.set_precision("single")` moves the
+process to [single precision](running.md#precision).
 
 **Pros**
 

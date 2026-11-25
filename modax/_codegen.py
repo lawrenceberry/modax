@@ -16,6 +16,8 @@ from typing import Mapping, Sequence
 from numba_cuda_mlir import cuda
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
+from modax import _precision
+
 
 def compile_device_source(
     name: str,
@@ -42,7 +44,7 @@ def compile_device_source(
     )
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
     scope: dict[str, object] = {}
-    exec(compile(source, filename, "exec"), dict(namespace or {}), scope)  # noqa: S102
+    exec(compile(source, filename, "exec"), _precision.namespace(namespace), scope)  # noqa: S102
     generated = scope[name]
     generated._generated_source = source  # ty: ignore[unresolved-attribute]
     return cuda.jit(device=True, inline=inline)(generated)

@@ -5,7 +5,8 @@ a {py:class}`~modax.Block` or a {py:class}`~modax.Hierarchy` of blocks. The
 method is one object, `method=`: {py:class}`~modax.Tsit5`,
 {py:class}`~modax.Rodas5P` (the default) or {py:class}`~modax.Auto`, which
 switches between them, each carrying its own options (see {doc}`methods`). Every other argument describes the problem or the launch.
-Importing `modax` enables JAX float64.
+Importing `modax` enables JAX float64, and the solvers compute in
+double precision unless {py:func}`modax.set_precision` says otherwise.
 
 ```{eval-rst}
 .. autofunction:: modax.solve
@@ -33,4 +34,16 @@ them.
 
 .. autoclass:: modax.Hierarchy
    :members:
+```
+
+## Precision
+
+```{eval-rst}
+.. autofunction:: modax.set_precision
+
+.. py:data:: modax.precision
+   :type: str
+
+   The precision in force, ``"double"`` or ``"single"``. It reads the
+   setting each time, so it follows :func:`modax.set_precision`.
 ```

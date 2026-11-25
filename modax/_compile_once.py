@@ -1,4 +1,4 @@
-"""Compile each device function once, not twice, in numba-cuda-mlir.
+"""Patches that cut numba-cuda-mlir's compile time: callees compiled once, a cheaper inliner.
 
 numba-cuda-mlir (0.5.1) compiles a device function called from another twice.
 Typing the caller compiles the callee with no ABI name
@@ -77,3 +77,84 @@ def install() -> None:
 
     dispatcher_cls.get_call_template = get_call_template
     _INSTALLED.append(True)
+
+
+_INLINER: list[bool] = []
+
+
+def install_inliner() -> None:
+    """Make numba's IR inliner do each callee's work once, once per process.
+
+    numba-cuda-mlir inlines every device function into its callers at the
+    numba IR level (``inline="always"`` is its default). numba's inliner runs
+    the untyped passes on the callee at every call site, the callee's own
+    inlining included, so a function called from sixteen places is built
+    sixteen times and each build repeats those of the functions it calls. It
+    then deep-copies the callee's blocks twice, one block at a time, and every
+    block's copy copies the callee's scope again. For an Einstein-Boltzmann
+    kernel this is most of a cold build.
+
+    The patch keeps a function's inlinable IR after the first build (the
+    inliner copies it before it changes anything), copies a callee's blocks
+    with one memo so its scope is copied once, and skips the second copy,
+    which no caller reads. Set ``MODAX_SLOW_INLINER=1`` to leave numba
+    untouched.
+    """
+    if _INLINER or os.environ.get("MODAX_SLOW_INLINER"):
+        return
+    import copy as real_copy
+    import threading
+    import weakref
+
+    from numba_cuda_mlir.numba_cuda.core import inline_closurecall
+
+    worker = inline_closurecall.InlineWorker
+    if not all(hasattr(worker, name) for name in ("run_untyped_passes", "inline_ir")):
+        return  # a numba-cuda-mlir this was not written against: leave it alone
+    if getattr(inline_closurecall, "copy", None) is not real_copy:
+        return
+
+    built: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    run_untyped_passes = worker.run_untyped_passes
+    inline_ir = worker.inline_ir
+    state = threading.local()
+
+    def cached_untyped_passes(self, func, enable_ssa=False):
+        per_function = built.setdefault(func, {})
+        if enable_ssa not in per_function:
+            per_function[enable_ssa] = run_untyped_passes(self, func, enable_ssa)
+        # numba's own run sets this on the caller's flags: keep doing so
+        self.flags.enable_ssa = enable_ssa
+        return per_function[enable_ssa]
+
+    class Copy:
+        """The ``copy`` module as the inliner sees it, with ``deepcopy`` steered by ``state``."""
+
+        def __getattr__(self, name):
+            return getattr(real_copy, name)
+
+        def deepcopy(self, x, memo=None):
+            left = getattr(state, "left", None)
+            if left is None:
+                return real_copy.deepcopy(x, memo)
+            if left > 0:  # a block of the first copy: one memo for all of them
+                state.left = left - 1
+                return real_copy.deepcopy(x, state.memo)
+            return x  # the second copy, which is returned and never read
+
+    def single_copy_inline_ir(
+        self, caller_ir, block, i, callee_ir, callee_freevars, arg_typs=None
+    ):
+        before = getattr(state, "left", None), getattr(state, "memo", None)
+        state.left, state.memo = len(callee_ir.blocks), {}
+        try:
+            return inline_ir(
+                self, caller_ir, block, i, callee_ir, callee_freevars, arg_typs=arg_typs
+            )
+        finally:
+            state.left, state.memo = before
+
+    worker.run_untyped_passes = cached_untyped_passes
+    worker.inline_ir = single_copy_inline_ir
+    inline_closurecall.copy = Copy()  # ty: ignore[invalid-assignment]
+    _INLINER.append(True)

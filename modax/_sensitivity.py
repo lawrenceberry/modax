@@ -70,6 +70,7 @@ from numba_cuda_mlir.descriptor import MLIRDispatcher
 from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 from numba_enzyme import jvp
 
+from modax import _precision
 from modax._jax_numba_custom_call import compile_target
 from modax._numba_common import OdeFn, SolverStats, as_cuda_device
 from modax._params import combine_params
@@ -158,10 +159,10 @@ def own_params(n_params: int, spec: SensitivitySpec | None) -> int:
 @functools.cache
 def _quantity_signature(n_outputs: int, n_vars: int, n_params: int) -> Signature:
     """The specialisation :func:`quantity_hook` differentiates its quantities in."""
-    return types.UniTuple(types.float64, n_outputs)(
-        types.UniTuple(types.float64, n_vars),
-        types.float64,
-        types.UniTuple(types.float64, n_params),
+    return types.UniTuple(_precision.REAL_T, n_outputs)(
+        types.UniTuple(_precision.REAL_T, n_vars),
+        _precision.REAL_T,
+        types.UniTuple(_precision.REAL_T, n_params),
     )
 
 
@@ -177,9 +178,9 @@ def quantity_count(quantities: Callable[..., Any], n_vars: int, n_params: int) -
         TypeError: If the function does not return a tuple of numbers.
     """
     args = (
-        types.UniTuple(types.float64, n_vars),
-        types.float64,
-        types.UniTuple(types.float64, n_params),
+        types.UniTuple(_precision.REAL_T, n_vars),
+        _precision.REAL_T,
+        types.UniTuple(_precision.REAL_T, n_params),
     )
     returned = as_cuda_device(quantities).compile_device(args).signature.return_type
     if not (
@@ -244,14 +245,14 @@ def make_quantity_second_tangent(
 
 
 @functools.cache
-def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.float64]:
+def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.floating]:
     """Read-only zeros, every zero direction a window into it.
 
     The zero state, time and parameter seeds of the sweeps that need one. A
     per-thread buffer could not promote to registers.
     """
     length = max(spec.n_vars, spec.n_params)
-    return np.zeros(length, dtype=np.float64)
+    return np.zeros(length, dtype=_precision.REAL_NP)
 
 
 @functools.cache
@@ -276,7 +277,7 @@ def make_augmented_local_writer(ode_fn: OdeFn, spec: SensitivitySpec) -> MLIRDis
         for j in range(n_vars):
             out[j] = values[j]
 
-        tangent = cuda.local.array(n_vars, types.float64)
+        tangent = cuda.local.array(n_vars, _precision.REAL_T)
         for k in range(n_dirs):
             base = n_vars + k * n_vars
             start = n_params * (1 + k)
@@ -370,7 +371,7 @@ def quantity_hook(
         for j in range(n_outputs):
             acc[base + j] = values[j]
 
-        tangent = cuda.local.array(n_outputs, types.float64)
+        tangent = cuda.local.array(n_outputs, _precision.REAL_T)
         for k in range(n_sens):
             column = n_vars + k * n_vars
             start = n_params * (1 + k)
@@ -420,8 +421,8 @@ def augmented_y0(y0_arr: jax.Array, spec: SensitivitySpec) -> jax.Array:
 
 
 def augmented_error_weights(
-    weights_arr: npt.NDArray[np.float64], spec: SensitivitySpec
-) -> npt.NDArray[np.float64]:
+    weights_arr: npt.NDArray[np.floating], spec: SensitivitySpec
+) -> npt.NDArray[np.floating]:
     """``(n, n_vars)`` error weights -> ``(n, n_aug)``.
 
     A zero weight drops a component from the error norm, so
@@ -435,7 +436,10 @@ def augmented_error_weights(
     return np.concatenate(
         [
             weights_arr,
-            tail((weights_arr.shape[0], spec.n_aug - spec.n_vars), dtype=np.float64),
+            tail(
+                (weights_arr.shape[0], spec.n_aug - spec.n_vars),
+                dtype=_precision.REAL_NP,
+            ),
         ],
         axis=1,
     )
@@ -534,11 +538,14 @@ def _transposable_tangent(
         [jnp.broadcast_to(d, (n, jnp.shape(d)[-1])) for d in moving], axis=-1
     )
     # jac is (n_columns, N, n_save, 1, n_vars), one direction per launch row
-    tangent = jnp.einsum("cnsv,nc->nsv", jac[:, :, :, 0], dtheta)
+    # in the outputs' own precision: the inputs' tangents may be wider (single precision)
+    tangent = jnp.einsum("cnsv,nc->nsv", jac[:, :, :, 0], dtheta).astype(out[0].dtype)
     dq_out = (
         None
         if jac_q is None
-        else jnp.einsum("cnso,nc->nso", jac_q[:, :, :, 0], dtheta)[:, :, None]
+        else jnp.einsum("cnso,nc->nso", jac_q[:, :, :, 0], dtheta)[:, :, None].astype(
+            jac_q.dtype
+        )
     )
     d_stats = jax.tree_util.tree_map(_zero_tangent, out[2])
     return out, (tangent, dq_out, d_stats)
@@ -606,7 +613,7 @@ def make_sensitivity_solver(
         if not (wrt_y0 or live):
             out = primal_solver(y0, t_span, params)
             return out, jax.tree_util.tree_map(_zero_tangent, out)
-        y0_arr = jnp.asarray(y0, dtype=jnp.float64)
+        y0_arr = jnp.asarray(y0, dtype=_precision.jnp_real())
         n_columns = (n_vars if wrt_y0 else 0) + sum(widths[i] for i in live)
         moving = ([dy0] if wrt_y0 else []) + [dleaves[i] for i in live]
         if _reverse_mode(moving):

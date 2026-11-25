@@ -70,7 +70,9 @@ sixty-fourth on a gaming-oriented RTX 4090. That motivates asking how much
 double-precision arithmetic a solver strictly needs for correctness, and
 whether any step of the algorithm can run in single precision without
 compromising the solution. Single-precision data also takes half the space in
-the fastest caches, which lets more warps be resident on each SM.
+the fastest caches, which lets more warps be resident on each SM. modax therefore implements factorisations and linear solves in single precision by
+default within a double-precision ODE solve, and `modax.set_precision("single")`
+will run the entire integration in single precision.
 
 ### Kernel launch overhead
 

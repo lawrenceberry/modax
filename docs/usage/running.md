@@ -30,7 +30,7 @@ y = modax.solve(
 # y has shape (N, n_save, n_vars)
 ```
 
-Importing `modax` enables JAX float64. All arguments and their defaults are documented in the [API reference](../api/solve.md).
+Importing `modax` enables JAX float64, and the solvers compute in double precision unless you [ask for single](#precision). All arguments and their defaults are documented in the [API reference](../api/solve.md).
 
 ## Initial state, integration timespan and parameters
 
@@ -59,6 +59,28 @@ final, q = modax.solve(ode_fn, y0, t_span, params,
 ```
 
 The quantities differentiate as normal: `jax.jacfwd` of a loss of `q` integrates the sensitivities and stores each quantity's tangents in the kernel.
+
+## Precision
+
+The kernels compute in double precision by default. `modax.set_precision`
+switches the process to single precision:
+
+```python
+import modax
+
+modax.set_precision("single")    # before the first solve
+modax.precision                  # "single"
+```
+
+In single precision `y0`, `params`, the save times and every output are stored as
+32 bit floats, and the kernel compiler types everything as float32. Single precision halves
+memory throughput, and often compute throughput too since consumer GPUs usually have many more FP32 than FP64
+cores (see [Design](../design.md#floating-point-precision)). 32 bit floating point numbers carry
+about seven digits, so make sure to keep `rtol` well above $10^{-7}$.
+
+To use it, call `set_precision` before `solve`. Any change after the first solve will raise a `RuntimeError`. `Rodas5P(lu_precision=...)` is a separate, smaller
+choice that sets the precision of the method's factorisation and triangular solves
+within a double-precision solve.
 
 ## Writing ODE function callbacks
 

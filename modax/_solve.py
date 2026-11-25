@@ -22,13 +22,13 @@ from modax._jax_common import (
 from modax._jax_numba_custom_call import CudaLaunch, make_launch
 from modax._methods import Auto, Method, Rodas5P, Tsit5
 from modax._numba_common import (
-    SOLVER_ARGTYPES,
     HookedOutput,
     OdeFn,
     SaveHook,
     SolveOutput,
     SolverStats,
     SolveSettings,
+    solver_argtypes,
 )
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
 from modax._params import Params, param_leaves, param_width
@@ -386,7 +386,7 @@ def _make_jax_launch(
     else:
         kernel, tpb = _rodas5P.make_kernel(system, n_vars, n_params, options)
     return make_launch(
-        kernel, SOLVER_ARGTYPES, grid=(n + tpb - 1) // tpb, block=(tpb, 1, 1)
+        kernel, solver_argtypes(), grid=(n + tpb - 1) // tpb, block=(tpb, 1, 1)
     )
 
 
