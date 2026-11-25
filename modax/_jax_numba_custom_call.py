@@ -24,6 +24,8 @@ from jax.typing import ArrayLike
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 from numba_cuda_mlir.numba_cuda.types import Type
 
+from modax import _precision
+
 _CAPSULE_NAME = b"xla._CUSTOM_CALL_TARGET"
 _TARGET_NAME = "modax_numba_cuda_abi_launch"
 _CUSTOM_CALL_API_VERSION = 4
@@ -31,6 +33,9 @@ _CUSTOM_CALL_API_VERSION = 4
 ABI_ARRAY = 0
 ABI_HELD = 3  # an input the kernel does not take: held so that its buffer outlives a side launch
 ABI_SCALAR_F64 = 1
+ABI_SCALAR_F32 = (
+    4  # a real scalar of a single precision kernel, from the same list of values
+)
 ABI_SCALAR_I32 = 2
 
 
@@ -196,13 +201,18 @@ static ffi::Error LaunchNumbaCudaAbi(
 
   for (size_t i = 0; i < arg_kinds.size(); ++i) {
     const int64_t kind = arg_kinds[i];
-    if (kind == 1) {
+    if (kind == 1 || kind == 4) {
       if (f64_idx >= scalar_f64_values.size()) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "not enough f64 scalar values");
+                          "not enough real scalar values");
       }
-      storage[i].f32 = static_cast<float>(scalar_f64_values[f64_idx++]);
-      params.push_back(&storage[i].f32);
+      if (kind == 1) {
+        storage[i].f64 = scalar_f64_values[f64_idx++];
+        params.push_back(&storage[i].f64);
+      } else {
+        storage[i].f32 = static_cast<float>(scalar_f64_values[f64_idx++]);
+        params.push_back(&storage[i].f32);
+      }
     } else if (kind == 2) {
       if (i32_idx >= scalar_i32_values.size()) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
@@ -412,6 +422,7 @@ def compile_kernel(kernel: MLIRDispatcher, argtypes: Sequence[Type]) -> int:
             function.
     """
 
+    _precision.mark_built()
     cres = target_kernel(kernel).compile(tuple(argtypes)).cres
     cubin = cres.metadata["cubin"]
     func_name = cres.metadata["func_name"]

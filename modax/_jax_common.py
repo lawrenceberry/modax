@@ -11,16 +11,12 @@ import jax.numpy as jnp
 from jax.custom_batching import custom_vmap
 from jax.typing import ArrayLike
 
-from modax._jax_numba_custom_call import (
-    ABI_ARRAY,
-    ABI_HELD,
-    CudaLaunch,
-    ffi_abi_call,
-)
+from modax import _precision
+from modax._jax_numba_custom_call import CudaLaunch, ffi_abi_call
 from modax._numba_common import (
-    SOLVER_INPUT_KINDS,
     SolveSettings,
     build_error_weights,
+    solver_input_kinds,
 )
 from modax._params import Params, as_param_row
 from modax._sensitivity import (
@@ -47,8 +43,8 @@ def normalize_y0_params(
         ValueError: If either input is not 1-D or 2-D, or both are 2-D with
             different leading axes.
     """
-    y0_arr = jnp.asarray(y0, dtype=jnp.float32)
-    params_arr = jnp.asarray(params, dtype=jnp.float32)
+    y0_arr = jnp.asarray(y0, dtype=_precision.jnp_real())
+    params_arr = jnp.asarray(params, dtype=_precision.jnp_real())
 
     if y0_arr.ndim not in (1, 2) or params_arr.ndim not in (1, 2):
         raise ValueError(
@@ -93,14 +89,6 @@ class EnsembleInputs:
     n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
-    # With a shared block: the trailing parameter columns that are not parameters (a
-    # trajectory's group), the table of the block's nodes that another launch is writing, that
-    # launch's count of nodes per group, and the buffers it still reads and writes, which this
-    # launch holds so that nothing else is given them meanwhile.
-    table_columns: int = 0
-    table: jax.Array | None = None
-    table_counts: jax.Array | None = None
-    held: tuple[jax.Array, ...] = ()
 
     @property
     def n(self) -> int:
@@ -108,24 +96,14 @@ class EnsembleInputs:
 
     @property
     def n_params(self) -> int:
-        return self.params.shape[1] - self.table_columns
+        return self.params.shape[1]
 
     @property
     def n_save(self) -> int:
         return self.times.shape[0] // self.time_rows
 
     @property
-    def arrays(self) -> tuple[jax.Array, ...]:
-        if self.table is not None and self.table_counts is not None:
-            return (
-                self.y0,
-                self.times,
-                self.params,
-                self.weights,
-                self.table,
-                self.table_counts,
-                *self.held,
-            )
+    def arrays(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         return self.y0, self.times, self.params, self.weights
 
 
@@ -146,7 +124,7 @@ def prepare_inputs(
     """
     params = as_param_row(params)
     y0_arr, params_arr, n, n_vars = normalize_y0_params(y0, params)
-    times = jnp.asarray(t_span, dtype=jnp.float32)
+    times = jnp.asarray(t_span, dtype=_precision.jnp_real())
     if times.ndim not in (1, 2):
         raise ValueError(
             f"t_span must be (n_save,) or (N, n_save), got shape {times.shape}"
@@ -206,24 +184,18 @@ def ensemble_ffi_call(
     n = inputs.n
     int_spec = jax.ShapeDtypeStruct((n,), jnp.int32)
     output_specs = (
-        jax.ShapeDtypeStruct((n, n_save_hist, inputs.n_system), jnp.float32),
+        jax.ShapeDtypeStruct((n, n_save_hist, inputs.n_system), _precision.jnp_real()),
         int_spec,
         int_spec,
         int_spec,
-        jax.ShapeDtypeStruct((n, hook_size), jnp.float32),
+        jax.ShapeDtypeStruct((n, hook_size), _precision.jnp_real()),
     )
     return ffi_abi_call(
         launch,
         inputs.arrays,
         output_specs,
-        # the table and its counts are arrays the kernel takes, the held buffers are not
-        input_kinds=SOLVER_INPUT_KINDS
-        + (
-            (ABI_ARRAY, ABI_ARRAY) + (ABI_HELD,) * len(inputs.held)
-            if inputs.table is not None
-            else ()
-        ),
-        scalar_f64_values=(float(settings.dt0), settings.rtol, settings.atol),
+        input_kinds=solver_input_kinds(),
+        scalar_f64_values=(settings.dt0, settings.rtol, settings.atol),
         scalar_i32_values=(settings.max_steps, inputs.time_rows),
     )
 
@@ -395,11 +367,11 @@ def make_directional_solver(
         @custom_vmap
         def _solve(y0, t_span, params, dy0, dparams):
             return impl(
-                jnp.asarray(y0, dtype=jnp.float32),
+                jnp.asarray(y0, dtype=_precision.jnp_real()),
                 jnp.asarray(t_span),
-                jnp.asarray(params, dtype=jnp.float32),
-                jnp.asarray(dy0, dtype=jnp.float32),
-                jnp.asarray(dparams, dtype=jnp.float32),
+                jnp.asarray(params, dtype=_precision.jnp_real()),
+                jnp.asarray(dy0, dtype=_precision.jnp_real()),
+                jnp.asarray(dparams, dtype=_precision.jnp_real()),
             )
 
         @_solve.def_vmap
