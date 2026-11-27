@@ -177,33 +177,21 @@ def _make_literal_seed_jacobian(
     n_colours: int,
     store_table: npt.NDArray[np.int32] | None,
     namespace: dict[str, object],
-    inline: str = "always",
-    batch: int | None = None,
-    coupling: int = 0,
+    inline: str,
 ) -> MLIRDispatcher:
     """Generate the Jacobian writer with every colour's seed row spelled out.
 
     ``store_table`` maps ``(row, colour)`` to a slot, with ``-1`` for none. With
     ``None`` the layout is the plain colour grid, entry ``(row, g)`` at
     ``row * n_colours + g``. The time sweep (``df/dt`` into ``dT``) is one more
-    direction of the same calls. With ``batch`` the directions go in equal
-    batches of at most that many, padded with zero directions, so Enzyme lowers
-    the primal for one arity only.
-
-    ``coupling`` adds that many directions seeded at run time. The writer then
-    also takes ``p_seed``, a ``(coupling, n_params)`` array of parameter seeds,
-    and ``coup``, a ``(coupling, n_vars)`` array that receives
-    ``df/dp . p_seed[k]`` for each. The split kernel uses this to seed an
-    upstream block's error through its Hermite values and read off the error
-    rate it hands down.
+    direction of the same calls. The directions go in the fewest batches of at
+    most :data:`SEED_BATCH`, equal in size and padded with zero directions, so
+    Enzyme lowers the primal for one arity only.
     """
     zero_row = n_colours
-    n_directions = n_colours + 1 + coupling
-    if batch is None:
-        batch = SEED_BATCH
-    else:
-        n_batches = -(-n_directions // min(int(batch), SEED_BATCH))
-        batch = -(-n_directions // n_batches)
+    n_directions = n_colours + 1
+    n_batches = -(-n_directions // SEED_BATCH)
+    batch = -(-n_directions // n_batches)
 
     def slots_for(g: int) -> Iterator[tuple[int, int]]:
         for row in range(n_vars):
@@ -215,24 +203,20 @@ def _make_literal_seed_jacobian(
                     yield row, slot
 
     # (state seed row, time seed, parameter seed): the colours, the time
-    # direction, the coupling directions, then zero directions to fill the
-    # last batch (their results are not read)
+    # direction, then zero directions to fill the last batch (their results
+    # are not read)
     zero_p = f"seed[{zero_row}, 0:{n_params}]"
     directions = [(g, "0.0", zero_p) for g in range(n_colours)] + [
         (zero_row, "1.0", zero_p)
     ]
-    directions += [(zero_row, "0.0", f"p_seed[{k}]") for k in range(coupling)]
     directions += [(zero_row, "0.0", zero_p)] * (-len(directions) % batch)
 
     def stores(
         direction: tuple[int, str, str], value_of: Callable[[int], str]
     ) -> list[str]:
-        g, dt_seed, p_seed = direction
+        g, dt_seed, _ = direction
         if dt_seed == "1.0":
             return [f"    dT[{row}] = {value_of(row)}" for row in range(n_vars)]
-        if p_seed.startswith("p_seed"):
-            k = p_seed[len("p_seed[") : -1]
-            return [f"    coup[{k}, {row}] = {value_of(row)}" for row in range(n_vars)]
         if g == zero_row:
             return []  # padding
         return [
@@ -240,8 +224,7 @@ def _make_literal_seed_jacobian(
         ]
 
     lines = [
-        "def write_negated_jacobian(y_local, t, p_row, lu, dT"
-        + (", p_seed, coup):" if coupling else "):"),
+        "def write_negated_jacobian(y_local, t, p_row, lu, dT):",
         "    seed = cuda.const.array_like(colour_seeds)",
         f"    column = cuda.local.array({n_vars}, float64)",
         "    clear_matrix(lu)",

@@ -42,6 +42,7 @@ from modax import (
     _cuda_extras,  # noqa: F401  (cuda.threadfence)
     _precision,
 )
+from modax import _rodas5P as R
 from modax import _tsit5 as T
 from modax._codegen import compile_device_source, exec_source
 from modax._kernel_cache import enable_content_cache
@@ -73,7 +74,6 @@ class System:
         rhs: ``rhs(y, t, p) -> tuple`` of the ``n`` rates, or
             ``rhs(y, t, p, u)`` with inputs, ``u`` the tuple of their values.
         n: The number of states.
-        n_inputs: How many inputs the callbacks read, 0 without a table.
         sparsity: The Jacobian's pattern, dense when ``None``.
         hook: ``hook(y, t, p[, u]) -> tuple`` of ``n_hook`` quantities to
             keep at every save.
@@ -82,26 +82,24 @@ class System:
             the kernel publishes at its start and after every accepted step,
             with their slopes, for another system to read as its inputs.
         n_outputs: The length of the tuple ``outputs`` returns.
-        upstreams: How many of the inputs each upstream supplies, when they
-            come from several. ``u`` holds the first upstream's, then the
+        upstreams: How many inputs each upstream supplies, empty for a system
+            that reads none. ``u`` holds the first upstream's, then the
             next's, each read from that upstream's rows of the table.
     """
 
     rhs: Callable[..., tuple[float, ...]]
     n: int
-    n_inputs: int = 0
     sparsity: Pattern | None = None
     hook: Callable[..., tuple[float, ...]] | None = None
     n_hook: int = 0
     outputs: Callable[..., tuple[float, ...]] | None = None
     n_outputs: int = 0
     upstreams: tuple[int, ...] = ()
-    name: str = "the system"
 
     @property
-    def input_widths(self) -> tuple[int, ...]:
-        """How many inputs each upstream supplies, in the order ``u`` holds them."""
-        return self.upstreams or ((self.n_inputs,) if self.n_inputs else ())
+    def n_inputs(self) -> int:
+        """How many inputs the callbacks read, 0 without an upstream."""
+        return sum(self.upstreams)
 
 
 # --- the plan: layout and bookkeeping ---------------------------------------------------
@@ -177,15 +175,13 @@ class _Method:
     def explicit(self) -> bool:
         return self.kind in ("tsit5", "auto")
 
-    @property
-    def switch(self) -> Auto:
-        """The ``Auto`` options of a switching solve."""
-        assert self.auto is not None, "only an Auto solve switches"
-        return self.auto
-
 
 def resolve_method(plan: _Plan, options) -> _Method:
-    """The solve's method with its options: which steps the system takes."""
+    """The solve's method with its options: which steps the system takes.
+
+    An option one method of an ``Auto`` leaves ``None`` takes the other's,
+    and failing that the default.
+    """
     method = options.method
     rodas, tsit = method_parts(method)
     kind = (
@@ -199,11 +195,11 @@ def resolve_method(plan: _Plan, options) -> _Method:
         )
     return _Method(
         kind=kind,
-        lu_fp32=options.lu_precision == "fp32",
-        rodas_gains=option_or(rodas, "gains", options.gains),
-        tsit_gains=option_or(tsit, "gains", options.gains),
+        lu_fp32=option_or(rodas, "lu_precision", "fp32") == "fp32",
+        rodas_gains=option_or(rodas, "gains", option_or(tsit, "gains", PIDGains())),
+        tsit_gains=option_or(tsit, "gains", option_or(rodas, "gains", PIDGains())),
         auto=method if isinstance(method, Auto) else None,
-        ordering=option_or(rodas, "ordering", options.ordering),
+        ordering=option_or(rodas, "ordering", "amd"),
     )
 
 
@@ -596,10 +592,8 @@ def tail_fn(m: int, n_blocks: int) -> MLIRDispatcher:
 # --- the system's device functions --------------------------------------------------
 
 
-def _select(
-    name: str, fns, args: str, first: int = 0, inline: str = "always"
-) -> MLIRDispatcher:
-    """One device function ``name(s, args)`` that calls ``fns[s - first](args)``.
+def _select(name: str, fns, args: str) -> MLIRDispatcher:
+    """One device function ``name(s, args)`` that calls ``fns[s](args)``.
 
     Every coefficient of a stage function is a literal and every loop in it has
     a constant trip count, so it lowers to straight-line arithmetic. The stage
@@ -609,13 +603,9 @@ def _select(
     """
     lines = [f"def {name}(s, {args}):"]
     for i in range(len(fns)):
-        test = (
-            "else" if i == len(fns) - 1 else f"{'el' if i else ''}if s == {first + i}"
-        )
+        test = "else" if i == len(fns) - 1 else f"{'el' if i else ''}if s == {i}"
         lines += [f"    {test}:", f"        f{i}({args})"]
-    return compile_device_source(
-        name, lines, {f"f{i}": fn for i, fn in enumerate(fns)}, inline
-    )
+    return compile_device_source(name, lines, {f"f{i}": fn for i, fn in enumerate(fns)})
 
 
 def _rows(coeff_rows):
@@ -643,7 +633,7 @@ def _jacobian_inf_norm(plan: _Plan, structure) -> MLIRDispatcher:
     return compile_device_source("jacobian_inf_norm", lines, {"math": math, "np": np})
 
 
-def _explicit_functions(plan: _Plan, write, tangent) -> dict[str, Any]:
+def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
     """The device functions of the Tsit5 steps (the directions ride along as extra rows).
 
     ``k`` is ``(7, n)``. Row 0 holds ``f(t, y)`` on entry (first same as last:
@@ -792,7 +782,7 @@ def _explicit_functions(plan: _Plan, write, tangent) -> dict[str, Any]:
     }
 
 
-def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
+def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     """The device functions of the system's steps, by the names the kernel calls them."""
     n, size, ns = plan.n, plan.size, plan.ns
     P_LOCAL = plan.p_local
@@ -802,7 +792,6 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
     # None without directions; the device code calls it only in branches it
     # compiles for a system with some, which ty cannot see.
     second: Any = make_second_tangent(rhs, n, n, P_LOCAL) if ns > 0 else None
-    rhs_device = as_cuda_device(rhs)
     # -- seeds: the direction's dp plus the Hermite coefficients of the inputs' tangents
     N_DP = plan.n_dp
     dpc_t = _table(plan.dir_param_col)
@@ -839,7 +828,7 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
 
         @cuda.jit(device=True)
         def write(z, t, p_local, out, pbuf, hseed, zero):
-            values = rhs_device(z, t, p_local)
+            values = rhs(z, t, p_local)
             for j in range(n):
                 out[j] = values[j]
             tan = cuda.local.array(n, _precision.REAL_T)
@@ -878,7 +867,7 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
 
         @cuda.jit(device=True)
         def write(z, t, p_local, out, pbuf, hseed, zero):
-            values = rhs_device(z, t, p_local)
+            values = rhs(z, t, p_local)
             for j in range(n):
                 out[j] = values[j]
 
@@ -886,7 +875,7 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
         def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
             pass
 
-    explicit = _explicit_functions(plan, write, tangent) if meth.explicit else {}
+    explicit = _explicit_functions(plan, write) if meth.explicit else {}
     if meth.kind == "tsit5":
         return {
             "write": write,
@@ -903,27 +892,16 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
         structure = dense_jacobian(n)
         factorize, solve_local = R.dense_lu_solver(n)
         ipiv_size = n
-        store = None
-        lu_size = n * n
-        diagonal = tuple(r * n + r for r in range(n))
-        needs_clear = False
-
-        class _Dense:
-            def slot(self, r, c):
-                return r * n + c
-
-        slots = _Dense()
     else:
         solver = sparse_direct_solver_for(plan.pattern, meth.ordering, "never")
         structure = solver.compressed
         factorize, solve_local = solver.factorize_local, solver.solve_local
         ipiv_size = solver.ipiv_size
-        store = structure.store_slots()
-        lu_size = structure.size
-        diagonal = structure.diagonal
-        needs_clear = store is not None and lu_size > int((store >= 0).sum())
-        slots = structure
-    diag_t = np.asarray(diagonal, dtype=np.int32)
+    store = structure.store_slots()
+    lu_size = structure.size
+    # the slots no colour sweep writes: the sparse LU's fill-in, an undeclared diagonal
+    needs_clear = store is not None and lu_size > int((store >= 0).sum())
+    diag_t = np.asarray(structure.diagonal, dtype=np.int32)
 
     if needs_clear:
 
@@ -952,13 +930,11 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
             lu_dtype=lu_dtype,
         ),
         inline="never",
-        batch=structure.n_colours + 1,
-        coupling=0,
     )
 
     AUTO = meth.kind == "auto"
     if AUTO:
-        jinf = _jacobian_inf_norm(plan, slots)
+        jinf = _jacobian_inf_norm(plan, structure)
     else:
         # numba types the branch that never runs: a stub keeps the norm out of the build
 
@@ -1249,14 +1225,12 @@ def _make_run(
     are separate ifs and never an if/else, which becomes a select of memref
     descriptors that the LLVM 7 translation rejects.
     """
-    from modax import _rodas5P as R
-
     n, size, P, N_PARAMS = plan.n, plan.size, plan.p_local, plan.n_params
     MQ, NS1, HCOLS = max(1, plan.mq), max(1, plan.ns), max(1, 4 * plan.m)
     real = _precision.REAL_NP
     WRITES, WAITS = writes, waits
     READS = plan.m > 0  # the system reads inputs from a table
-    UPS = max(1, len(plan.system.input_widths))  # the upstreams it reads
+    UPS = max(1, len(plan.system.upstreams))  # the upstreams it reads
     ONE, SEVERAL = READS and UPS == 1, READS and UPS > 1
     HAS_HOOK = plan.system.hook is not None
     HISTORY = bool(options.save_history)
@@ -1811,20 +1785,18 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
 
 def _build(system: System, n_params: int, options):
     """The plan, the method and the device functions of one system's kernel."""
-    from modax import _rodas5P as R
-
     plan = plan_system(system, n_params, options.spec)
     # numba's SSA pass recurses once per basic block, and this kernel has many.
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
     meth = resolve_method(plan, options)
-    fn: dict[str, Any] = dict(_step_functions(plan, options, R, meth))
+    fn: dict[str, Any] = dict(_step_functions(plan, meth))
     fn["save_hook"] = _make_hook(plan, fn["seed"])
     fn["publish"] = _make_publisher(plan, fn["write"], fn["seed"])
     if fn["publish"] is not None:
         fn["tail"] = tail_fn(int(system.n_outputs), 1 + plan.ns)
     if plan.m:
-        if len(plan.system.input_widths) > 1:
-            fn["pieces_eval"] = table_eval_fn(plan.system.input_widths, plan.ns)
+        if len(plan.system.upstreams) > 1:
+            fn["pieces_eval"] = table_eval_fn(plan.system.upstreams, plan.ns)
         else:
             fn["table_eval"] = one_table_eval_fn(plan.m, plan.ns)
         fn["hermite"] = _hermite_writer(plan)

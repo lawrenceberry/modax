@@ -871,20 +871,11 @@ def solve_blocks(
             None if block.sparsity is None else normalize_sparsity(block.sparsity, n)
         )
         system = _system(
-            block.rhs,
-            n,
-            n_inputs,
-            pattern,
-            block.save_hook,
-            n_hook,
-            outputs,
-            m,
-            widths_in if len(widths_in) > 1 else (),
+            block.rhs, n, pattern, block.save_hook, n_hook, outputs, m, widths_in
         )
         options = KernelOptions(
             method=method,
             trajectories_per_block=tpb,
-            sparsity=None if isinstance(method, Tsit5) else pattern,
             max_registers=max_registers,
             save_history=bool(block.save_history),
             cache=bool(cache),

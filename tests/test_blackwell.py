@@ -148,7 +148,7 @@ def test_rodas5p_links_for_blackwell(pretend_blackwell, with_sensitivities):
 
     spec = _sensitivity.SensitivitySpec(2, 2, n_dirs=1) if with_sensitivities else None
     # With a quantity hook, whose tangent is a third Enzyme derivative to link.
-    system = System(decay, 2, 0, None, lambda y, t, p: (y[0] + y[1],), 1)
+    system = System(decay, 2, hook=lambda y, t, p: (y[0] + y[1],), n_hook=1)
     row = 2 if spec is None else spec.row_width  # the parameters, then dp
     kernel, _ = make_generated_kernel(system, row, KernelOptions(spec=spec))
     cres = bridge.target_kernel(kernel).compile(solver_argtypes()).cres
@@ -166,7 +166,7 @@ def test_tsit5_sensitivities_link_for_blackwell(pretend_blackwell):
     from modax._options import KernelOptions
 
     spec = _sensitivity.SensitivitySpec(2, 2, n_dirs=2)
-    system = System(decay, 2, 0, None, None, 0)
+    system = System(decay, 2)
     options = KernelOptions(method=Tsit5(), spec=spec)
     kernel, _ = make_generated_kernel(system, spec.row_width, options)
     cres = bridge.target_kernel(kernel).compile(solver_argtypes()).cres

@@ -226,14 +226,7 @@ def solve(
     # Normalised here because the kernel builders cache on it, and a pattern
     # has to arrive as the same hashable value twice.
     pattern = None if sparsity is None else normalize_sparsity(sparsity, n_vars)
-    system = _system(
-        ode_fn,
-        n_vars,
-        0,
-        pattern,
-        save_hook,
-        n_hook,
-    )
+    system = _system(ode_fn, n_vars, pattern, save_hook, n_hook)
     options = KernelOptions(
         method=method,
         trajectories_per_block=(
@@ -241,7 +234,6 @@ def solve(
             if trajectories_per_block is None
             else int(trajectories_per_block)
         ),
-        sparsity=None if isinstance(method, Tsit5) else pattern,
         max_registers=max_registers,
         save_history=bool(save_history),
         cache=bool(cache),
@@ -370,7 +362,6 @@ def _flat(a: jax.Array, batch: tuple[int, ...]) -> jax.Array:
 def _system(
     rhs: OdeFn,
     n: int,
-    n_inputs: int,
     pattern: Pattern | None,
     hook: SaveHook | None,
     n_hook: int,
@@ -383,9 +374,7 @@ def _system(
     The kernel builder caches on the system, so a fresh one would mean a
     fresh compile on every solve.
     """
-    return System(
-        rhs, n, n_inputs, pattern, hook, n_hook, outputs, n_outputs, upstreams
-    )
+    return System(rhs, n, pattern, hook, n_hook, outputs, n_outputs, upstreams)
 
 
 def _run(
