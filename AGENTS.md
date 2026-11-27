@@ -748,7 +748,15 @@ stiff sensitivity system; this is what to know before touching the code.
   side over few states, such as DISCO-EB's recombination block, whose
   unrolled step stalled on instruction fetches (no_instruction half its
   stall cycles). A full loop with the tableau in constant arrays doubled the
-  dynamic instructions. A reader's generated wrappers that return more than one value,
+  dynamic instructions. `Rodas5P(fuse_stages=True)` (`run_fused`) generates
+  each unrolled stage as one function that takes the right-hand side's tuple
+  straight into its rows of `k`, every index a literal, with no `work`
+  buffer between. Its effect rests on ptxas's register allocation for the
+  whole kernel: DISCO-EB's spectra kernel lost a kilobyte of stack and ran a
+  fifth faster, its 42-state P(k) kernel gained half a kilobyte and ran a
+  fifth slower. Without sensitivities a stage is solved in its own row of
+  `k` either way (`IN_PLACE`), and the Jacobian writer clears only the
+  LU's fill-in. A reader's generated wrappers that return more than one value,
   the sparse LU, the Jacobian writer and the waits stay out of line
   (`inline="never"`), since numba's untyped inlining copies a callee at
   every call site.

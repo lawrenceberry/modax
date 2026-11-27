@@ -174,6 +174,7 @@ class _Method:
     auto: Auto | None = None
     ordering: Ordering = "amd"  # the sparse LU's fill-reducing permutation
     stage_loop: bool = False  # the Rodas5P stages in a loop, not unrolled
+    fuse_stages: bool = False  # each stage's right-hand side straight into its rows
 
     @property
     def implicit(self) -> bool:
@@ -209,6 +210,7 @@ def resolve_method(plan: _Plan, options) -> _Method:
         auto=method if isinstance(method, Auto) else None,
         ordering=option_or(rodas, "ordering", "amd"),
         stage_loop=bool(option_or(rodas, "stage_loop", False)),
+        fuse_stages=bool(option_or(rodas, "fuse_stages", False)),
     )
 
 
@@ -1159,12 +1161,59 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         },
     )
 
+    # Or fused (``Rodas5P(fuse_stages=True)``): each stage's right-hand side goes
+    # straight into its rows of k, every index a literal, with no buffer between.
+    FUSED = meth.fuse_stages and ns == 0
+    fused_stages = []
+    for s in range(8 if FUSED else 0):
+        body = [
+            "def fused(u, t, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv):",
+            "    v = rhs(u, t, p_local)",
+        ]
+        for j in range(n):
+            value = f"v[{j}]"
+            if d_row[s] != 0.0:
+                value += f" + dt_use * {float(d_row[s])!r} * dT[{j}]"
+            if s > 0:
+                acc = " + ".join(
+                    f"{c!r} * k_stages[{r}, {j}]" for r, c in enumerate(c_rows[s])
+                )
+                value += f" + ({acc}) * inv_dt"
+            body.append(f"    k_stages[{s}, {j}] = lu_dtype({value})")
+        body.append(f"    solve_local(lu, ipiv, k_stages[{s}])")
+        fused_stages.append(
+            compile_device_source(
+                "fused",
+                body,
+                {"rhs": rhs, "lu_dtype": lu_dtype, "solve_local": solve_local},
+            )
+        )
+    stage_t = (0.0,) + T_AFTER
+    lines = [f"def run_fused(u, {args}):"]
+    for s in range(len(fused_stages)):
+        lines.append(
+            f"    g{s}(u, t + {float(stage_t[s])!r} * dt_use, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv)"
+        )
+        if s < 7:
+            lines.append(f"    advance({s}, u, y, k_stages)")
+    # None without fusion; its call sits in a branch the compiler prunes
+    run_fused: Any = (
+        compile_device_source(
+            "run_fused",
+            lines,
+            {"advance": advance, **{f"g{s}": g for s, g in enumerate(fused_stages)}},
+        )
+        if FUSED
+        else None
+    )
+
     # Or in a loop (``Rodas5P(stage_loop=True)``): one call site for the right-hand
     # side, while each stage's combinations stay literal, picked by the stage number.
     # DISCO's recombination network, a right-hand side of 3500 instructions over five
     # states, stalls on instruction fetches when unrolled.
     LOOP = meth.stage_loop
-    UNROLL = not LOOP
+    UNROLL_FUSED = not LOOP and FUSED
+    UNROLL = not LOOP and not FUSED
     stage_time = np.asarray((0.0,) + T_AFTER, _precision.REAL_NP)
     one_stage = _select("one_stage", stages, args)
 
@@ -1241,6 +1290,26 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         factorize(lu, ipiv)
         if LOOP:
             loop_stages(
+                u,
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
+            )
+        if UNROLL_FUSED:
+            for j in range(size):
+                u[j] = y[j]
+            run_fused(
                 u,
                 lu,
                 ipiv,

@@ -56,6 +56,14 @@ class Rodas5P:
             recombination network, the loop keeps the step within the
             instruction cache and halves its compile time. For a large state
             with a short right-hand side the unrolled stages run faster.
+        fuse_stages: Evaluate each unrolled stage's right-hand side straight
+            into the stage's rows, every index a literal, instead of through a
+            buffer (``True``), sparing a store and a load per state and stage.
+            Whether it wins rests on how ptxas allocates the whole kernel's
+            registers: DISCO's spectra and massive-neutrino kernels ran 5 to
+            25 percent faster, its 42-state P(k) kernel at 128 cosmologies a
+            fifth slower, and the build takes longer. Without sensitivities
+            and ``stage_loop`` only.
 
     Raises:
         ValueError: If ``lu_precision`` or ``ordering`` is not one of the values
@@ -66,6 +74,7 @@ class Rodas5P:
     gains: PIDGains | None = None
     ordering: Ordering | None = None
     stage_loop: bool | None = None
+    fuse_stages: bool | None = None
 
     def __post_init__(self) -> None:
         if self.lu_precision not in (None, "fp32", "fp64"):

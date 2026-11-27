@@ -58,6 +58,19 @@ def test_rodas5P_steps_its_stages_in_a_loop_as_unrolled(reference):
     np.testing.assert_allclose(np.asarray(looped), reference, rtol=1e-12, atol=1e-14)
 
 
+def test_rodas5P_fuses_its_stages_as_unrolled(reference):
+    fused = modax.solve(
+        joint,
+        Y0,
+        T_SPAN,
+        P,
+        rtol=1e-9,
+        atol=1e-11,
+        method=Rodas5P(lu_precision="fp64", fuse_stages=True),
+    )
+    np.testing.assert_allclose(np.asarray(fused), reference, rtol=1e-12, atol=1e-14)
+
+
 def stiffening(y, t, p):
     """``y' = -lambda(t) (y - cos t) - sin t``: relaxation onto cos t at a rate growing from 1 to 1e5."""
     lam = math.exp(p[0] * t)

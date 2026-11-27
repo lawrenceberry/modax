@@ -18,6 +18,7 @@ y = modax.solve(
         gains=modax.PIDGains(0.0, 1.0, 0.0),  # PID step-controller gains
         ordering="amd",                  # the sparse LU's fill-reducing permutation
         stage_loop=False,                # looping rather than unrolling over stages is beneficial if the RHS is large and cannot fit entirely in the instruction cache
+        fuse_stages=False,               # fusing stages keeps stage vectors in registers, but increases register pressure and may reduce occupancy when solving many trajectories
     ),
     rtol=1e-8,
     atol=1e-10,
