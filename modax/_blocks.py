@@ -429,7 +429,16 @@ def _graph_launch(systems, n_params, options, ns):
     from modax._jax_numba_custom_call import make_launch
     from modax._numba_common import solver_argtypes
 
-    kernel, tpb = make_graph_kernel(systems, n_params, options)
+    # the kernel reads its block size, so every size shares one build
+    tpb = int(options[-1].trajectories_per_block)
+    kernel = make_graph_kernel(
+        systems,
+        n_params,
+        tuple(
+            replace(o, trajectories_per_block=DEFAULT_TRAJECTORIES_PER_BLOCK)
+            for o in options
+        ),
+    )
     real, i32 = _precision.REAL_T, types.int32
     argtypes: list[Any] = [real, real, real, i32, i32[::1]]
     for system in systems:
@@ -756,6 +765,25 @@ def _make_graph_fn(graph: _Graph):
 # --- the solve -------------------------------------------------------------------------------
 
 
+def _lanes(n_trajectories: int) -> int:
+    """Trajectories per CUDA block when the caller names none: 32, or 16 or 8 for a small ensemble.
+
+    A lane keeps kilobytes in local memory, so the 32 lanes of a warp overflow
+    their SM's L1 and wait on L2. An ensemble too small to give every SM a
+    full warp leaves SMs idle anyway, and its lanes run faster in more warps
+    of fewer lanes each: one cosmology's P(k) in DISCO-EB, a hundred
+    trajectories, solves 16 percent faster in warps of 8. Each lane's
+    arithmetic is its own, so the results do not change.
+    """
+    from numba_cuda_mlir import cuda
+
+    sms = cuda.get_current_device().MULTIPROCESSOR_COUNT  # ty: ignore[unresolved-attribute]
+    lanes = DEFAULT_TRAJECTORIES_PER_BLOCK
+    while lanes > 8 and n_trajectories <= sms * lanes // 2:
+        lanes //= 2
+    return lanes
+
+
 def _upstream_first(blocks: tuple[Block, ...]) -> tuple[int, ...]:
     """The blocks' indices with every block after those it reads.
 
@@ -935,6 +963,12 @@ def solve_blocks(
             )
         )
 
+    if trajectories_per_block is None:
+        lanes = _lanes(sum(node.n for node in nodes))
+        nodes = [
+            replace(node, options=replace(node.options, trajectories_per_block=lanes))
+            for node in nodes
+        ]
     graph = _Graph(
         nodes=tuple(nodes),
         widths=widths,

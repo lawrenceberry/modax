@@ -1307,8 +1307,9 @@ def _make_run(
         progress,
         grid,
     ):
-        # the lanes of this warp that hold a trajectory: every one of them votes below
-        lane_mask = cuda.ballot_sync(0xFFFFFFFF, i < y0.shape[0])  # ty: ignore[unresolved-attribute]
+        # the lanes of this warp that hold a trajectory: every one of them votes below. A
+        # block of fewer than 32 threads has fewer lanes, so the vote starts from those.
+        lane_mask = cuda.ballot_sync(cuda.activemask(), i < y0.shape[0])  # ty: ignore[unresolved-attribute]
         if i >= y0.shape[0]:
             return
         # one save grid shared by the ensemble, or one row per trajectory
@@ -1903,16 +1904,21 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     counts start from, each block's inputs (``y0``, save times, parameters,
     error weights, time rows, and a reader's rows of the table), the table
     and its counts, then each block's outputs. The last block's options
-    supply the register cap and the block size of all.
+    supply the register cap. The kernel reads its block size from the launch,
+    so one kernel serves every size.
     """
-    tpb = int(options[-1].trajectories_per_block)
     runs: dict[str, Any] = {"cuda": cuda}
     header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
     outputs = ["nodes", "count"]
     # every block's first CUDA block and first row of the table, then one branch each,
     # as separate ifs: an if/elif chain over three runs came out as bitcode libNVVM's
     # LLVM 7 reader rejects ("Inserted value type doesn't match aggregate type")
-    bounds = ["    b = cuda.blockIdx.x", "    start_0 = 0", "    row_0 = 0"]
+    bounds = [
+        "    b = cuda.blockIdx.x",
+        "    tpb = cuda.blockDim.x",
+        "    start_0 = 0",
+        "    row_0 = 0",
+    ]
     branches: list[str] = []
     for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
         plan, meth, fn = _build(system, n, opts)
@@ -1928,7 +1934,7 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         outs = [f"hist_{k}", f"acc_{k}", f"rej_{k}", f"loop_{k}", f"hook_{k}"]
         outputs += outs
         bounds += [
-            f"    start_{k + 1} = start_{k} + (y0_{k}.shape[0] + {tpb - 1}) // {tpb}",
+            f"    start_{k + 1} = start_{k} + (y0_{k}.shape[0] + tpb - 1) // tpb",
             f"    row_{k + 1} = row_{k}" + (f" + y0_{k}.shape[0]" if publishes else ""),
         ]
         table = f"nodes, rows_{k}" if reads else f"hist_{k}, acc_{k}"
@@ -1938,7 +1944,7 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         progress = "count" if reads else f"acc_{k}"
         branches += [
             f"    if b >= start_{k} and b < start_{k + 1}:",
-            f"        run_{k}((b - start_{k}) * {tpb} + cuda.threadIdx.x, y0_{k}, t_{k},",
+            f"        run_{k}((b - start_{k}) * tpb + cuda.threadIdx.x, y0_{k}, t_{k},",
             f"              p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, {table},",
             f"              {', '.join(outs)}, {written}, {progress}, "
             f"{f'g_{k}' if system.dense_nodes else f't_{k}'})",
@@ -1946,7 +1952,7 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     body = bounds + branches
     lines = [f"def kernel({', '.join(header + outputs)}):", *body]
     kernel = exec_source("kernel", lines, runs)
-    return _jit_kernel(kernel, options[-1]), tpb
+    return _jit_kernel(kernel, options[-1])
 
 
 @functools.cache
