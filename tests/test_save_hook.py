@@ -6,8 +6,8 @@ history afterwards. The number of quantities is read from the tuple the hook
 returns. The quantities are differentiable like the history, through the
 same JVP rule: a differentiated solve stores each save's values and then
 their tangent along every direction, so everything here is checked against
-``jax.jacfwd`` of the quantities over a plain solve's history. Rodas5P and
-Tsit5 each run it on their own kernel.
+``jax.jacfwd`` of the quantities over a plain solve's history, for Rodas5P
+and Tsit5.
 """
 
 import jax

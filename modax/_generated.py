@@ -1,23 +1,21 @@
 """The generated kernel: one system, stepped by Rodas5P, Tsit5 or a switch between them.
 
-:func:`make_generated_kernel` writes a kernel's source for one
-:class:`System` and compiles it. :func:`modax.solve` uses it for every Rodas5P
-and Auto solve, and for what the hand-written Tsit5 kernel
-(:mod:`modax._tsit5`) does not do:
+:func:`make_generated_kernel` builds the kernel of one :class:`System`, and
+:func:`make_graph_kernel` one kernel for a graph of them (:mod:`modax._blocks`).
+Every :func:`modax.solve` runs on one of the two.
 
 * **Auto.** The warp, not the lane, picks each step's method: Rodas5P when
   any lane about to step wants it, on a stiffness estimate.
-* **Inputs.** Functions of time that the right-hand side reads, given as a
-  table (:class:`modax.Table`): a trajectory another solve computed once for
-  many of this one's. Before a step over ``[t, t + h]`` a lane evaluates the
-  table's piecewise cubic at ``t + h``: the value and the slope of every
-  input. With the same two numbers at ``t`` it writes four Hermite
-  coefficients per input into its local parameter row, and its generated
-  right-hand side evaluates the cubic through them. The step sees each
-  input as one polynomial in ``t``, whatever the number of table nodes it
-  spans, and the Enzyme sweeps differentiate it with the rest. A save reads
-  the table's own piece, since inside a long step that polynomial is not
-  the table.
+* **Inputs.** A system that reads others takes their outputs from a table
+  of the nodes they publish at their steps. Before a step over
+  ``[t, t + h]`` a lane evaluates the table's piecewise cubic at ``t + h``:
+  the value and the slope of every input. With the same two numbers at
+  ``t`` it writes four Hermite coefficients per input into its local
+  parameter row, and its generated right-hand side evaluates the cubic
+  through them. The step sees each input as one polynomial in ``t``,
+  whatever the number of table nodes it spans, and the Enzyme sweeps
+  differentiate it with the rest. A save reads the table's own piece, since
+  inside a long step that polynomial is not the table.
 
 Forward sensitivities. The lane carries a column per direction. Each
 direction's parameter seed is its window of the parameter row plus the
@@ -638,8 +636,8 @@ def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
 
     ``k`` is ``(7, n)``. Row 0 holds ``f(t, y)`` on entry (first same as last:
     the previous step's row 6, or the node's rate), rows 1..6 the stages, and
-    row 6 the rate at the candidate ``u``. As in Rodas5P, the step is one loop
-    over the stages that calls the right-hand side in one place.
+    row 6 the rate at the candidate ``u``. As in Rodas5P, the stages are
+    unrolled into the step (``tstep``).
     """
     n, size = plan.n, plan.size
     rows = _rows(
@@ -1750,9 +1748,6 @@ def _make_run(
             if not WRITES:
                 node_count[i] = nc + 1
 
-    # The table and each trajectory's row of it come before the outputs when the system reads
-    # inputs, and the nodes and their count after them when it publishes outputs. A system
-    # without either hands ``run`` arrays of the same types, which it never touches.
     return run
 
 

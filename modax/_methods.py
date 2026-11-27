@@ -1,8 +1,8 @@
 """The method objects :func:`modax.solve` takes.
 
 A method is a small frozen dataclass holding one solver's numerical options:
-the LU's precision and fill-reducing ordering, the controller's gains, and
-Tsit5's memory backend. Options that belong to the problem or the launch
+the LU's precision and fill-reducing ordering and the controller's gains.
+Options that belong to the problem or the launch
 (tolerances, error weights, the sparsity pattern, the save hook,
 sensitivities) are arguments of :func:`modax.solve`. A method is hashable, so
 it forms part of the kernel's identity.
@@ -30,7 +30,6 @@ LUPrecision: TypeAlias = Literal["fp32", "fp64"]
 """The precision of the per-step LU factorisation and triangular solves."""
 Ordering: TypeAlias = Literal["amd", "natural"]
 """The sparse LU's fill-reducing permutation: AMD, or the pattern's own order."""
-"""Where the Tsit5 kernel keeps the state and its stage vectors."""
 
 
 @dataclass(frozen=True)

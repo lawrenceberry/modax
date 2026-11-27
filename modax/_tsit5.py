@@ -1,4 +1,4 @@
-"""The Tsit5 kernel: one thread per trajectory, stage vectors in shared or local memory."""
+"""Tsit5's tableau and step-size bounds. The continuous extension is in :mod:`modax._generated`."""
 
 from __future__ import annotations
 
@@ -50,7 +50,6 @@ E4 = 0.1447110071732629
 E5 = -0.5823571654525552
 E6 = 0.45808210592918686
 E7 = -1.0 / 66.0
-# fmt: on
 
 
 # The step controller: the embedded estimate is fourth order, so the error

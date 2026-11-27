@@ -144,7 +144,7 @@ exact discrete adjoint, which we acknowledge as an independent contribution.
 ## What does modax do differently?
 
 modax takes DiffEqGPU.jl's ensemble-kernel approach and brings it to JAX.
-Each solver is a hand-written CUDA kernel in which one thread integrates one
+Every solve runs one CUDA kernel in which one thread integrates one
 trajectory through its own adaptive loop, so a trajectory is bottlenecked only
 on the slowest member of its own warp of 32 rather than on the slowest member
 of the whole ensemble, and the entire solve is one kernel launch. The kernel is

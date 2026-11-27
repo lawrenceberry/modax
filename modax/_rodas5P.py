@@ -1,4 +1,4 @@
-"""The Rodas5P kernel: one thread per trajectory, every buffer thread-local."""
+"""Rodas5P's tableau and step-size bounds, the dense LU and the Jacobian writer."""
 
 from __future__ import annotations
 

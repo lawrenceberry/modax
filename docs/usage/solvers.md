@@ -38,23 +38,9 @@ coefficient a compile-time constant and every loop of constant trip count, so
 each stage compiles to straight-line arithmetic.
 
 The nine per-trajectory working vectors, the state, the trial state and the
-seven stage derivatives, live either in on-chip shared memory or in
-thread-local memory, which resides in off-chip DRAM and is cached in L2. The
-shared-memory kernel lays each vector out as a $(D, 32)$ array so that
-consecutive lanes hold consecutive words and a warp's access is coalesced. The
-integrator is one device function over nine one-dimensional vectors, handed
-either the thread's local arrays or its column of each shared array, so the two
-kernels are bit-identical and `backend` chooses between them. Shared memory
-costs $9 \times 32 \times D \times 8$ bytes per block, and reserving it caps the
-blocks an SM can hold. At small ensemble sizes the local arrays are promoted to
-registers and the two kernels time within noise of each other; once the
-ensemble saturates the device the shared kernel loses by up to 14 per cent. The
-`"auto"` default therefore takes shared memory only when $D \le 16$ and
-$N \le 16\,384$, a transition set somewhat below what the shared-memory budget
-would allow in order to keep occupancy high, and thread-local memory
-otherwise. Either way the launch carries no scratch: the kernel once held the
-vectors in transposed global scratch that XLA allocated, and that path went for
-simplicity.
+seven stage derivatives, live in thread-local memory, which resides in
+off-chip DRAM and is cached in L2. At small ensemble sizes the compiler
+promotes them to registers.
 
 **Pros**
 
@@ -126,8 +112,6 @@ process to [single precision](running.md#precision).
 - *Scales with sparsity.* A [`sparsity` pattern](sparse.md) cuts the Jacobian
   to one Enzyme sweep per colour and replaces the dense LU with a sparse direct
   solve compiled for that structure.
-- *More options.* Save hooks that consume the history inside the launch, and
-  register and block-size controls.
 
 **Cons**
 

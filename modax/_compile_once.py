@@ -5,8 +5,8 @@ Typing the caller compiles the callee with no ABI name
 (``MLIRDispatcher.get_call_template``) to learn its return type. Lowering then
 asks for it under its mangled link name, ``<qualname>_<id(dispatcher)>`` plus
 the argument types (``build_user_defined_function_call``). The cache only
-matches the same name, so the whole function compiles again. For a hierarchy
-kernel that costs some 6 s of a 36 s build.
+matches the same name, so the whole function compiles again. For an
+Einstein-Boltzmann kernel that cost some 6 s of a 36 s build.
 
 :func:`install` makes the typing-time compile use the name lowering will ask
 for, so lowering finds it cached. If a call's argument types fold differently

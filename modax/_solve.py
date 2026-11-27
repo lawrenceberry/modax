@@ -430,8 +430,8 @@ def _run(
     )
     publishes = system.outputs is not None
     node_shape = (capacity, n_dirs * (1 + 2 * system.n_outputs)) if publishes else None
-    # No global scratch: every kernel keeps a trajectory's working set in
-    # registers, thread-local or shared memory.
+    # No global scratch: the kernel keeps a trajectory's working set in
+    # registers or thread-local memory.
     hist, accepted, rejected, loop_steps, hook_out, *published = ensemble_ffi_call(
         launch,
         inputs,

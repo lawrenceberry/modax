@@ -1,10 +1,11 @@
 """Compile generated straight-line device source into a ``cuda.jit`` function.
 
-The Rodas5P kernel emits two parts as source: the sparse factorisation and
-triangular solves, with every slot a literal (:py:obj:`modax._sparse_direct`),
-and the Jacobian writer, with every colour's seed row a literal
-(``modax._rodas5P``). Both need the same handling of the text they produce,
-and this module does it in one place.
+The generated kernel emits as source the parts that need literals: the
+sparse factorisation and triangular solves, with every slot a literal
+(:py:obj:`modax._sparse_direct`), the Jacobian writer, with every colour's
+seed row a literal (``modax._rodas5P``), the unrolled stages and the kernel
+entry points (:py:obj:`modax._generated`). They all need the same handling
+of the text they produce, and this module does it in one place.
 """
 
 from __future__ import annotations

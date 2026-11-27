@@ -5,8 +5,8 @@ This file provides guidance to coding agents working in this repository.
 ## Project Overview
 
 GPU-accelerated ODE solvers for massive ensembles (1-100k) of low-dimensional
-(<200D) trajectories, built on JAX and Numba-CUDA-MLIR. Each solver is a
-hand-written CUDA kernel running one CUDA thread per trajectory, exposed to JAX as an
+(<200D) trajectories, built on JAX and Numba-CUDA-MLIR. Every solve runs one
+generated CUDA kernel with one thread per trajectory, exposed to JAX as an
 XLA FFI custom call. Applications: Bayesian parameter inference, uncertainty
 quantification, and integrating physically uncoupled systems.
 
@@ -134,14 +134,17 @@ without one. Very little of the suite therefore runs on a machine with no GPU.
 
 ### Solvers (`modax/`)
 
-| Method   | Type                   | Use for           | File          |
-|----------|------------------------|-------------------|---------------|
-| Tsit5    | Explicit RK (order 5)  | Non-stiff systems | `_tsit5.py`   |
-| Rodas5P  | Rosenbrock-W (order 5) | Stiff systems     | `_rodas5P.py` |
+| Method   | Type                   | Use for                  | Constants     |
+|----------|------------------------|--------------------------|---------------|
+| Tsit5    | Explicit RK (order 5)  | Non-stiff systems        | `_tsit5.py`   |
+| Rodas5P  | Rosenbrock-W (order 5) | Stiff systems            | `_rodas5P.py` |
+| Auto     | Switches between them  | Stiff some of the time   | `_methods.py` |
 
-Both are private kernel builders; `modax.solve` is the only entry point.
+One generated kernel (`_generated.py`) steps every method, and
+`modax.solve` is the only entry point. `_rodas5P.py` also holds the dense
+LU and the Jacobian writer.
 
-Every kernel takes a **save hook**: a function `hook(y, t, p) -> tuple`,
+Every solve takes a **save hook**: a function `hook(y, t, p) -> tuple`,
 shaped like `ode_fn`, whose values the kernel keeps at every save time, so the
 solve returns `(history, quantities)` with quantities `(N, n_save, n_out)`
 (`save_history=False` then keeps only the final state). There is no
@@ -151,40 +154,38 @@ per-save quantities -- the source functions of a line-of-sight integral -- be
 kept instead of the whole history.
 
 The quantities differentiate and `vmap` like the history. Under both rules the
-solvers return `(hist, quantities, stats)` (`RawOutput` in `_sensitivity.py`),
-and `_solve._run` turns the user's hook into the kernel's
-`hook(save_idx, y, t, p_row, acc)` with `quantity_hook` for the launch's spec,
-which stores each save's values and then one Enzyme tangent per direction.
-A directional launch's quantity tangents are its tangents along the
+solvers return `(hist, quantities, stats)` (`RawOutput` in `_sensitivity.py`).
+The kernel builds its own hook from the user's (`_generated._make_hook`),
+which stores each save's values and then one Enzyme tangent per direction,
+so a directional launch's quantity tangents are its tangents along the
 directions it was given, like the history's. There is no `sensitivity=` to
 ask for a joint launch by hand: forward mode integrates a column per tangent
-by itself (the directional mode, below). DISCO-EB held an `eps` column in a
-leaf of its own until that mode replaced it. `tests/test_save_hook.py` pins all of it against the history.
+by itself (the directional mode, below). `tests/test_save_hook.py` pins all
+of it against the history.
 
 Shared support modules:
 
-- **`_numba_common.py`** — what the kernels share: the `cuda.jit` coercion
-  for user callbacks, the per-call `SolveSettings`, the `PIDGains` and the
-  step-controller device function (`make_step_controller`, which every kernel
-  calls once per attempted step), the error weights and the shared kernel
-  signature.
-- **`_options.py`** — `KernelOptions`, the method and launch options of one
-  solve, and the key of every kernel cache.
-- **`_codegen.py`** — `compile_device_source`, the one place generated device
-  source is exec'd and registered with `linecache`. Both emitters below use it.
-- **`_jax_numba_custom_call.py`** — the XLA FFI shim. Compiles a launcher,
+- **`_numba_common.py`**: the `cuda.jit` coercion for user callbacks
+  (`as_cuda_device`), the per-call `SolveSettings`, the controller's
+  `PIDGains`, the error weights and the kernel signature
+  (`solver_argtypes`).
+- **`_options.py`**: `KernelOptions`, the method and launch options of one
+  solve, and with the `System` the key of every kernel cache.
+- **`_codegen.py`**: `compile_device_source` and `exec_source`, the one
+  place generated source is exec'd and registered with `linecache`.
+- **`_jax_numba_custom_call.py`**: the XLA FFI shim. Compiles a launcher,
   registers it as an FFI target, and exposes `ffi_abi_call` so a numba kernel
   becomes a JAX primitive.
-- **`_jax_common.py`** — the JAX-facing glue: ensemble shape normalisation
+- **`_jax_common.py`**: the JAX-facing glue: ensemble shape normalisation
   into the `EnsembleInputs` a launch reads (`prepare_inputs`), the JAX launch
   itself (`ensemble_ffi_call`), and `make_custom_vmap_solver`, whose
   `custom_vmap` rule lowers an outer `jax.vmap` over a single solve into one
   native ensemble launch. There is no direct numba launch path: every solve,
   the benchmark scripts included, goes through `solve` and the XLA custom
   call.
-- **`_sparsity.py`** — colours a sparsity pattern's column intersection graph
+- **`_sparsity.py`**: colours a sparsity pattern's column intersection graph
   and defines `CompressedJacobian`, the layout the Enzyme sweeps write into.
-- **`_sparse_direct.py`** — orders a pattern with AMD, factorises it
+- **`_sparse_direct.py`**: orders a pattern with AMD, factorises it
   symbolically, and compiles a sparse LU and sparse triangular solves for it as
   `cuda.jit(device=True)` functions. The AMD ordering comes from `cvxopt`,
   which ships SuiteSparse's AMD in a wheel, so nothing here needs a system
@@ -215,15 +216,12 @@ y = modax.solve(ode_fn, y0, t_span, params, method=modax.Tsit5())
 `modax.solve` (`modax/_solve.py`) has an explicit signature and no `**kwargs`.
 A method's numerics live on its object (`modax/_methods.py`): `Rodas5P`'s
 `lu_precision`, `gains` and `ordering`, `Tsit5`'s `gains`.
-`solve` builds one `KernelOptions` (`modax/_options.py`: the method plus the
-launch options, hashable, the key every kernel cache uses) and `_run`
-launches it. The kernel follows from the system and the method alone, never
-from the launch options (`_make_jax_launch`): a plain Rodas5P or Tsit5 solve
-runs on that method's own kernel, and `Auto` and blocks on
-the generated kernel (`modax/_generated.py`, a `System` from
-`_system`). Every kernel takes the same arguments (`solver_argtypes()`, with
-the upstream's table and its rows in a reader, its nodes in an upstream), the save hook's rows
-included, and every one has the save hook, `save_history`,
+`solve` builds a `System` (`_system`: the callbacks, the pattern and the
+hook) and one `KernelOptions` (`modax/_options.py`: the method plus the
+launch options, hashable), and `_run` launches the generated kernel
+(`modax/_generated.py`) built for the two (`_make_jax_launch`). Every
+kernel takes the same arguments (`solver_argtypes()`), the save hook's rows
+included, and every method has the save hook, `save_history`,
 `trajectories_per_block`, `max_registers` and `cache`. Tsit5 ignores
 `sparsity`. `modax.clear_caches()` drops every compiled kernel.
 
@@ -360,11 +358,6 @@ block lower triangular with the same `M0` on every diagonal block, so only the
 `n_vars` block is ever factorised, and the coupling between blocks is a forward
 substitution the kernel does itself.
 
-The colouring and the storage are separate questions, which is what lets the
-pattern be declared as tightly as it really is. A solver owning its own buffer
-had to declare its fill-in in the pattern to have somewhere to put it, and paid
-colours for that — DISCO-EB's 12 rather than 11.
-
 Things to know when touching this:
 
 - **`ode_fn` is always the tuple form.** There is no `jac_fn` any more; the
@@ -386,7 +379,7 @@ Things to know when touching this:
   is widened to `max(n_vars, n_params)`. It was `n_vars` once, and every `df/dt`
   silently read past the row whenever there were more parameters than states.
 - **The sensitivity rows have their own `df/dt`**
-  (`write_sensitivity_time_derivative`). Dropping it does not merely lose order:
+  (`sens_dt` in `_generated.py`). Dropping it does not merely lose order:
   those rows of `dT` are thread-local and hold whatever was there before, so
   every step is rejected and the solve silently returns its initial state.
 - `t_span` is `(n_save,)`, shared, or `(N, n_save)`, one grid per trajectory
@@ -436,7 +429,7 @@ into one scalar parameter per element and lowers a tuple return to a struct
 returned by value. The kernel uses `jvp` — a directional derivative — because a
 seed need not be a unit vector: a whole colour group goes in at once and the
 sparsity pattern says which output component belongs to which column (see
-"Sparsity, colouring, and custom linear solvers"). Seeding the time argument
+"Sparsity, colouring, and the sparse direct solver"). Seeding the time argument
 instead of the state gives the whole `df/dt`, so
 `n_colours + 1` sweeps supply both matrices the kernel needs — `n_vars + 1` when
 there is no pattern to exploit. numba-enzyme also exposes `jacfwd`, which fills
@@ -483,11 +476,11 @@ Things to know when touching this:
 
 - The derivative's call shape **mirrors the primal's argument list**, each
   tuple argument supplied as a contiguous array. So the kernel passes the same
-  `y[i]` and `p[i]` rows it already passes to `ode_fn`, and the call is five
-  arguments at any `n_vars`; numba-enzyme's entry point loads the scalars out
-  of those rows before handing them to Enzyme. There is no generated Python
-  here at all, and no module either: the derivative is a signature and one
-  `jvp` call inside `_generated.make_generated_kernel`.
+  `y` and `p` rows it already passes to `ode_fn`, and the call's arity does
+  not grow with `n_vars`: the output, the three primal arguments and three
+  directions per sweep. numba-enzyme's entry point loads the scalars out of
+  those rows before handing them to Enzyme. The derivative itself is a
+  signature and one `jvp` call (`_sensitivity.make_tangent`).
 - The column index runs over the primal's **flattened** arguments, which is why
   `df/dt` is free: `t` is the argument after the state. It is a run-time
   argument and the unit seed is built inside the derivative, so this is one
@@ -503,9 +496,9 @@ Things to know when touching this:
 - An explicit signature is **required**, and not only because an array cannot
   say how long the tuple it stands for is. The callbacks are duck-typed on
   indexing, so the kernel's own calls specialise `ode_fn` for array arguments
-  (see `make_cuda_local_vector_writer`); only the signature says the
-  derivative wants the tuple form.
-- The five-argument call inlines, so the kernel's PTX is byte-identical across
+  (the kernel's `write`), and only the signature says the derivative wants
+  the tuple form.
+- The fixed-arity call inlines, so the kernel's PTX is byte-identical across
   processes and the CUDA JIT cache hits. Spelling the state out as one scalar
   per component instead makes the call a star call at `n_vars=48`, which
   numba-cuda-mlir will not inline, leaving a wrapper in the kernel named after
@@ -527,13 +520,12 @@ taking smaller steps. At the level of FP32 rounding that costs little, and the
 
 ### Forward sensitivities
 
-Both solvers carry a `jax.custom_jvp` rule (`modax/_sensitivity.py`), so
-`jax.jvp` and `jax.jacfwd` work with respect to `y0` and `params`. Reverse
-mode (`grad`, `value_and_grad`, `vjp`, `jacrev`, `linearize`) rides on the
-same launch: a column per moving input, transposed by JAX (2026-11-23,
-below). Asking for a
-derivative integrates one column along each tangent jointly with the
-state,
+Every solve carries a `jax.custom_jvp` rule (`modax/_sensitivity.py`, and
+`_blocks._make_graph_fn` for blocks), so `jax.jvp` and `jax.jacfwd` work
+with respect to `y0` and `params`. Reverse mode (`grad`, `value_and_grad`,
+`vjp`, `jacrev`, `linearize`) rides on the same launch: a column per moving
+input, transposed by JAX (below). Asking for a derivative integrates one
+column along each tangent jointly with the state,
 
 ```
 d/dt [y, s] = [f(t, y, p), J_y s + J_p dp],    s(t0) = dy0
@@ -550,7 +542,7 @@ stiff sensitivity system; this is what to know before touching the code.
   path traces to a jaxpr, which instantiates every symbolic zero; the rule uses
   `symbolic_zeros=True` to see *which* arguments are being differentiated,
   which is what counts the moving columns below.
-- **Forward mode is directional, and the seeds are native** (2026-11-18).
+- **Forward mode is directional, and the seeds are native.**
   A launch's parameter row is `(p, dp_0, ..., dp_{d-1})` and its `y0`
   `[y, dy0_0, ...]` (`SensitivitySpec(n_vars, n_params, n_dirs)`,
   `row_width`, `direction_offset`). The callbacks are handed the whole row
@@ -558,21 +550,11 @@ stiff sensitivity system; this is what to know before touching the code.
   argument by its declared width, so the derivatives built for `n_params`
   read the same. The sweep for column `b` seeds the parameters with the row
   window `p_row[direction_offset(b):][:n_params]`. `own_params` is the
-  kernels' way back from the row width to `n_params`. This replaced a
-  generated wrapper reading `p + sum_b eps_b dp_b` from a row `(p, eps,
-  dp)` with unit seeds on the `eps` columns, which needed a mirrored
-  hierarchy and a forced-inline wrapper and did the same arithmetic once
-  inlined. The hierarchy's `seed` copies `dp_b` from `p_local` into `pbuf`,
-  beside the upstream Hermite seeds, and every block carries every
-  direction.
-- **There is no column system any more** (2026-11-18). A column per
-  differentiated input (`n_vars (1 + n_vars + D)` with everything moving)
-  served reverse mode, `jit`-staged tangents and `jacfwd` with more
-  directions than inputs. Reverse mode now launches unit directions
-  (below); staged tangents go directional; and the last raises (below).
-  `SensitivitySpec` describes directions only.
-- **Reverse mode transposes the forward Jacobian** (2026-11-23, at the
-  user's direction; it raised from 2026-11-18 until then). A directional
+  kernel's way back from the row width to `n_params`. The kernel's `seed`
+  copies `dp_b` from `p_local` into `pbuf`, beside a reader's Hermite
+  seeds, and every block carries every direction. `SensitivitySpec`
+  describes directions only.
+- **Reverse mode transposes the forward Jacobian.** A directional
   launch takes the tangents as data, so JAX cannot transpose it, and
   reverse mode's tangents have no values to launch along. `_reverse_mode`
   spots `grad`, `vjp`, `jacrev` and `linearize` by their
@@ -595,22 +577,20 @@ stiff sensitivity system; this is what to know before touching the code.
   direction axis and launches the kernel built for that many directions
   (one kernel per count), so a trajectory and all its directions share one
   thread. Mapped primals are other trajectories and flatten into the
-  ensemble. Measured on DISCO-EB's 55-state hierarchy, five parameters
-  moving six of nine inputs (RTX 4070 SUPER), against the column system:
-  128 trajectories 1.79 s against 3.57 s (nine columns) and 1.99 s (six);
-  16,384 trajectories 3.58 s against 6.97 s and 3.72 s.
-- **`max_directions_per_thread` spreads directions over replicas**
-  (2026-11-18, replacing `Derivatives`, whose per-launch method, error
-  weights and register cap were dropped at the user's direction: a
-  differentiated launch now uses the solve's own). With an integer `k`,
-  `_along` splits the directions into `ceil(total / k)` groups of one
-  width, pads the last with zero directions, and `_replicated` runs each
-  group beside a copy of its trajectory in one launch (`run_for(n_dirs,
-  copies)` repeats 2-D error weights). `k = 1` is a thread per
-  (trajectory, direction): DISCO-EB's 128-trajectory derivative in 0.38 s
-  against 1.79 s as columns, since an idle device absorbs the copies, and
-  16,384 trajectories in 4.49 s against 3.58 s, since they repeat the
-  primal.
+  ensemble. Measured on DISCO-EB's 55-state system, five parameters moving
+  six of nine inputs (RTX 4070 SUPER): 1.79 s for 128 trajectories, 3.58 s
+  for 16,384.
+- **`max_directions_per_thread` spreads directions over replicas.** With
+  an integer `k`, `_along` splits the directions into `ceil(total / k)`
+  groups of one width, pads the last with zero directions, and
+  `_replicated` runs each group beside a copy of its trajectory in one
+  launch (`run_for(n_dirs, copies)` repeats 2-D error weights). A
+  differentiated launch uses the solve's own method, error weights and
+  register cap. `k = 1` is a thread per (trajectory, direction):
+  DISCO-EB's 128-trajectory derivative in 0.38 s against 1.79 s with every
+  direction in its trajectory's thread, since an idle device absorbs the
+  copies, and 16,384 trajectories in 4.49 s against 3.58 s, since they
+  repeat the primal.
 - **More directions than moving inputs raise.** The rule counts a
   trajectory's moving inputs (`n_vars` for a live `y0`, plus the widths of
   the live leaves) and hands the count to `make_directional_solver`, whose
@@ -633,13 +613,13 @@ stiff sensitivity system; this is what to know before touching the code.
   bilinear form. Both the tuple-shaped `jvp` and its composability are
   modax-driven additions to the numba-enzyme fork, where every endpoint now
   composes over a `jvp`; see `wheels/README.md`.
-- **The zero directions are windows into one constant-memory table**,
-  `seed_table`, `max(n_vars, n_params)` zeros. A per-thread buffer could not
-  promote to registers. The Jacobian's colour seeds have a table of their own
-  (`CompressedJacobian.seed_table`).
+- **The zero directions are windows into one thread-local array**, `zero`,
+  `max(p_local, size)` zeros (`_make_run`). The Jacobian's colour seeds are
+  a constant-memory table (`CompressedJacobian.seed_table`) whose last row
+  is zero.
 - **Rodas5P factorises the state block only.** The joint iteration matrix is
   block lower triangular with the same `M0 = I/(h*gamma) - J_y` on every
-  diagonal block, so `block_solve` is a forward substitution against one
+  diagonal block, so `stage_solve` is a forward substitution against one
   factorisation: state row first, then each sensitivity row with its right-hand
   side corrected by `L_k k_y`. The LU is `n_vars`-sized, not `n_aug`-sized.
   Do not be tempted back to the block-diagonal approximation: the method stays
@@ -647,37 +627,29 @@ stiff sensitivity system; this is what to know before touching the code.
   error constant does not survive — 201x the steps on a bilinear right-hand
   side, measured, and
   `test_joint_solve_costs_about_what_the_plain_solve_costs` is the guard.
-- **The batch no longer has to be re-sized for a joint solve.** The stage
-  vectors that hold the augmented state are thread-local, so only the
-  `n_sens` costs local memory rather than the block's trajectory count.
+- **A joint solve keeps the block size.** The stage vectors that hold the
+  augmented state are thread-local, so the directions cost each thread
+  local memory and leave the block's trajectory count alone.
 - **Step control includes the sensitivities by default.** `sens_error_control`
   flips it. With it off, the sensitivity components get zero error weight and
   `n_error` keeps the norm dividing by `n_vars`, so the joint solve takes the
   plain solve's steps and returns its value — Tsit5 bit for bit, Rodas5P to
   round-off.
-- **The writers are where the augmentation lives**, not a generated augmented
-  callback: the kernels are parameterised on a `SensitivitySpec` and otherwise
-  integrate the larger system unchanged. Both writers now own a whole trajectory
-  per thread, so each writes its own local arrays with no barrier inside a
-  device function its callers invoke under a divergent `if running`.
+- **The writers are where the augmentation lives** (`write`, `sens_dt`,
+  `stage_solve`), not a generated augmented callback: the kernel is
+  parameterised on a `SensitivitySpec` and otherwise integrates the larger
+  system unchanged.
 
 ### The generated kernel and blocks (`modax/_generated.py`, `modax/_blocks.py`)
 
-- **One system per kernel.** `make_generated_kernel(System, n_params,
-  options)` writes the kernel's source (`_emit_kernel`) for one right-hand
-  side and compiles it. It serves what the hand-written kernels do not:
-  `Auto` (the warp votes on the method) and blocks. The hierarchy of blocks
-  that used to live here (`Block`, `Hierarchy`, `Hierarchy.from_sparsity`,
-  node rings, inherited error) was removed on 2026-11-25. Two systems now
-  compose as a graph of `modax.Block`s (below). `solve(..., u=Interpolant)`,
-  sampled inputs from outside the solve, came in on 2026-11-25 and left on
-  2026-11-26 at the user's direction, with its spline fit: blocks replace it. `Regimes` (a warp skipping the states
-  an approximation holds still, with a compiled factorisation per mask) was
-  removed on 2026-11-25 too: on DISCO-EB's radiation streaming
-  approximation it saved 22 percent of a flat LCDM P(k) solve, at the price
-  of a second argument and a kernel variant per mask. The plan is flat
-  since then (`_Plan`: one system, with its inputs' Hermite block when it
-  reads an upstream).
+- **One kernel for every method.** `make_generated_kernel(System,
+  n_params, options)` builds the kernel of one system for Rodas5P, Tsit5
+  or `Auto` (the warp votes on the method), and `make_graph_kernel` puts a
+  graph of systems in one launch (below). The lane's solve is a closure,
+  `_make_run`'s `run`, in which every feature is a constant flag the
+  compiler prunes. The parts that need literals are generated source
+  (`_codegen`). The plan (`_Plan`) is one system, with its inputs' Hermite
+  block when it reads an upstream.
 - **Reading** (the reader block). The callbacks become `(y, t, p, u)`.
   The table is `(R, capacity, (1 + n_dirs) (1 + 2 m))`, a node per upstream
   step and a tail past the last that repeats its values a long time later,
@@ -705,12 +677,12 @@ stiff sensitivity system; this is what to know before touching the code.
   of error control, is large at low `k` and cancels in the physical
   combination. `modax.by_forward_mode` around the function of the
   parameters avoids it.
-- **Blocks** (`modax/_blocks.py`, 2026-11-26). `solve([a, b, ...], (y0_a,
+- **Blocks** (`modax/_blocks.py`). `solve([a, b, ...], (y0_a,
   y0_b, ...), t_span, params)` with `Block(..., reads=...)`: any graph
   without loops, the list in any order (`_upstream_first` sorts it). A
   block's outputs are its save hook's quantities, or its state without one
-  (`state_outputs`); there is no separate `outputs` (removed at the user's
-  direction). A block with readers publishes them at its start and after
+  (`state_outputs`). There is no separate `outputs` argument. A block with
+  readers publishes them at its start and after
   every accepted step (`_make_publisher`, `System.outputs`), with exact
   slopes, `D q [(f, 1, 0)]`, and for each direction the tangent `D q [(s,
   0, dp)]` and its slope `D2 q [(s, 0, dp), (f, 1, 0)] + D q [(s', 0, 0)]`.
@@ -729,8 +701,7 @@ stiff sensitivity system; this is what to know before touching the code.
   then `einsum` against each node's tangent (`_Node.lineage` maps a
   trajectory to its rows in every ancestor). Grouped directions
   (`max_directions_per_thread`) run the whole graph once per group, side
-  by side (`_Graph.copies`), as `jax.vmap` over primals does. Replaced
-  DISCO-EB's 1024-node geometric grid at P(k) within 3.6e-4.
+  by side (`_Graph.copies`), as `jax.vmap` over primals does.
 - **One launch for all** (`make_graph_kernel`). Each block's lanes take the
   CUDA blocks after those of the blocks it reads, dispatched by separate
   ifs on the block index: an if/elif chain over three runs produced bitcode
@@ -757,17 +728,16 @@ stiff sensitivity system; this is what to know before touching the code.
   output (`input_output_aliases`). Check registers and local memory
   (`cuFuncGetAttribute`) after touching `run`. On the 128x128 P(k): 42 ms
   of GPU time against 8.7 + 37.3 ms for two launches.
-- The hand-written Rodas5P kernel cannot take the sensitivities of
-  DISCO-EB's background (it rejected every step at helium recombination),
-  which is why reading inputs lives in the generated kernel.
 - **Warp vote.** Every lane stays in the loop until all are done, so the
   generated code guards per-lane work with `if`, never `continue`, around
   a vote.
-- The eight Rosenbrock stages are one loop that dispatches to
-  literal-coefficient stage functions: numba's untyped inlining copies the
-  inlined right-hand side at every call site. The generated right-hand
-  sides, the sparse solver, the Jacobian writers and the steps are compiled
-  on their own (`inline="never"`).
+- The eight Rosenbrock stages are unrolled into the step (`run_stages`) and
+  the step into the kernel: one loop over the stages with one call site for
+  the right-hand side compiled in half the time and ran DISCO-EB's solve 70%
+  slower. A reader's generated wrappers that return more than one value,
+  the sparse LU, the Jacobian writer and the waits stay out of line
+  (`inline="never"`), since numba's untyped inlining copies a callee at
+  every call site.
 - numba-cuda-mlir's LLVM 7 translation: an array element re-read inside the
   branch of a comparison on it (`if fabs(a[q, j]) > ...: x = a[q, j]`)
   comes out as bitcode libNVVM cannot parse ("Invalid record"). Read it into
@@ -808,28 +778,17 @@ stiff sensitivity system; this is what to know before touching the code.
 
 ### Kernel design
 
-- One CUDA thread per trajectory; per-trajectory adaptive stepping, so lanes in
-  a warp diverge and the block runs until its slowest trajectory finishes.
-  Rodas5P needs no barrier at all: a finished thread simply returns.
-- In-kernel LU factorisation, entirely in thread-local memory.
-- Tsit5's is the same shape, with `backend="shared"` and `backend="local"`
-  choosing where the state and its seven stage vectors live: per-block
-  shared memory laid out `(n_vars, trajectories_per_block)`, or the thread's own `cuda.local`
-  arrays. The integrator is one device function over nine 1-D vectors and the
-  two kernels only allocate differently, so they are bit-identical
-  (`tests/test_solvers.py` pins it). Both run a warp per block, and that is
-  what a small ensemble's speed turns on: in 128-thread blocks a 1000-Lorenz
-  solve sat on one SM at 6.9 ms, in 32-thread blocks it is 3.2 ms in either
-  memory space, because at these sizes the local arrays are promoted to
-  registers. Shared's shared-memory footprint caps the blocks an SM holds
-  and loses by up to 14% at 100000 trajectories, so `"auto"` takes it only
-  where the system fits (16 components) and the ensemble is at most 16384;
-  measured on an RTX 4070 SUPER. The launch carries no scratch either way:
-  it once held the vectors in transposed global scratch that XLA allocated,
-  and that path went for simplicity. The shared kernel takes its column
-  views one device function below the kernel, because numba-cuda-mlir
-  mis-types a column slice of a statically shaped shared array in the kernel
-  itself.
+- One CUDA thread per trajectory, with per-trajectory adaptive stepping, so
+  lanes in a warp diverge and the block runs until its slowest trajectory
+  finishes. Nothing synchronises: a lane that finishes stays in the loop
+  for its warp's votes (`cuda.any_sync`) until the warp is done.
+- In-kernel LU factorisation, entirely in thread-local memory. Every working
+  vector, Tsit5's seven stages included, is the thread's own `cuda.local`
+  array, and the launch carries no global scratch.
+- A warp per block by default (`trajectories_per_block=32`), which is what a
+  small ensemble's speed turns on: in 128-thread blocks a 1000-trajectory
+  Lorenz solve sat on one SM at 6.9 ms, in 32-thread blocks it took 3.2 ms
+  (RTX 4070 SUPER), the local arrays promoted to registers at these sizes.
 
 ### Reference and benchmarks
 
