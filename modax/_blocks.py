@@ -444,9 +444,12 @@ def _triples(flat: Sequence[Any], k: int) -> list[tuple]:
     return [tuple(flat[3 * i : 3 * i + 3]) for i in range(k)]
 
 
-@functools.cache
 def _launcher(graph: _Graph):
-    """:func:`_launch` without directions, an outer ``jax.vmap`` making it one larger launch."""
+    """:func:`_launch` without directions, an outer ``jax.vmap`` making it one larger launch.
+
+    Not cached: a graph is built afresh for every solve and hashes by
+    identity, so a cache would never hit and would keep every graph alive.
+    """
     k = len(graph.nodes)
 
     @custom_vmap

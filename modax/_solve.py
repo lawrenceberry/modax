@@ -12,7 +12,15 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from modax._generated import System, make_generated_kernel
+from modax._generated import (
+    System,
+    make_generated_kernel,
+    make_graph_kernel,
+    one_table_eval_fn,
+    state_outputs,
+    table_eval_fn,
+    tail_fn,
+)
 from modax._jax_common import (
     ensemble_ffi_call,
     make_custom_vmap_solver,
@@ -32,6 +40,7 @@ from modax._numba_common import (
 )
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
 from modax._params import Params, param_leaves, param_width
+from modax._rodas5P import dense_lu_solver
 from modax._sensitivity import (
     DirectionalSolver,
     SensitivitySpec,
@@ -39,6 +48,7 @@ from modax._sensitivity import (
     quantity_count,
 )
 from modax._sensitivity import clear_caches as clear_sensitivity_caches
+from modax._sparse_direct import sparse_direct_solver_for
 from modax._sparsity import Pattern, normalize_sparsity
 
 if TYPE_CHECKING:
@@ -503,8 +513,21 @@ def clear_caches() -> None:
     caches keep it alive for the life of the process, so call this when
     sweeping problem sizes in one process.
     """
-    _make_jax_launch.cache_clear()
-    _system.cache_clear()
-    make_generated_kernel.cache_clear()
+    from modax._blocks import _graph_launch
+
+    for cache in (
+        _make_jax_launch,
+        _graph_launch,
+        _system,
+        make_generated_kernel,
+        make_graph_kernel,
+        one_table_eval_fn,
+        table_eval_fn,
+        tail_fn,
+        state_outputs,
+        sparse_direct_solver_for,
+        dense_lu_solver,
+    ):
+        cache.cache_clear()
     clear_sensitivity_caches()
     gc.collect()
