@@ -25,6 +25,8 @@ import numpy as np
 from numba_cuda_mlir.caching import MLIRCache, MLIRCacheImpl
 from numba_cuda_mlir.numba_cuda.core.caching import CacheImpl, _CacheLocator
 
+from modax import _precision
+
 _SCALARS = (int, float, complex, bool, str, bytes, type(None))
 
 
@@ -42,6 +44,7 @@ def content_digest(root) -> str:
     seen: set[int] = set()
     for name in ("numba-cuda-mlir", "numba-enzyme-cuda", "cuda-bindings"):
         hasher.update(f"{name}={_package_version(name)};".encode())
+    hasher.update(f"link={_precision.link_options()};".encode())
 
     def feed(tag: str, payload: str | bytes):
         hasher.update(tag.encode())
