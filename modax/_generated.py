@@ -919,11 +919,18 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     diag_t = np.asarray(structure.diagonal, dtype=np.int32)
 
     if needs_clear:
-
-        @cuda.jit(device=True)
-        def clear(lu):
-            for i in range(lu_size):
-                lu[i] = lu_dtype(0.0)
+        # every colour's sweep overwrites its own slots, so only the rest is cleared
+        written = {int(slot) for slot in np.asarray(store).ravel() if slot >= 0}
+        clear = compile_device_source(
+            "clear",
+            ["def clear(lu):"]
+            + [
+                f"    lu[{i}] = lu_dtype(0.0)"
+                for i in range(lu_size)
+                if i not in written
+            ],
+            {"lu_dtype": lu_dtype},
+        )
 
     else:
 
@@ -1034,6 +1041,12 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # ``work`` until their own solve -- as two loops, never as a branch
     # choosing between the two arrays, which the compiler turns into a select
     # of memref descriptors that the LLVM 7 translation cannot type.
+    # Without sensitivities a stage's right-hand side goes straight into its row of
+    # k, which holds the LU's type, and is solved there: no buffer and no copy back.
+    # The sensitivity rows still pass through the buffer, one direction at a time.
+    IN_PLACE = ns == 0
+    BUFFERED = not IN_PLACE
+
     def make_stage(s):
         c_row = c_rows[s] or (
             0.0,
@@ -1069,13 +1082,31 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
             hseed,
             zero,
         ):
-            for j in range(n):
-                rhs_buf[j] = lu_dtype(row(work[j], j, k_stages, dT, dt_use, inv_dt))
-            for j in range(n, size):
-                work[j] = row(work[j], j, k_stages, dT, dt_use, inv_dt)
-            stage_solve(
-                lu, ipiv, rhs_buf, k_stages, s, work, y, p_local, t, pbuf, hseed, zero
-            )
+            if IN_PLACE:
+                for j in range(n):
+                    k_stages[s, j] = lu_dtype(
+                        row(work[j], j, k_stages, dT, dt_use, inv_dt)
+                    )
+                solve_local(lu, ipiv, k_stages[s])
+            if BUFFERED:
+                for j in range(n):
+                    rhs_buf[j] = lu_dtype(row(work[j], j, k_stages, dT, dt_use, inv_dt))
+                for j in range(n, size):
+                    work[j] = row(work[j], j, k_stages, dT, dt_use, inv_dt)
+                stage_solve(
+                    lu,
+                    ipiv,
+                    rhs_buf,
+                    k_stages,
+                    s,
+                    work,
+                    y,
+                    p_local,
+                    t,
+                    pbuf,
+                    hseed,
+                    zero,
+                )
 
         return stage
 
