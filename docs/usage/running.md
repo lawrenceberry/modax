@@ -17,6 +17,7 @@ y = modax.solve(
         lu_precision="fp32",             # the LU's precision
         gains=modax.PIDGains(0.0, 1.0, 0.0),  # PID step-controller gains
         ordering="amd",                  # the sparse LU's fill-reducing permutation
+        stage_loop=False,                # looping rather than unrolling over stages is beneficial if the RHS is large and cannot fit entirely in the instruction cache
     ),
     rtol=1e-8,
     atol=1e-10,

@@ -19,9 +19,7 @@ REAL_NP = np.float64
 REAL_T = _types.float64
 
 _single = False
-_approximate = (
-    False  # float32 divisions linked with -prec-div=0 (:func:`_approximate_division`)
-)
+_approximate = False  # linked with -prec-div=0 -ftz=1 (:func:`_fast_single_math`)
 _built = False  # a kernel has been built: the precision can no longer change
 
 
@@ -31,7 +29,8 @@ def set_precision(precision: str) -> None:
     Call it before the first solve. In single precision ``y0``, ``params``,
     the save times and every output are float32, the kernel compiler types
     real constants and integers meeting reals as float32, in user callbacks
-    too, and a float32 division is within 2 ulp instead of exact.
+    too, a float32 division is within 2 ulp instead of exact, and denormals
+    flush to zero.
 
     Raises:
         ValueError: ``precision`` is neither name.
@@ -128,19 +127,21 @@ def _install_single_typing() -> None:
     _retarget_integer_results()
     _unify_to_single()
     _poison_to_undef()
-    _approximate_division()
+    _fast_single_math()
 
 
-def _approximate_division() -> None:
-    """Link every kernel with libNVVM's ``-prec-div=0``: a float32 division is a reciprocal and a product.
+def _fast_single_math() -> None:
+    """Link every kernel with libNVVM's ``-prec-div=0`` and ``-ftz=1``.
 
-    The IEEE division compiles to a range check and a branch to a slow
-    path beside the reciprocal, about ten instructions and a convergence
-    barrier, and DISCO-EB's kernel holds a thousand of them. The
-    approximation is within 2 ulp, far inside any tolerance a single
-    precision solve runs at. cuda.core spells the option ``false``, which
-    libNVVM rejects, so the patch also writes it ``0``. It steps aside if
-    either library lacks what it hooks.
+    A float32 division is then a reciprocal and a product, within 2 ulp. The
+    IEEE division compiles to a range check and a branch to a slow path
+    beside the reciprocal, about ten instructions and a convergence barrier,
+    and DISCO-EB's kernel holds a thousand of them. Denormals flush to zero,
+    so libdevice's ``exp``, ``log``, ``pow`` and the square root skip their
+    denormal paths: they are below 1e-38, far under any tolerance a single
+    precision solve runs at. cuda.core spells the options ``false`` and
+    ``true``, which libNVVM rejects, so the patch also writes them ``0`` and
+    ``1``. It steps aside if either library lacks what it hooks.
     """
     from cuda.core import LinkerOptions
     from numba_cuda_mlir.numba_cuda.cudadrv import driver
@@ -156,13 +157,14 @@ def _approximate_division() -> None:
     def _get_linker_options(self, *args, **kwargs):
         options = get_options(self, *args, **kwargs)
         options.prec_div = False
+        options.ftz = True
         return options
 
     def _prepare_nvjitlink_options(self, *args, **kwargs):
         def spelled(option):
             if isinstance(option, bytes):
                 return spelled(option.decode()).encode()
-            if option.startswith("-prec-div="):
+            if option.startswith(("-prec-div=", "-ftz=")):
                 return option.replace("=false", "=0").replace("=true", "=1")
             return option
 
@@ -176,7 +178,7 @@ def _approximate_division() -> None:
 
 def link_options() -> str:
     """What the link adds to a kernel's code beyond its source, for the kernel cache's key."""
-    return "prec-div=0" if _approximate else ""
+    return "prec-div=0 ftz=1" if _approximate else ""
 
 
 def _retarget_integer_results():
