@@ -152,6 +152,36 @@ def test_save_ends_keeps_the_first_and_last_saves():
     np.testing.assert_allclose(rd, exact(), atol=5e-6)
 
 
+def first_state(y, t, p, u):
+    return (y[0] + u[0],)
+
+
+def second_state(y, t, p, u):
+    return (y[1],)
+
+
+def kept_by(hook, **options):
+    up = Block(upstream, save_hook=quantities)
+    rd = Block(reader, reads=up, save_hook=hook, save_history=False, **options)
+    _, (_, values) = solve(blocks_=[up, rd])
+    return values
+
+
+def test_save_states_evaluate_what_the_hook_reads():
+    every = kept_by(first_state)
+    np.testing.assert_allclose(
+        kept_by(first_state, save_states=[0]), every, rtol=1e-12, atol=1e-14
+    )
+    # a state the hook reads but save_states leaves out is NaN, from the first save on
+    assert np.all(np.isnan(kept_by(second_state, save_states=[0])))
+
+
+@pytest.mark.parametrize("states", [[], [2], [-1]])
+def test_save_states_must_name_states(states):
+    with pytest.raises(ValueError):
+        kept_by(first_state, save_states=states)
+
+
 def test_node_times_need_one_launch(monkeypatch):
     from modax import _blocks
 

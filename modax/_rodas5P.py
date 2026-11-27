@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from typing import (
     Callable,
     Iterator,
@@ -80,6 +81,16 @@ D2 = -0.42387512638858027
 D3 = -0.3384627126235924
 D4 =  1.8046452872882734
 D5 =  2.325825639765069
+
+# The continuous extension: y(theta) = (1 - theta) y0 + theta (y1 + (1 - theta)
+# (w + theta (d + theta h))), each of w, d and h a combination of the eight
+# stages with these weights.
+DENSE_W = (25.948786856663858, -2.5579724845846235, 10.433815404888879, -2.3679251022685204,
+           0.524948541321073, 1.1241088310450404, 0.4272876194431874, -0.17202221070155493)
+DENSE_D = (-9.91568850695171, -0.9689944594115154, 3.0438037242978453, -24.495224566215796,
+           20.176138334709044, 15.98066361424651, -6.789040303419874, -6.710236069923372)
+DENSE_H = (11.419903575922262, 2.8879645146136994, 72.92137995996029, 80.12511834622643,
+           -52.072871366152654, -59.78993625266729, -0.15582684282751913, 4.883087185713722)
 # fmt: on
 
 
@@ -88,6 +99,58 @@ D5 =  2.325825639765069
 ORDER = 6
 FACTOR_MIN = 0.2
 FACTOR_MAX = 6.0
+
+
+def _dense_combination(row, j) -> str:
+    return " + ".join(f"({float(c)!r}) * k[{s}, {j}]" for s, c in enumerate(row))
+
+
+@functools.cache
+def dense_terms() -> MLIRDispatcher:
+    """``terms(k, j) -> (w, d, h)``: element ``j`` of the continuous extension's three stage combinations."""
+    lines = ["def terms(k, j):"]
+    for name, row in (("w", DENSE_W), ("d", DENSE_D), ("h", DENSE_H)):
+        lines.append(f"    {name} = {_dense_combination(row, 'j')}")
+    lines.append("    return w, d, h")
+    return compile_device_source("terms", lines)
+
+
+@functools.cache
+def picked_dense(
+    states: tuple[int, ...], size: int
+) -> tuple[MLIRDispatcher, MLIRDispatcher, MLIRDispatcher]:
+    """The continuous extension of ``states`` alone, every index a literal.
+
+    Returns ``terms(k, work, dT, h3)``, which writes the three stage
+    combinations of those states, ``value(theta, y, u, k, work, dT, h3,
+    out)``, which writes their values at ``theta``, and ``start(out,
+    src)``, which copies them from ``src`` and sets the other ``size`` minus
+    ``len(states)`` elements of ``out`` to NaN, so a hook that reads one
+    returns NaN.
+    """
+    terms = ["def terms(k, work, dT, h3):"]
+    value = [
+        "def value(theta, y, u, k, work, dT, h3, out):",
+        "    theta1 = 1.0 - theta",
+    ]
+    start = ["def start(out, src):"]
+    for j in states:
+        for name, row in (("work", DENSE_W), ("dT", DENSE_D), ("h3", DENSE_H)):
+            terms.append(f"    {name}[{j}] = {_dense_combination(row, j)}")
+        value.append(
+            f"    out[{j}] = theta1 * y[{j}] + theta * (u[{j}] + k[7, {j}] + theta1"
+            f" * (work[{j}] + theta * (dT[{j}] + theta * h3[{j}])))"
+        )
+    picked = set(states)
+    start += [
+        f"    out[{j}] = src[{j}]" if j in picked else f"    out[{j}] = math.nan"
+        for j in range(size)
+    ]
+    return (
+        compile_device_source("terms", terms),
+        compile_device_source("value", value),
+        compile_device_source("start", start, {"math": math}),
+    )
 
 
 @functools.cache

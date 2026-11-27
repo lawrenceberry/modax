@@ -379,6 +379,7 @@ def _system(
     n_outputs: int = 0,
     upstreams: tuple[int, ...] = (),
     dense_nodes: bool = False,
+    save_states: tuple[int, ...] = (),
 ) -> System:
     """The generated kernel's system, the same object for the same arguments.
 
@@ -386,7 +387,16 @@ def _system(
     fresh compile on every solve.
     """
     return System(
-        rhs, n, pattern, hook, n_hook, outputs, n_outputs, upstreams, dense_nodes
+        rhs,
+        n,
+        pattern,
+        hook,
+        n_hook,
+        outputs,
+        n_outputs,
+        upstreams,
+        dense_nodes,
+        save_states,
     )
 
 

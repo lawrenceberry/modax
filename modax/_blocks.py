@@ -88,6 +88,10 @@ class Block:
         save_ends: Save at the first and last of the solve's times alone,
             for a block whose readers take all they need from its nodes:
             its history and hook values are then at those two times.
+        save_states: The states ``save_hook`` reads, when it reads only
+            some. A Rodas5P block with ``save_history=False`` and no
+            sensitivities then evaluates only these at a save, and the hook
+            sees NaN in the others. ``None`` evaluates every state.
     """
 
     rhs: OdeFn
@@ -99,6 +103,7 @@ class Block:
     max_nodes: int = 2048
     node_times: ArrayLike | None = None
     save_ends: bool = False
+    save_states: Sequence[int] | None = None
 
     @property
     def upstreams(self) -> tuple[Block, ...]:
@@ -924,6 +929,13 @@ def solve_blocks(
         )
         # nodes inside the steps only for a block someone reads
         dense = block.node_times is not None and i in read
+        picked = ()
+        if block.save_states is not None:
+            picked = tuple(sorted({int(j) for j in block.save_states}))
+            if block.save_hook is None or not picked:
+                raise ValueError("save_states needs a save_hook and at least one state")
+            if picked[0] < 0 or picked[-1] >= n:
+                raise ValueError(f"save_states must lie in [0, {n}), got {picked}")
         system = _system(
             block.rhs,
             n,
@@ -934,6 +946,7 @@ def solve_blocks(
             m,
             widths_in,
             dense,
+            picked,
         )
         options = KernelOptions(
             method=method,

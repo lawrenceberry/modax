@@ -86,6 +86,10 @@ class System:
         dense_nodes: Whether the kernel also publishes nodes at given times
             inside its steps, from its continuous extension (the kernel's
             ``node_times`` argument).
+        save_states: The states ``hook`` reads, increasing, or empty for
+            every state. A Rodas5P solve without history or sensitivities
+            then evaluates only these at a save, and the hook sees NaN in
+            the others.
     """
 
     rhs: Callable[..., tuple[float, ...]]
@@ -97,6 +101,7 @@ class System:
     n_outputs: int = 0
     upstreams: tuple[int, ...] = ()
     dense_nodes: bool = False
+    save_states: tuple[int, ...] = ()
 
     @property
     def n_inputs(self) -> int:
@@ -1262,6 +1267,24 @@ def _make_run(
     PUBLISH = plan.system.outputs is not None
     # nodes inside the steps too, at ``grid``'s times
     DENSE = PUBLISH and plan.system.dense_nodes
+    # The saves evaluate the states the hook reads and no others. With a history or
+    # sensitivity columns they evaluate every state.
+    PICKED = (
+        HAS_HOOK
+        and NO_HISTORY
+        and IMPLICIT
+        and not EXPLICIT
+        and plan.ns == 0
+        and bool(plan.system.save_states)
+    )
+    EVERY = not PICKED
+    EXTEND_EVERY = IMPLICIT and EVERY
+    terms = R.dense_terms()
+    picked_terms, picked_value, picked_start = (
+        R.picked_dense(plan.system.save_states, size)
+        if PICKED
+        else (absent, absent, absent)
+    )
 
     # the controller of each method: its error order, gains and step-ratio bounds
     E1_R, E2_R, E3_R = meth.rodas_gains.exponents(R.ORDER)
@@ -1414,8 +1437,11 @@ def _make_run(
             # (its extent is read from the array: the kernel does not depend on the number of saves)
             for j in range(hook_out.shape[1]):
                 hook_out[i, j] = 0.0
-            for j in range(size):
-                y_save[j] = y0[i, j]
+            if EVERY:
+                for j in range(size):
+                    y_save[j] = y0[i, j]
+            if PICKED:
+                picked_start(y_save, y0[i])
             save_hook(0, y_save, times[0], p_local, hook_out[i], pbuf, hseed)
         if PUBLISH:
             # the outputs at the start, then after every accepted step; one node stays
@@ -1588,43 +1614,23 @@ def _make_run(
                     # saves or publishes inside. work and dT are free until the next step
                     # rewrites them.
                     if rodas and (saves or inner):
-                        for jj in range(size):
-                            work[jj] = (
-                                25.948786856663858 * k[0, jj]
-                                - 2.5579724845846235 * k[1, jj]
-                                + 10.433815404888879 * k[2, jj]
-                                - 2.3679251022685204 * k[3, jj]
-                                + 0.524948541321073 * k[4, jj]
-                                + 1.1241088310450404 * k[5, jj]
-                                + 0.4272876194431874 * k[6, jj]
-                                - 0.17202221070155493 * k[7, jj]
-                            )
-                            dT[jj] = (
-                                -9.91568850695171 * k[0, jj]
-                                - 0.9689944594115154 * k[1, jj]
-                                + 3.0438037242978453 * k[2, jj]
-                                - 24.495224566215796 * k[3, jj]
-                                + 20.176138334709044 * k[4, jj]
-                                + 15.98066361424651 * k[5, jj]
-                                - 6.789040303419874 * k[6, jj]
-                                - 6.710236069923372 * k[7, jj]
-                            )
-                            h3[jj] = (
-                                11.419903575922262 * k[0, jj]
-                                + 2.8879645146136994 * k[1, jj]
-                                + 72.92137995996029 * k[2, jj]
-                                + 80.12511834622643 * k[3, jj]
-                                - 52.072871366152654 * k[4, jj]
-                                - 59.78993625266729 * k[5, jj]
-                                - 0.15582684282751913 * k[6, jj]
-                                + 4.883087185713722 * k[7, jj]
-                            )
+                        if EVERY or inner:
+                            for jj in range(size):
+                                wv, dv, hv = terms(k, jj)
+                                work[jj] = wv
+                                dT[jj] = dv
+                                h3[jj] = hv
+                        if PICKED:
+                            picked_terms(k, work, dT, h3)
                 while save_idx < n_save and times[save_idx] <= t_end + 1e-12 * max(
                     1.0, math.fabs(times[save_idx])
                 ):
                     theta = (times[save_idx] - t_old) / dt_use
                     theta1 = 1.0 - theta
-                    if IMPLICIT:
+                    if PICKED:
+                        if rodas:
+                            picked_value(theta, y, u, k, work, dT, h3, y_save)
+                    if EXTEND_EVERY:
                         if rodas:
                             # the Rosenbrock continuous extension
                             for jj in range(size):
@@ -1788,11 +1794,14 @@ def _make_run(
 
         # save times past this trajectory's own end hold its final state
         while save_idx < n_save:
-            for jj in range(size):
-                if HISTORY:
-                    hist[i, save_idx, jj] = y[jj]
-                if HAS_HOOK:
-                    y_save[jj] = y[jj]
+            if EVERY:
+                for jj in range(size):
+                    if HISTORY:
+                        hist[i, save_idx, jj] = y[jj]
+                    if HAS_HOOK:
+                        y_save[jj] = y[jj]
+            if PICKED:
+                picked_start(y_save, y)
             if HAS_HOOK:
                 save_hook(
                     save_idx, y_save, times[save_idx], p_local, hook_out[i], pbuf, hseed
