@@ -1606,9 +1606,10 @@ def _make_run(
             qs = cuda.local.array(MQ, real)
             qs1 = cuda.local.array(MQ, real)
         if HAS_HOOK:
-            # (its extent is read from the array: the kernel does not depend on the number of saves)
-            for j in range(hook_out.shape[1]):
-                hook_out[i, j] = 0.0
+            # Every save slot of the row gets written: the start here, the saves the
+            # steps cross, and those past the trajectory's end after the loop. Zeroing
+            # the row first stored each lane's thousands of numbers twice, uncoalesced:
+            # 7 percent of a batch of 128 CMB solves.
             if EVERY:
                 for j in range(size):
                     y_save[j] = y0[i, j]
