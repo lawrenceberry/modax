@@ -49,6 +49,13 @@ class Rodas5P:
         ordering: The sparse LU's fill-reducing permutation when
             :func:`modax.solve` has a ``sparsity`` pattern. ``"amd"`` (the
             default) or ``"natural"``, which keeps the pattern's own order.
+        stage_loop: Step through the eight stages in a loop with one call of
+            the right-hand side (``True``) instead of unrolling them, which
+            inlines the right-hand side eight times (``False``, the default).
+            For a long right-hand side over a small state, such as a
+            recombination network, the loop keeps the step within the
+            instruction cache and halves its compile time. For a large state
+            with a short right-hand side the unrolled stages run faster.
 
     Raises:
         ValueError: If ``lu_precision`` or ``ordering`` is not one of the values
@@ -58,6 +65,7 @@ class Rodas5P:
     lu_precision: LUPrecision | None = None
     gains: PIDGains | None = None
     ordering: Ordering | None = None
+    stage_loop: bool | None = None
 
     def __post_init__(self) -> None:
         if self.lu_precision not in (None, "fp32", "fp64"):

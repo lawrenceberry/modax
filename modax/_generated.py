@@ -173,6 +173,7 @@ class _Method:
     tsit_gains: PIDGains
     auto: Auto | None = None
     ordering: Ordering = "amd"  # the sparse LU's fill-reducing permutation
+    stage_loop: bool = False  # the Rodas5P stages in a loop, not unrolled
 
     @property
     def implicit(self) -> bool:
@@ -207,6 +208,7 @@ def resolve_method(plan: _Plan, options) -> _Method:
         tsit_gains=option_or(tsit, "gains", option_or(rodas, "gains", PIDGains())),
         auto=method if isinstance(method, Auto) else None,
         ordering=option_or(rodas, "ordering", "amd"),
+        stage_loop=bool(option_or(rodas, "stage_loop", False)),
     )
 
 
@@ -1103,9 +1105,10 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
             for j in range(size):
                 u[j] += k_stages[s, j]
 
-    # The eight stages are unrolled into the step and the step into the kernel.
-    # A loop over the stages with one call site for the right-hand side compiled
-    # in half the time and ran DISCO's solve 70% slower.
+    # The eight stages unrolled into the step, and the step into the kernel. The
+    # compiler shares what stages at one time compute, and DISCO's perturbations,
+    # 42 states and a short right-hand side, ran twice as fast as in a loop.
+    stages = [make_stage(s) for s in range(8)]
     args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
     lines = [f"def run_stages(u, {args}):"]
     for s in range(8):
@@ -1121,9 +1124,61 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         {
             "advance": advance,
             "write": write,
-            **{f"f{s}": make_stage(s) for s in range(8)},
+            **{f"f{s}": stage for s, stage in enumerate(stages)},
         },
     )
+
+    # Or in a loop (``Rodas5P(stage_loop=True)``): one call site for the right-hand
+    # side, while each stage's combinations stay literal, picked by the stage number.
+    # DISCO's recombination network, a right-hand side of 3500 instructions over five
+    # states, stalls on instruction fetches when unrolled.
+    LOOP = meth.stage_loop
+    UNROLL = not LOOP
+    stage_time = np.asarray((0.0,) + T_AFTER, _precision.REAL_NP)
+    one_stage = _select("one_stage", stages, args)
+
+    @cuda.jit(device=True)
+    def loop_stages(
+        u,
+        lu,
+        ipiv,
+        rhs_buf,
+        k_stages,
+        work,
+        dT,
+        y,
+        p_local,
+        t,
+        dt_use,
+        inv_dt,
+        pbuf,
+        hseed,
+        zero,
+    ):
+        c_stage = cuda.const.array_like(stage_time)
+        for j in range(size):
+            u[j] = y[j]
+        for s in range(8):
+            if s > 0:
+                advance(s - 1, u, y, k_stages)
+            write(u, t + c_stage[s] * dt_use, p_local, work, pbuf, hseed, zero)
+            one_stage(
+                s,
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
+            )
 
     @cuda.jit(device=True)
     def step(
@@ -1153,26 +1208,45 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         for d_ in range(n):
             lu[diag[d_]] += lu_dtype(dtgamma_inv)
         factorize(lu, ipiv)
-        for j in range(size):
-            u[j] = y[j]
-        write(u, t, p_local, work, pbuf, hseed, zero)
-        run_stages(
-            u,
-            lu,
-            ipiv,
-            rhs_buf,
-            k_stages,
-            work,
-            dT,
-            y,
-            p_local,
-            t,
-            dt_use,
-            inv_dt,
-            pbuf,
-            hseed,
-            zero,
-        )
+        if LOOP:
+            loop_stages(
+                u,
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
+            )
+        if UNROLL:
+            for j in range(size):
+                u[j] = y[j]
+            write(u, t, p_local, work, pbuf, hseed, zero)
+            run_stages(
+                u,
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
+            )
 
     return {
         "step": step,

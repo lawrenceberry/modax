@@ -739,9 +739,16 @@ stiff sensitivity system; this is what to know before touching the code.
   generated code guards per-lane work with `if`, never `continue`, around
   a vote.
 - The eight Rosenbrock stages are unrolled into the step (`run_stages`) and
-  the step into the kernel: one loop over the stages with one call site for
-  the right-hand side compiled in half the time and ran DISCO-EB's solve 70%
-  slower. A reader's generated wrappers that return more than one value,
+  the step into the kernel: DISCO-EB's perturbations (42 states, a 450
+  instruction right-hand side) ran twice as fast as in any loop over the
+  stages, since the compiler shares what stages at one time compute. With
+  `Rodas5P(stage_loop=True)` the step loops instead (`loop_stages`: one call
+  site for the right-hand side, each stage's combinations literal, picked by
+  `_select`), which compiles in half the time and wins for a long right-hand
+  side over few states, such as DISCO-EB's recombination block, whose
+  unrolled step stalled on instruction fetches (no_instruction half its
+  stall cycles). A full loop with the tableau in constant arrays doubled the
+  dynamic instructions. A reader's generated wrappers that return more than one value,
   the sparse LU, the Jacobian writer and the waits stay out of line
   (`inline="never"`), since numba's untyped inlining copies a callee at
   every call site.
