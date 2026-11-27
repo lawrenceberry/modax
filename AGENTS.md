@@ -692,7 +692,9 @@ stiff sensitivity system; this is what to know before touching the code.
   publishes inside its steps, from the continuous extension, its slopes
   from the extension's derivative (`publish_at`); only in one launch.
   `save_ends` gives a block the solve's first and last save times alone
-  (`_flat_primals`). The tail node goes after the last, NaN when the lane
+  (`_flat_primals`). `save_states` (`System.save_states`, the kernel's
+  `PICKED` flag) evaluates only the hook's states at a save, from
+  `_rodas5P.picked_dense`, NaN in the others. The tail node goes after the last, NaN when the lane
   failed or ran out of `max_nodes`. All
   publishers share one table, each at its own rows, and a reader takes a
   row per upstream (`rows` is `(N, n_upstreams)`, `System.upstreams` the

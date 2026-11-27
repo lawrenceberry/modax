@@ -132,96 +132,57 @@ emissions are tested against each other and required to agree bit for bit.
 
 ## Composing solves
 
-Some ensembles read the same functions of time in many trajectories, such as
-a background that depends on a few parameters under perturbations that
-depend on all of them. One system would integrate the background in every
-trajectory and put its states in every Jacobian. Instead, give
-{py:func}`modax.solve` a list of {py:class}`modax.Block`s. A block that
-`reads` others takes their outputs at `t` as a fourth argument, `u`. A
-block's outputs are what `solve` would return for it: its save hook's
-quantities, or its state when it has no hook.
+Some stiff systems contain a block of equations that couples one way to many
+other components in the state. modax can integrate such a system as several
+*blocks*, each with its own steps and, if need be, its own method, instead
+of as one system.
 
 ```python
-import jax
-import jax.numpy as jnp
+import math
 import modax
+from modax import Block
 
-def background(y, t, p):               # b' = -a b
-    return (-p[0] * y[0],)
+def thermal(y, t, p):                      # an upstream block: states y, parameters p
+    return (-p[0] * y[0] + math.cos(t),)
 
-def kept(y, t, p):                     # what the reader needs of it
-    return (y[0], y[0] * y[0])
+def published(y, t, p):                    # what downstream blocks require of it
+    return (math.sin(y[0]), y[0] * t)
 
-def reader(y, t, p, u):                # p = (a, k), u = kept at t
-    return (-p[1] * y[0] + u[0], u[1] - y[1])
+def main_rhs(y, t, p, u):                  # u: the upstream outputs at t, in order
+    return (-p[1] * (y[0] - u[0]) + u[1],)
 
-a = jnp.array([[0.4], [1.0], [2.0]])   # three backgrounds, (3, 1)
-k = jnp.array([[[0.3]], [[3.0]]])      # two readers of each, (2, 1, 1)
-# any pytree: the leaves concatenate into the row, so {"a": a, "k": k},
-# whose leaves come in key order, gives the same p = (a, k)
-params = (a, k)
-bg = modax.Block(background, save_hook=kept)
-blocks = [bg, modax.Block(reader, reads=bg)]
-(b, q), y = modax.solve(blocks, (jnp.ones((3, 1)), jnp.zeros(2)), t_span, params)
-# b is (3, n_save, 1), q (3, n_save, 2) and y (2, 3, n_save, 2)
+driver = Block(thermal, save_hook=published)
+main = Block(main_rhs, reads=driver)
+q, y = modax.solve([driver, main], (y0_driver, y0_main), t_span, params)
 ```
 
-The blocks form any graph without loops. A block may read several others,
-`reads=(bg, other)`, and then `u` holds the first one's outputs followed by
-the next's. Several blocks may read one, and a block may read some and be
-read by others. The list may come in any order, and `solve` returns one
-entry per block in that order.
+A {py:class}`modax.Block` is a set of states with a right-hand side of its
+own. It may `read` other blocks, whose outputs it receives at `t` as the
+tuple `u` (block after block, in the order of `reads`). A block's outputs
+are its save hook's quantities, or its states when it has no hook. The
+blocks form a directed acyclic graph: nothing feeds back. `solve` takes them
+as a list in any order, with one `y0` per block, and returns one result per
+block in the same order. Every block reads `params` as the same row, and
+each carries its own `sparsity`, the pattern of its right-hand side with
+respect to its own states.
 
-Each block has its own method, sparsity pattern, save hook and ensemble.
-All of them read `params` as the same row, its leaves concatenated. A
-block's batch shape is that of its `y0` and `t_span` broadcast with those of
-the blocks it reads, and a block that nothing reads also broadcasts every
-parameter's. Here the background's is `(3,)` and the reader's `(2, 3)`, so
-reader trajectory `(k, r)` reads background trajectory `r`. A parameter
-that would widen a block's batch shape, as `k` would the background's, has
-no single value for its trajectories, and its row holds NaN there.
-
-Between two of a block's nodes its readers see the cubic Hermite polynomial
-through the outputs and their slopes there. Both are exact: the kernel takes
-the slope of $q(y(t), t, p)$ as one forward-mode sweep along the rates,
-$\dot q = \partial_y q \, f + \partial_t q$. A block's own steps therefore
-set its readers' accuracy, with an error of order $h^4$ in their size, and
-no grid of samples has to be chosen. A trajectory publishes at most
-`max_nodes` nodes, 2048 by default. One that runs out stops, and its readers
-stop with it, their remaining saves NaN.
-
-A block whose steps follow some states can step over a fast change in an
-output its readers need, one that no state of its own resolves. Give it
-`node_times`, a fixed increasing array, and it also publishes at those times
-inside its steps, from its continuous extension: the values, and the slopes
-from the extension's derivative, with no right-hand side to evaluate. Its
-readers then see the outputs at least that densely, and `max_nodes` must
-cover these nodes too. A block whose readers take all they need from its
-nodes and whose own saves nobody reads can save at the ends alone,
-`save_ends=True`, which spares it the continuous extension and save hook at
-every save time.
-
-All the blocks share one kernel launch. Each block's trajectories take the
-CUDA blocks after those of the blocks it reads, and a reader waits until its
-upstreams have published the nodes its next step needs, so readers integrate
-while their upstreams are still running.
-
-Derivatives pass through every block. A parameter that several read is one
-input: forward mode carries its tangent through all of them, and reverse mode
-launches a unit direction per moving input of the solve and transposes the
-resulting Jacobian, as for a single system.
+Each block may use a different method, and the blocks step independently:
 
 ```python
-def loss(a, k):
-    _, y = modax.solve(blocks, (jnp.ones((3, 1)), jnp.zeros(2)), t_span, (a, k))
-    return jnp.sum(y[..., -1, 0] ** 2)
+from modax import Block, Rodas5P, Tsit5
 
-jax.grad(loss, argnums=(0, 1))(a, k)
+background = Block(expansion, save_hook=rates, method=Tsit5())
+thermal = Block(recombination, reads=background, save_hook=opacity,
+                method=Rodas5P())
+main = Block(boltzmann, reads=(background, thermal), sparsity=pattern,
+             method=Rodas5P(lu_precision="fp32"))
+
+blocks = [background, thermal, main]
+sol = modax.solve(blocks, (y0_bg, y0_th, y0_main), t_span, params,
+                  rtol=1e-4, atol=1e-4)
 ```
 
-Reverse mode moves every initial state it is given as a column of its own.
-When a few parameters set the initial states, as a cosmology sets the modes'
-initial conditions, those columns can be large and cancel in the physical
-combination, which magnifies each column's integration error. Wrap the
-function of the few parameters in {py:func}`modax.by_forward_mode`, which
-answers reverse mode with a `jax.jacfwd`, a column per parameter.
+All the blocks run in one kernel launch, and a reader waits only for the
+upstream steps its next step needs. Between two of a block's steps its
+readers see the cubic Hermite polynomial through its outputs and their exact
+slopes, so the block's own step control sets their accuracy.
