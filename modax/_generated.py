@@ -42,7 +42,7 @@ from modax import (
 )
 from modax import _rodas5P as R
 from modax import _tsit5 as T
-from modax._codegen import compile_device_source, exec_source
+from modax._codegen import compile_device_source, exec_source, tuple_store
 from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
@@ -439,14 +439,12 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
         else as_cuda_device(system.hook)
     )
     width = n_out * (1 + ns)
+    put = tuple_store(n_out)
     if ns == 0:
 
         @cuda.jit(device=True)
         def save_hook(save_idx, y, t, p_local, acc, pbuf, hseed):
-            values = fn(y, t, p_local)
-            base = n_out * save_idx
-            for j in range(n_out):
-                acc[base + j] = values[j]
+            put(fn(y, t, p_local), acc, n_out * save_idx)
 
         return save_hook
 
@@ -454,10 +452,8 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
 
     @cuda.jit(device=True)
     def save_hook_and_tangents(save_idx, y, t, p_local, acc, pbuf, hseed):
-        values = fn(y[0:n], t, p_local)
         base = width * save_idx
-        for j in range(n_out):
-            acc[base + j] = values[j]
+        put(fn(y[0:n], t, p_local), acc, base)
         tan = cuda.local.array(n_out, _precision.REAL_T)
         for kk in range(ns):
             column = n + kk * n
@@ -500,15 +496,14 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
     )
     tangent_of = make_tangent(fn, m, n, P_LOCAL)
     block = 1 + 2 * m
+    put = tuple_store(m)
     if ns == 0:
 
         @cuda.jit(device=True)
         def publish(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
             write(y, t, p_local, fz, pbuf, hseed, zero)
-            values = fn(y[0:n], t, p_local)
             nodes[c, 0] = t
-            for j in range(m):
-                nodes[c, 1 + j] = values[j]
+            put(fn(y[0:n], t, p_local), nodes[c], 1)
             tan = cuda.local.array(m, _precision.REAL_T)
             tangent_of(tan, y[0:n], t, p_local, fz[0:n], 1.0, zero[0:P_LOCAL])
             for j in range(m):
@@ -521,10 +516,8 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
     @cuda.jit(device=True)
     def publish_with_tangents(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
         write(y, t, p_local, fz, pbuf, hseed, zero)
-        values = fn(y[0:n], t, p_local)
         nodes[c, 0] = t
-        for j in range(m):
-            nodes[c, 1 + j] = values[j]
+        put(fn(y[0:n], t, p_local), nodes[c], 1)
         tan = cuda.local.array(m, _precision.REAL_T)
         tangent_of(tan, y[0:n], t, p_local, fz[0:n], 1.0, zero[0:P_LOCAL])
         for j in range(m):
@@ -786,6 +779,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     P_LOCAL = plan.p_local
     lu_dtype = np.float32 if meth.lu_fp32 else _precision.REAL_NP
     rhs = _wrap_rhs(plan)
+    put_rates = tuple_store(n)
     tangent = make_tangent(rhs, n, n, P_LOCAL)
     # None without directions; the device code calls it only in branches it
     # compiles for a system with some, which ty cannot see.
@@ -826,9 +820,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
 
         @cuda.jit(device=True)
         def write(z, t, p_local, out, pbuf, hseed, zero):
-            values = rhs(z, t, p_local)
-            for j in range(n):
-                out[j] = values[j]
+            put_rates(rhs(z, t, p_local), out, 0)
             tan = cuda.local.array(n, _precision.REAL_T)
             for kk in range(ns):
                 base = n + kk * n
@@ -865,9 +857,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
 
         @cuda.jit(device=True)
         def write(z, t, p_local, out, pbuf, hseed, zero):
-            values = rhs(z, t, p_local)
-            for j in range(n):
-                out[j] = values[j]
+            put_rates(rhs(z, t, p_local), out, 0)
 
         @cuda.jit(device=True)
         def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):

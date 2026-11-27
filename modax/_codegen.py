@@ -10,6 +10,7 @@ of the text they produce, and this module does it in one place.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import linecache
 from typing import Mapping, Sequence
@@ -39,6 +40,20 @@ def compile_device_source(
     costs the kernel nothing measurable.
     """
     return cuda.jit(device=True, inline=inline)(exec_source(name, lines, namespace))
+
+
+@functools.cache
+def tuple_store(n: int) -> MLIRDispatcher:
+    """``store(values, out, base)``: ``out[base + j] = values[j]`` for a tuple of ``n``, every index a literal.
+
+    A loop indexes the tuple, whose elements sit in registers, at run time,
+    and that compiles to a binary search over the elements for each one. On
+    DISCO-EB's right-hand side, copied eight times a step, it was a third of
+    the kernel's instructions.
+    """
+    lines = ["def store(values, out, base):"]
+    lines += [f"    out[base + {j}] = values[{j}]" for j in range(n)]
+    return compile_device_source("store", lines)
 
 
 def exec_source(
