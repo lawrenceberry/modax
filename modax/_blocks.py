@@ -76,9 +76,18 @@ class Block:
             reads others. They are also what the block's readers read.
         save_history: ``False`` keeps the final state alone.
         max_nodes: The most nodes a trajectory of the block publishes for
-            its readers, its start and its accepted steps. A trajectory that
-            runs out stops, and its readers with it, their remaining saves
-            not numbers.
+            its readers: its start, its accepted steps and its ``node_times``.
+            A trajectory that runs out stops, and its readers with it, their
+            remaining saves not numbers.
+        node_times: Times, increasing and known when the solve is traced,
+            at which the block also publishes nodes inside its steps, from
+            its continuous extension: values and slopes, with no right-hand
+            side to evaluate. A reader then
+            sees the outputs at least this densely, wherever the block's own
+            steps are longer. ``None`` publishes at the steps alone.
+        save_ends: Save at the first and last of the solve's times alone,
+            for a block whose readers take all they need from its nodes:
+            its history and hook values are then at those two times.
     """
 
     rhs: OdeFn
@@ -88,6 +97,8 @@ class Block:
     save_hook: SaveHook | None = None
     save_history: bool = True
     max_nodes: int = 2048
+    node_times: ArrayLike | None = None
+    save_ends: bool = False
 
     @property
     def upstreams(self) -> tuple[Block, ...]:
@@ -176,6 +187,8 @@ class _Node:
     links: tuple[tuple[int, np.ndarray], ...]  # (upstream, its row per trajectory)
     # every ancestor's row per trajectory, the node's own included
     lineage: dict[int, np.ndarray] = field(default_factory=dict)
+    node_times: np.ndarray | None = None  # where it publishes inside its steps
+    save_ends: bool = False  # it saves at the solve's first and last times alone
 
     @property
     def n(self) -> int:
@@ -287,6 +300,8 @@ def _sequential(graph: _Graph, specs, arrays) -> list[Raw]:
     """One launch per node, upstream first, each reader reading the finished table."""
     from modax._solve import _run
 
+    if any(node.system.dense_nodes for node in graph.nodes):
+        raise NotImplementedError("node_times needs the blocks in one launch")
     out, tables = [], []
     width = 1
     for k, (node, spec, (y0, t, p)) in enumerate(zip(graph.nodes, specs, arrays)):
@@ -371,6 +386,9 @@ def _concurrent(graph: _Graph, specs, arrays) -> list[Raw]:
         if node.reads:
             arrays_in.append(jnp.asarray(graph.rows(k)))
             kinds.append(ABI_ARRAY)
+        if node.system.dense_nodes:
+            arrays_in.append(jnp.asarray(node.node_times))
+            kinds.append(ABI_ARRAY)
         counter = jax.ShapeDtypeStruct((x.n,), jnp.int32)
         n_save = x.n_save if node.options.save_history else 1
         hook = node.system.n_hook * d * x.n_save
@@ -418,6 +436,8 @@ def _graph_launch(systems, n_params, options, ns):
         argtypes += [real[:, ::1], real[::1], real[:, ::1], real[:, ::1], i32]
         if system.n_inputs:
             argtypes.append(i32[:, ::1])
+        if system.dense_nodes:
+            argtypes.append(real[::1])
     argtypes += [real[:, :, ::1], i32[::1]]
     for _ in systems:
         argtypes += list(solver_argtypes()[9:])  # hist, the counters, the hook's rows
@@ -432,9 +452,10 @@ def _flat_primals(graph: _Graph, y0s, t_span, leaves) -> list[jax.Array]:
     """Every node's ``y0``, save times and parameter row for the launch, in node order."""
     out = []
     for node, y0 in zip(graph.nodes, y0s):
+        times = t_span[..., jnp.array([0, -1])] if node.save_ends else t_span
         out += [
             _flat(y0, node.batch),
-            t_span if t_span.ndim == 1 else _flat(t_span, node.batch),
+            times if times.ndim == 1 else _flat(times, node.batch),
             _row(leaves, node.batch, node.foreign),
         ]
     return out
@@ -873,8 +894,18 @@ def solve_blocks(
         pattern = (
             None if block.sparsity is None else normalize_sparsity(block.sparsity, n)
         )
+        # nodes inside the steps only for a block someone reads
+        dense = block.node_times is not None and i in read
         system = _system(
-            block.rhs, n, pattern, block.save_hook, n_hook, outputs, m, widths_in
+            block.rhs,
+            n,
+            pattern,
+            block.save_hook,
+            n_hook,
+            outputs,
+            m,
+            widths_in,
+            dense,
         )
         options = KernelOptions(
             method=method,
@@ -897,6 +928,10 @@ def solve_blocks(
                 foreign=foreign,
                 links=links,
                 lineage=lineage,
+                node_times=None
+                if not dense
+                else np.asarray(block.node_times, _precision.REAL_NP),
+                save_ends=bool(block.save_ends),
             )
         )
 

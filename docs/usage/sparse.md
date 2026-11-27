@@ -190,6 +190,17 @@ no grid of samples has to be chosen. A trajectory publishes at most
 `max_nodes` nodes, 2048 by default. One that runs out stops, and its readers
 stop with it, their remaining saves NaN.
 
+A block whose steps follow some states can step over a fast change in an
+output its readers need, one that no state of its own resolves. Give it
+`node_times`, a fixed increasing array, and it also publishes at those times
+inside its steps, from its continuous extension: the values, and the slopes
+from the extension's derivative, with no right-hand side to evaluate. Its
+readers then see the outputs at least that densely, and `max_nodes` must
+cover these nodes too. A block whose readers take all they need from its
+nodes and whose own saves nobody reads can save at the ends alone,
+`save_ends=True`, which spares it the continuous extension and save hook at
+every save time.
+
 All the blocks share one kernel launch. Each block's trajectories take the
 CUDA blocks after those of the blocks it reads, and a reader waits until its
 upstreams have published the nodes its next step needs, so readers integrate

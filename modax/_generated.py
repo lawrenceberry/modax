@@ -83,6 +83,9 @@ class System:
         upstreams: How many inputs each upstream supplies, empty for a system
             that reads none. ``u`` holds the first upstream's, then the
             next's, each read from that upstream's rows of the table.
+        dense_nodes: Whether the kernel also publishes nodes at given times
+            inside its steps, from its continuous extension (the kernel's
+            ``node_times`` argument).
     """
 
     rhs: Callable[..., tuple[float, ...]]
@@ -93,6 +96,7 @@ class System:
     outputs: Callable[..., tuple[float, ...]] | None = None
     n_outputs: int = 0
     upstreams: tuple[int, ...] = ()
+    dense_nodes: bool = False
 
     @property
     def n_inputs(self) -> int:
@@ -466,8 +470,14 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
     return save_hook_and_tangents
 
 
-def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
-    """The kernel's node writer: the system's outputs and their slopes at a step's end.
+def _make_publisher(
+    plan: _Plan, write, seed
+) -> tuple[MLIRDispatcher, MLIRDispatcher] | None:
+    """The kernel's node writers: the system's outputs and their slopes, ``(publish, publish_at)``.
+
+    ``publish(c, y, t, ...)`` takes the rates from the right-hand side, at a
+    step's end, and ``publish_at(c, y, t, ..., fz)`` from the caller, at a
+    time inside a step whose continuous extension gives them.
 
     Node ``c`` of the lane's row holds, for the values and then for every
     direction, a time (the values' alone is meaningful), the ``m`` outputs
@@ -495,13 +505,11 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
         else as_cuda_device(system.outputs)
     )
     tangent_of = make_tangent(fn, m, n, P_LOCAL)
-    block = 1 + 2 * m
     put = tuple_store(m)
     if ns == 0:
 
         @cuda.jit(device=True)
-        def publish(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
-            write(y, t, p_local, fz, pbuf, hseed, zero)
+        def publish_at(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
             nodes[c, 0] = t
             put(fn(y[0:n], t, p_local), nodes[c], 1)
             tan = cuda.local.array(m, _precision.REAL_T)
@@ -509,13 +517,25 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
             for j in range(m):
                 nodes[c, 1 + m + j] = tan[j]
 
-        return publish
+    else:
+        publish_at = _publisher_with_tangents(fn, tangent_of, seed, plan, put)
 
+    @cuda.jit(device=True)
+    def publish(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
+        write(y, t, p_local, fz, pbuf, hseed, zero)
+        publish_at(c, y, t, p_local, nodes, pbuf, hseed, zero, fz)
+
+    return publish, publish_at
+
+
+def _publisher_with_tangents(fn, tangent_of, seed, plan: _Plan, put) -> MLIRDispatcher:
+    """``publish_at`` of a system with directions: the values' node, then every direction's."""
+    n, ns, m, P_LOCAL = plan.n, plan.ns, int(plan.system.n_outputs), plan.p_local
+    block = 1 + 2 * m
     second_of = make_second_tangent(fn, m, n, P_LOCAL)
 
     @cuda.jit(device=True)
     def publish_with_tangents(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
-        write(y, t, p_local, fz, pbuf, hseed, zero)
         nodes[c, 0] = t
         put(fn(y[0:n], t, p_local), nodes[c], 1)
         tan = cuda.local.array(m, _precision.REAL_T)
@@ -1238,7 +1258,10 @@ def _make_run(
     table_eval, hermite = fn.get("table_eval", absent), fn.get("hermite", absent)
     pieces_eval = fn.get("pieces_eval", absent)
     publish, tail = fn.get("publish", absent), fn.get("tail", absent)
+    publish_at = fn.get("publish_at", absent)
     PUBLISH = plan.system.outputs is not None
+    # nodes inside the steps too, at ``grid``'s times
+    DENSE = PUBLISH and plan.system.dense_nodes
 
     # the controller of each method: its error order, gains and step-ratio bounds
     E1_R, E2_R, E3_R = meth.rodas_gains.exponents(R.ORDER)
@@ -1282,6 +1305,7 @@ def _make_run(
         nodes,
         node_count,
         progress,
+        grid,
     ):
         # the lanes of this warp that hold a trajectory: every one of them votes below
         lane_mask = cuda.ballot_sync(0xFFFFFFFF, i < y0.shape[0])  # ty: ignore[unresolved-attribute]
@@ -1399,6 +1423,10 @@ def _make_run(
             nc = 0
             full = False
             publish(0, y, t, p_local, nodes[i], pbuf, hseed, zero, fz)
+        if DENSE:
+            # the next of grid's times to publish, and the state there
+            gi = 0
+            yg = cuda.local.array(size, real)
             if WRITES:
                 cuda.threadfence()  # ty: ignore[unresolved-attribute]
                 cuda.atomic.exch(node_count, i, 1)  # ty: ignore[unresolved-attribute]
@@ -1549,10 +1577,16 @@ def _make_run(
                 saves = save_idx < n_save and times[save_idx] <= t_end + 1e-12 * max(
                     1.0, math.fabs(times[save_idx])
                 )
+                inner = False
+                if DENSE:
+                    while gi < grid.shape[0] and grid[gi] <= t_old:
+                        gi += 1
+                    inner = gi < grid.shape[0] and grid[gi] < t_end
                 if IMPLICIT:
                     # The continuous extension's three stage combinations, once a step that
-                    # saves. work and dT are free until the next step rewrites them.
-                    if rodas and saves:
+                    # saves or publishes inside. work and dT are free until the next step
+                    # rewrites them.
+                    if rodas and (saves or inner):
                         for jj in range(size):
                             work[jj] = (
                                 25.948786856663858 * k[0, jj]
@@ -1642,6 +1676,46 @@ def _make_run(
                             hseed,
                         )
                     save_idx += 1
+                if DENSE:
+                    # Nodes at grid's times inside the step, from the continuous extension, the
+                    # rates its derivative, so no right-hand side runs. Two nodes stay free: the
+                    # step's end and the tail. Readers see them with the step's end, whose count
+                    # follows the fence after it.
+                    while (
+                        gi < grid.shape[0]
+                        and grid[gi] < t_end
+                        and nc + 3 < nodes.shape[1]
+                    ):
+                        theta = (grid[gi] - t_old) / dt_use
+                        theta1 = 1.0 - theta
+                        if IMPLICIT:
+                            if rodas:
+                                for jj in range(size):
+                                    y_new = u[jj] + k[7, jj]
+                                    inside = work[jj] + theta * (
+                                        dT[jj] + theta * h3[jj]
+                                    )
+                                    yg[jj] = theta1 * y[jj] + theta * (
+                                        y_new + theta1 * inside
+                                    )
+                                    slope = dT[jj] + 2.0 * theta * h3[jj]
+                                    fz[jj] = (
+                                        y_new
+                                        - y[jj]
+                                        + (theta1 - theta) * inside
+                                        + theta * theta1 * slope
+                                    ) / dt_use
+                        if EXPLICIT:
+                            if not rodas:
+                                tdense(y, tk, dt_use, theta, tfb)
+                                for jj in range(size):
+                                    yg[jj] = tfb[jj]
+                                write(yg, grid[gi], p_local, fz, pbuf, hseed, zero)
+                        nc += 1
+                        publish_at(
+                            nc, yg, grid[gi], p_local, nodes[i], pbuf, hseed, zero, fz
+                        )
+                        gi += 1
                 if IMPLICIT:
                     if rodas:
                         if AUTO:
@@ -1762,7 +1836,7 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
         f"def kernel({params}):",
         f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
         f"    run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
-        f"{published or 'hist, accepted_out'}, accepted_out)",
+        f"{published or 'hist, accepted_out'}, accepted_out, times_all)",
     ]
     kernel = exec_source("kernel", lines, {"run": run, "cuda": cuda})
     return kernel
@@ -1776,7 +1850,8 @@ def _build(system: System, n_params: int, options):
     meth = resolve_method(plan, options)
     fn: dict[str, Any] = dict(_step_functions(plan, meth))
     fn["save_hook"] = _make_hook(plan, fn["seed"])
-    fn["publish"] = _make_publisher(plan, fn["write"], fn["seed"])
+    writers = _make_publisher(plan, fn["write"], fn["seed"])
+    fn["publish"], fn["publish_at"] = (None, None) if writers is None else writers
     if fn["publish"] is not None:
         fn["tail"] = tail_fn(int(system.n_outputs), 1 + plan.ns)
     if plan.m:
@@ -1848,6 +1923,8 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         header += [f"y0_{k}", f"t_{k}", f"p_{k}", f"w_{k}", f"trows_{k}"]
         if reads:
             header.append(f"rows_{k}")
+        if system.dense_nodes:
+            header.append(f"g_{k}")
         outs = [f"hist_{k}", f"acc_{k}", f"rej_{k}", f"loop_{k}", f"hook_{k}"]
         outputs += outs
         bounds += [
@@ -1863,7 +1940,8 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
             f"    if b >= start_{k} and b < start_{k + 1}:",
             f"        run_{k}((b - start_{k}) * {tpb} + cuda.threadIdx.x, y0_{k}, t_{k},",
             f"              p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, {table},",
-            f"              {', '.join(outs)}, {written}, {progress})",
+            f"              {', '.join(outs)}, {written}, {progress}, "
+            f"{f'g_{k}' if system.dense_nodes else f't_{k}'})",
         ]
     body = bounds + branches
     lines = [f"def kernel({', '.join(header + outputs)}):", *body]

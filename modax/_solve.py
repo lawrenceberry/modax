@@ -378,13 +378,16 @@ def _system(
     outputs: SaveHook | None = None,
     n_outputs: int = 0,
     upstreams: tuple[int, ...] = (),
+    dense_nodes: bool = False,
 ) -> System:
     """The generated kernel's system, the same object for the same arguments.
 
     The kernel builder caches on the system, so a fresh one would mean a
     fresh compile on every solve.
     """
-    return System(rhs, n, pattern, hook, n_hook, outputs, n_outputs, upstreams)
+    return System(
+        rhs, n, pattern, hook, n_hook, outputs, n_outputs, upstreams, dense_nodes
+    )
 
 
 def _run(

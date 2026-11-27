@@ -124,6 +124,42 @@ def test_a_block_without_a_hook_publishes_its_state():
     np.testing.assert_allclose(z[..., 0], expected, atol=5e-6)
 
 
+def coarse_upstream(node_times=None, save_ends=False):
+    """The upstream with its error counting for little, so it steps far, and the reader."""
+    up = Block(
+        upstream, save_hook=quantities, node_times=node_times, save_ends=save_ends
+    )
+    return [up, Block(reader, reads=up)]
+
+
+COARSE = dict(error_weights=(jnp.full((1,), 1e-4), None))
+
+
+def test_node_times_densify_what_the_reader_reads():
+    """Nodes from the upstream's continuous extension serve the reader between its long steps."""
+    _, alone = solve(blocks_=coarse_upstream(), **COARSE)
+    _, dense = solve(blocks_=coarse_upstream(np.linspace(0.0, 2.0, 81)), **COARSE)
+    alone, dense = np.max(np.abs(alone - exact())), np.max(np.abs(dense - exact()))
+    assert dense < alone / 10, (alone, dense)
+
+
+def test_save_ends_keeps_the_first_and_last_saves():
+    (b, kept), rd = solve(blocks_=coarse_upstream(save_ends=True))
+    ends = T_SPAN[jnp.array([0, -1])]
+    assert b.shape == (3, 2, 1) and kept.shape == (3, 2, 2)
+    np.testing.assert_allclose(b[:, :, 0], jnp.exp(-A * ends), atol=1e-7)
+    # the reader reads the nodes, not the saves
+    np.testing.assert_allclose(rd, exact(), atol=5e-6)
+
+
+def test_node_times_need_one_launch(monkeypatch):
+    from modax import _blocks
+
+    monkeypatch.setattr(_blocks, "CONCURRENT", False)
+    with pytest.raises(NotImplementedError):
+        solve(blocks_=coarse_upstream(np.linspace(0.0, 2.0, 9)))
+
+
 def test_one_launch_matches_one_per_block(monkeypatch):
     from modax import _blocks
 

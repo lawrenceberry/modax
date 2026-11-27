@@ -687,8 +687,13 @@ stiff sensitivity system; this is what to know before touching the code.
   slopes, `D q [(f, 1, 0)]`, and for each direction the tangent `D q [(s,
   0, dp)]` and its slope `D2 q [(s, 0, dp), (f, 1, 0)] + D q [(s', 0, 0)]`.
   A block that reads and publishes wraps its outputs with its inputs
-  (`_wrap`), so the time sweep takes in `du/dt`. The tail node goes after
-  the last, NaN when the lane failed or ran out of `max_nodes`. All
+  (`_wrap`), so the time sweep takes in `du/dt`. With `node_times`
+  (`System.dense_nodes`, the kernel's `grid` argument) a block also
+  publishes inside its steps, from the continuous extension, its slopes
+  from the extension's derivative (`publish_at`); only in one launch.
+  `save_ends` gives a block the solve's first and last save times alone
+  (`_flat_primals`). The tail node goes after the last, NaN when the lane
+  failed or ran out of `max_nodes`. All
   publishers share one table, each at its own rows, and a reader takes a
   row per upstream (`rows` is `(N, n_upstreams)`, `System.upstreams` the
   widths). `params` is one row for every block. A block's batch is its
