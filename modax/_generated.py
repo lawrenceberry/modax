@@ -1112,31 +1112,26 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
 
         return stage
 
+    # ``u`` after stage ``s``, every index a literal: ``y + sum_k a[s, k] k_k`` for the
+    # first five, ``u + k_s`` after. A loop over the state, which the compiler leaves
+    # rolled past some forty elements, keeps k, y and u in local memory for the whole
+    # step: DISCO's 48-state P(k) had them there, its 42-state spectra in registers.
     def make_advance(s):
-        a_row = a_rows[s]
+        lines = ["def advance(u, y, k_stages):"]
+        for j in range(size):
+            if s < 5:
+                acc = " + ".join(
+                    f"{c!r} * k_stages[{r}, {j}]" for r, c in enumerate(a_rows[s])
+                )
+                lines.append(f"    u[{j}] = y[{j}] + ({acc})")
+            else:
+                lines.append(f"    u[{j}] = u[{j}] + k_stages[{s}, {j}]")
+        return compile_device_source("advance", lines)
 
-        @cuda.jit(device=True)
-        def advance(u, y, k_stages):
-            for j in range(size):
-                acc = a_row[0] * k_stages[0, j]
-                for k in range(1, s + 1):
-                    acc += a_row[k] * k_stages[k, j]
-                u[j] = y[j] + acc
-
-        return advance
-
-    first_five = _select(
-        "first_five", [make_advance(s) for s in range(5)], "u, y, k_stages"
-    )
-
-    @cuda.jit(device=True)
-    def advance(s, u, y, k_stages):
-        """``u`` after stage ``s``: ``y + sum_k a[s, k] k_k`` for the first five, ``u + k_s`` after."""
-        if s < 5:
-            first_five(s, u, y, k_stages)
-        else:
-            for j in range(size):
-                u[j] += k_stages[s, j]
+    advances = [make_advance(s) for s in range(7)]
+    # the loop picks one by the stage number; the unrolled steps call each by name, since
+    # numba copies a callee whole into every call site before it prunes the dead branches
+    advance = _select("advance", advances, "u, y, k_stages")
 
     # The eight stages unrolled into the step, and the step into the kernel. The
     # compiler shares what stages at one time compute, and DISCO's perturbations,
@@ -1147,7 +1142,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     for s in range(8):
         lines.append(f"    f{s}({args})")
         if s < 7:
-            lines.append(f"    advance({s}, u, y, k_stages)")
+            lines.append(f"    a{s}(u, y, k_stages)")
             lines.append(
                 f"    write(u, t + {float(T_AFTER[s])!r} * dt_use, p_local, work, pbuf, hseed, zero)"
             )
@@ -1155,7 +1150,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         "run_stages",
         lines,
         {
-            "advance": advance,
+            **{f"a{s}": a for s, a in enumerate(advances)},
             "write": write,
             **{f"f{s}": stage for s, stage in enumerate(stages)},
         },
@@ -1195,13 +1190,16 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
             f"    g{s}(u, t + {float(stage_t[s])!r} * dt_use, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv)"
         )
         if s < 7:
-            lines.append(f"    advance({s}, u, y, k_stages)")
+            lines.append(f"    a{s}(u, y, k_stages)")
     # None without fusion; its call sits in a branch the compiler prunes
     run_fused: Any = (
         compile_device_source(
             "run_fused",
             lines,
-            {"advance": advance, **{f"g{s}": g for s, g in enumerate(fused_stages)}},
+            {
+                **{f"a{s}": a for s, a in enumerate(advances)},
+                **{f"g{s}": g for s, g in enumerate(fused_stages)},
+            },
         )
         if FUSED
         else None

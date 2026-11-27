@@ -58,12 +58,12 @@ class Rodas5P:
             with a short right-hand side the unrolled stages run faster.
         fuse_stages: Evaluate each unrolled stage's right-hand side straight
             into the stage's rows, every index a literal, instead of through a
-            buffer (``True``), sparing a store and a load per state and stage.
-            Whether it wins rests on how ptxas allocates the whole kernel's
-            registers: DISCO's spectra and massive-neutrino kernels ran 5 to
-            25 percent faster, its 42-state P(k) kernel at 128 cosmologies a
-            fifth slower, and the build takes longer. Without sensitivities
-            and ``stage_loop`` only.
+            buffer (``True``). With every access to the stage vectors a
+            literal, the compiler keeps them in registers and ptxas spills
+            what it must, in place of arrays in local memory: DISCO's solves
+            at 128 cosmologies ran 20 to 35 percent faster. The build takes a
+            few seconds longer. Without sensitivities and ``stage_loop``
+            only.
 
     Raises:
         ValueError: If ``lu_precision`` or ``ordering`` is not one of the values

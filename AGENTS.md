@@ -751,10 +751,13 @@ stiff sensitivity system; this is what to know before touching the code.
   dynamic instructions. `Rodas5P(fuse_stages=True)` (`run_fused`) generates
   each unrolled stage as one function that takes the right-hand side's tuple
   straight into its rows of `k`, every index a literal, with no `work`
-  buffer between. Its effect rests on ptxas's register allocation for the
-  whole kernel: DISCO-EB's spectra kernel lost a kilobyte of stack and ran a
-  fifth faster, its 42-state P(k) kernel gained half a kilobyte and ran a
-  fifth slower. Without sensitivities a stage is solved in its own row of
+  buffer between. With the advances literal too (`make_advance`, each
+  called by name: numba copies a `_select` whole into every call site before
+  pruning it), every access to `k`, `u` and `y` in the step is a literal, and
+  LLVM promotes them out of local memory: DISCO-EB's spectra kernel kept 160
+  bytes of local arrays in place of 2 kB, and its solves at 128 cosmologies
+  ran 20 to 35 percent faster. A loop over a 48-state vector, which LLVM
+  left rolled, had kept them all in memory. Without sensitivities a stage is solved in its own row of
   `k` either way (`IN_PLACE`), and the Jacobian writer clears only the
   LU's fill-in. A reader's generated wrappers that return more than one value,
   the sparse LU, the Jacobian writer and the waits stay out of line
