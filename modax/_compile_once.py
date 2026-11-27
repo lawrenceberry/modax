@@ -11,12 +11,9 @@ kernel that costs some 6 s of a 36 s build.
 :func:`install` makes the typing-time compile use the name lowering will ask
 for, so lowering finds it cached. If a call's argument types fold differently
 in the two places, the names differ and the callee compiles twice as before.
-Set ``MODAX_COMPILE_CALLEES_TWICE=1`` to leave numba-cuda-mlir untouched.
 """
 
 from __future__ import annotations
-
-import os
 
 _INSTALLED: list[bool] = []
 
@@ -24,10 +21,10 @@ _INSTALLED: list[bool] = []
 def install() -> None:
     """Patch ``MLIRDispatcher.get_call_template``, once per process.
 
-    Does nothing when you set ``MODAX_COMPILE_CALLEES_TWICE`` or the installed
-    numba-cuda-mlir lacks the methods the patch relies on.
+    Does nothing when the installed numba-cuda-mlir lacks the methods the
+    patch relies on.
     """
-    if _INSTALLED or os.environ.get("MODAX_COMPILE_CALLEES_TWICE"):
+    if _INSTALLED:
         return
     from numba_cuda_mlir import descriptor
     from numba_cuda_mlir.numba_cuda import typing
@@ -97,10 +94,9 @@ def install_inliner() -> None:
     The patch keeps a function's inlinable IR after the first build (the
     inliner copies it before it changes anything), copies a callee's blocks
     with one memo so its scope is copied once, and skips the second copy,
-    which no caller reads. Set ``MODAX_SLOW_INLINER=1`` to leave numba
-    untouched.
+    which no caller reads.
     """
-    if _INLINER or os.environ.get("MODAX_SLOW_INLINER"):
+    if _INLINER:
         return
     import copy as real_copy
     import threading
