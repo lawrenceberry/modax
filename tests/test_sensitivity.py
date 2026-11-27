@@ -16,7 +16,7 @@ import pytest
 from numba_cuda_mlir import cuda
 
 from modax import Rodas5P, Tsit5, solve
-from modax._sensitivity import SensitivitySpec, augmented_y0, own_params
+from modax._sensitivity import SensitivitySpec, own_params
 
 jax.config.update("jax_enable_x64", True)
 
@@ -139,13 +139,9 @@ def test_spec_error_norm_denominator():
     assert SensitivitySpec(3, 2, 1, error_control=True).n_error == spec.n_aug
 
 
-def test_a_joint_launch_takes_its_row_and_state_joint():
-    """``y0`` arrives as ``[y, dy0_0, ...]`` and the row as ``(p, dp_0, ...)``."""
+def test_a_joint_launch_takes_its_row_joint():
+    """The row arrives as ``(p, dp_0, ...)``."""
     spec = SensitivitySpec(n_vars=2, n_params=3, n_dirs=2)
-    z0 = jnp.ones((5, spec.n_aug))
-    assert augmented_y0(z0, spec) is z0
-    with pytest.raises(ValueError, match="joint initial state"):
-        augmented_y0(jnp.ones((5, 2)), spec)
     assert own_params(spec.row_width, spec) == 3
     assert own_params(7, None) == 7
     with pytest.raises(ValueError, match="parameter row"):

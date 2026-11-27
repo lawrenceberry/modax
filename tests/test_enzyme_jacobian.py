@@ -41,7 +41,7 @@ def evaluate_derivatives(ode_fn, y, t, params):
     params = np.ascontiguousarray(params, dtype=np.float64)
     n, n_vars = y.shape
     n_params = params.shape[1]
-    tangent_of = make_tangent(ode_fn, n_vars, n_params)
+    tangent_of = make_tangent(ode_fn, n_vars, n_vars, n_params)
 
     # The unit and zero directions the sweeps are seeded with, laid out the way
     # the kernel lays them out: row ``c`` is ``e_c`` and the last row is zero.

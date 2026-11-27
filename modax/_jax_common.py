@@ -25,7 +25,6 @@ from modax._sensitivity import (
     RawOutput,
     SensitivitySpec,
     augmented_error_weights,
-    augmented_y0,
 )
 
 
@@ -157,7 +156,6 @@ def prepare_inputs(
     shared = settings.error_weights is None or np.ndim(settings.error_weights) == 1
     weights = build_error_weights(settings.error_weights, 1 if shared else n, n_vars)
     if spec is not None:
-        y0_arr = augmented_y0(y0_arr, spec)
         weights = augmented_error_weights(weights, spec)
     return EnsembleInputs(
         y0=y0_arr,

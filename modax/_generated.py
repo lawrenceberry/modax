@@ -55,8 +55,6 @@ from modax._methods import (
 from modax._numba_common import SAFETY, PIDGains, as_cuda_device
 from modax._sensitivity import (
     SensitivitySpec,
-    make_quantity_second_tangent,
-    make_quantity_tangent,
     make_second_tangent,
     make_tangent,
     own_params,
@@ -458,7 +456,7 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
 
         return save_hook
 
-    tangent_of = make_quantity_tangent(fn, n_out, n, P_LOCAL)
+    tangent_of = make_tangent(fn, n_out, n, P_LOCAL)
 
     @cuda.jit(device=True)
     def save_hook_and_tangents(save_idx, y, t, p_local, acc, pbuf, hseed):
@@ -506,7 +504,7 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
         if plan.m
         else as_cuda_device(system.outputs)
     )
-    tangent_of = make_quantity_tangent(fn, m, n, P_LOCAL)
+    tangent_of = make_tangent(fn, m, n, P_LOCAL)
     block = 1 + 2 * m
     if ns == 0:
 
@@ -524,7 +522,7 @@ def _make_publisher(plan: _Plan, write, seed) -> MLIRDispatcher | None:
 
         return publish
 
-    second_of = make_quantity_second_tangent(fn, m, n, P_LOCAL)
+    second_of = make_second_tangent(fn, m, n, P_LOCAL)
 
     @cuda.jit(device=True)
     def publish_with_tangents(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
@@ -800,10 +798,10 @@ def _step_functions(plan: _Plan, options, R, meth: _Method) -> dict[str, Any]:
     P_LOCAL = plan.p_local
     lu_dtype = np.float32 if meth.lu_fp32 else _precision.REAL_NP
     rhs = _wrap_rhs(plan)
-    tangent = make_tangent(rhs, n, P_LOCAL)
+    tangent = make_tangent(rhs, n, n, P_LOCAL)
     # None without directions; the device code calls it only in branches it
     # compiles for a system with some, which ty cannot see.
-    second: Any = make_second_tangent(rhs, n, P_LOCAL) if ns > 0 else None
+    second: Any = make_second_tangent(rhs, n, n, P_LOCAL) if ns > 0 else None
     rhs_device = as_cuda_device(rhs)
     # -- seeds: the direction's dp plus the Hermite coefficients of the inputs' tangents
     N_DP = plan.n_dp
@@ -1266,7 +1264,7 @@ def _make_run(
     HOOK_READS = HAS_HOOK and READS
     IMPLICIT, EXPLICIT, AUTO = meth.implicit, meth.explicit, meth.kind == "auto"
     ZERO, Y_SAVE = max(P, size), size if HAS_HOOK else 1
-    N_ERROR = size if (options.spec is None or options.spec.error_control) else n
+    N_ERROR = size if options.spec is None else options.spec.n_error
     lu_t = types.float32 if meth.lu_fp32 else _precision.REAL_T
     LU_SIZE, IPIV_SIZE = fn["lu_size"], fn["ipiv"]
     # a function the system lacks is ``None``, and its call sits in a pruned branch

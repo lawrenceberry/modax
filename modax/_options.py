@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from modax._methods import (
     LUPrecision,
@@ -30,19 +30,14 @@ class KernelOptions:
 
     It is hashable and every kernel builder caches on it, so two solves with
     equal options and the same callback share one kernel. :func:`modax.solve`
-    builds it once. The sensitivity rule swaps in ``spec`` and the launch
-    swaps the user's quantities for the kernel's hook, and nothing else
-    changes it.
+    builds it once, and only the sensitivity rule changes it, swapping in
+    ``spec``.
 
     Attributes:
         method: The solve's method.
         trajectories_per_block: Threads per CUDA block, one trajectory each.
         sparsity: The Jacobian's normalised pattern, or ``None``.
         max_registers: The kernel's cap on registers per thread.
-        save_hook: The user's quantities ``(y, t, p) -> tuple`` before the
-            launch, and the kernel's hook ``hook(save_idx, y, t, p_row, acc)``
-            after (:func:`~modax._sensitivity.quantity_hook`).
-        hook_size: The width of each trajectory's hook output row.
         save_history: ``False`` keeps the final state in place of the history.
         cache: Keep the compiled kernel on disk (:mod:`modax._kernel_cache`).
         spec: The forward-sensitivity system to integrate, or ``None``.
@@ -52,8 +47,6 @@ class KernelOptions:
     trajectories_per_block: int = DEFAULT_TRAJECTORIES_PER_BLOCK
     sparsity: Pattern | None = None
     max_registers: int | None = None
-    save_hook: Any = None
-    hook_size: int = 0
     save_history: bool = True
     cache: bool = False
     spec: SensitivitySpec | None = None

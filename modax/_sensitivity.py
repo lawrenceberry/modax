@@ -65,8 +65,7 @@ from jax._src.interpreters.batching import BatchTracer
 from jax._src.interpreters.partial_eval import JaxprTracer
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
-from numba_cuda_mlir import cuda, types
-from numba_cuda_mlir.descriptor import MLIRDispatcher
+from numba_cuda_mlir import types
 from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 from numba_enzyme import jvp
 
@@ -101,14 +100,6 @@ class SensitivitySpec:
     def __post_init__(self) -> None:
         if self.n_dirs < 1:
             raise ValueError("a sensitivity spec must carry at least one direction")
-
-    def check_extents(self, n_vars: int, n_params: int, against: str) -> None:
-        """Raise ValueError unless the spec is for ``n_vars`` states and ``n_params`` parameters."""
-        if self.n_vars != n_vars or self.n_params != n_params:
-            raise ValueError(
-                f"the sensitivity spec is for {self.n_vars} variables and "
-                f"{self.n_params} parameters, {against} {n_vars} and {n_params}"
-            )
 
     @property
     def n_sens(self) -> int:
@@ -158,7 +149,7 @@ def own_params(n_params: int, spec: SensitivitySpec | None) -> int:
 
 @functools.cache
 def _quantity_signature(n_outputs: int, n_vars: int, n_params: int) -> Signature:
-    """The specialisation :func:`quantity_hook` differentiates its quantities in."""
+    """The specialisation the tangents differentiate a function ``(y, t, p)`` in."""
     return types.UniTuple(_precision.REAL_T, n_outputs)(
         types.UniTuple(_precision.REAL_T, n_vars),
         _precision.REAL_T,
@@ -200,34 +191,14 @@ def quantity_count(
 
 
 @functools.cache
-def make_tangent(ode_fn: OdeFn, n_vars: int, n_params: int) -> Tangent:
+def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tangent:
     """``D f(y, t, p)[u]`` in one forward sweep, for any direction.
 
-    The sensitivity right-hand side ``J_y s_b + J_p dp_b`` is the sweep seeded
-    with ``(s_b, 0, dp_b)``. Building it from unit columns would cost
-    ``n_vars + 1`` sweeps.
+    ``fn`` returns ``n_outputs`` values of ``n_vars`` states: the right-hand
+    side, a save hook or a block's outputs. The sensitivity right-hand side
+    ``J_y s_b + J_p dp_b`` is the sweep seeded with ``(s_b, 0, dp_b)``.
+    Building it from unit columns would cost ``n_vars + 1`` sweeps.
     """
-    return make_quantity_tangent(ode_fn, n_vars, n_vars, n_params)
-
-
-@functools.cache
-def make_second_tangent(ode_fn: OdeFn, n_vars: int, n_params: int) -> Tangent:
-    """``D2 f(y, t, p)[u, v] + D f(y, t, p)[w]``, forward over forward.
-
-    The joint system's off-diagonal Jacobian block holds second derivatives of
-    ``ode_fn``. Seeding ``u = (s_b, 0, dp_b)`` and ``v = (w, 0, 0)`` applies that
-    block to ``w`` without forming it, and ``v = (0, 1, 0)`` gives the
-    sensitivity block's ``dF/dt``. numba-enzyme composes ``jvp`` with itself, so
-    this is the forward sweep of the forward sweep. The extra direction ``w`` is
-    the inner direction's own variation, and every caller here passes zero for
-    it, which leaves the plain bilinear form.
-    """
-    return make_quantity_second_tangent(ode_fn, n_vars, n_vars, n_params)
-
-
-@functools.cache
-def make_quantity_tangent(fn, n_outputs: int, n_vars: int, n_params: int) -> Tangent:
-    """``D q(y, t, p)[u]`` for a quantity function of ``n_outputs`` values of ``n_vars`` states."""
     # For the kernel's own target (compile_target), so the two link on Blackwell.
     return jvp(
         as_cuda_device(fn),
@@ -237,10 +208,19 @@ def make_quantity_tangent(fn, n_outputs: int, n_vars: int, n_params: int) -> Tan
 
 
 @functools.cache
-def make_quantity_second_tangent(
-    fn, n_outputs: int, n_vars: int, n_params: int
+def make_second_tangent(
+    fn: OdeFn, n_outputs: int, n_vars: int, n_params: int
 ) -> Tangent:
-    """``D2 q[u, v] + D q[w]`` for a quantity function, forward over forward as :func:`make_second_tangent`."""
+    """``D2 f(y, t, p)[u, v] + D f(y, t, p)[w]``, forward over forward.
+
+    The joint system's off-diagonal Jacobian block holds second derivatives of
+    the right-hand side. Seeding ``u = (s_b, 0, dp_b)`` and ``v = (w, 0, 0)``
+    applies that block to ``w`` without forming it, and ``v = (0, 1, 0)``
+    gives the sensitivity block's ``dF/dt``. numba-enzyme composes ``jvp``
+    with itself, so this is the forward sweep of the forward sweep. The extra
+    direction ``w`` is the inner direction's own variation. A caller passing
+    zero for it gets the plain bilinear form.
+    """
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()
     return jvp(
@@ -248,138 +228,15 @@ def make_quantity_second_tangent(
     )
 
 
-@functools.cache
-def seed_table(spec: SensitivitySpec) -> npt.NDArray[np.floating]:
-    """Read-only zeros, every zero direction a window into it.
-
-    The zero state, time and parameter seeds of the sweeps that need one. A
-    per-thread buffer could not promote to registers.
-    """
-    length = max(spec.n_vars, spec.n_params)
-    return np.zeros(length, dtype=_precision.REAL_NP)
-
-
-@functools.cache
-def quantity_hook(
-    quantities: Callable[..., tuple[float, ...]],
-    n_outputs: int,
-    n_vars: int,
-    n_params: int,
-    sensitivity: SensitivitySpec | None = None,
-) -> MLIRDispatcher:
-    """A save hook storing ``quantities(y, t, p)`` at every save, and their tangents.
-
-    The hook stores ``n_outputs * (1 + n_sens)`` numbers per save, save-major, so
-    its ``hook_size`` is that times the number of saves. Without ``sensitivity``
-    (``n_sens = 0``) it stores the values alone, for a plain hooked solve. With
-    it, for a joint launch of ``spec``, it follows each
-    save's values with their derivative along every direction ``b`` of the
-    spec, direction after direction::
-
-        dq_b = (dq/dy) s_b + (dq/dp) dp_b
-
-    One Enzyme forward sweep of ``quantities`` seeded with ``(s_b, 0, dp_b)``
-    gives each. The derivative
-    targets the kernel's own ``compile_target``, so the two link on every GPU,
-    Blackwell included, and the caller needs no Enzyme of its own.
-
-    Parameters
-    ----------
-    quantities : callable
-        ``quantities(y, t, p) -> tuple`` of ``n_outputs`` floats, reading
-        ``y[0:n_vars]`` only. A device function, or a plain function compiled as
-        one.
-    n_outputs : int
-        Length of the tuple ``quantities`` returns.
-    n_vars, n_params : int
-        The problem's state and parameter-row sizes.
-    sensitivity : SensitivitySpec, optional
-        The spec of the joint launch the hook serves.
-
-    Returns
-    -------
-    MLIRDispatcher
-        ``hook(save_idx, y, t, p_row, acc)``, the ``save_hook`` of ``solve``.
-
-    Raises
-    ------
-    ValueError
-        ``n_outputs`` is below 1, or ``sensitivity`` is for other extents.
-    """
-    if n_outputs < 1:
-        raise ValueError("a quantity hook stores at least one quantity")
-    if sensitivity is not None:
-        sensitivity.check_extents(n_vars, n_params, "the quantities for")
-    fn_device = as_cuda_device(quantities)
-
-    if sensitivity is None:
-
-        @cuda.jit(device=True)
-        def store_values(save_idx, y, t, p_row, acc):
-            values = fn_device(y, t, p_row)
-            base = n_outputs * save_idx
-            for j in range(n_outputs):
-                acc[base + j] = values[j]
-
-        return store_values
-
-    n_sens = sensitivity.n_sens
-    width = n_outputs * (1 + n_sens)
-    tangent_of = make_quantity_tangent(quantities, n_outputs, n_vars, n_params)
-
-    @cuda.jit(device=True)
-    def store_values_and_tangents(save_idx, y, t, p_row, acc):
-        values = fn_device(y, t, p_row)
-        base = width * save_idx
-        for j in range(n_outputs):
-            acc[base + j] = values[j]
-
-        tangent = cuda.local.array(n_outputs, _precision.REAL_T)
-        for k in range(n_sens):
-            column = n_vars + k * n_vars
-            start = n_params * (1 + k)
-            tangent_of(
-                tangent,
-                y[0:n_vars],
-                t,
-                p_row,
-                y[column : column + n_vars],
-                0.0,
-                p_row[start : start + n_params],
-            )
-            out = base + n_outputs * (1 + k)
-            for j in range(n_outputs):
-                acc[out + j] = tangent[j]
-
-    return store_values_and_tangents
-
-
 def clear_caches() -> None:
-    """Drop the cached device writers and Enzyme derivatives.
+    """Drop the cached Enzyme derivatives and hook widths.
 
-    The module-level caches otherwise hold every ``(ode_fn, spec)`` pair's
-    writer for the life of the process.
+    The module-level caches otherwise hold every callback's derivatives for
+    the life of the process.
     """
     make_tangent.cache_clear()
     make_second_tangent.cache_clear()
-    make_quantity_tangent.cache_clear()
-    make_quantity_second_tangent.cache_clear()
-    seed_table.cache_clear()
-    quantity_hook.cache_clear()
     quantity_count.cache_clear()
-
-
-def augmented_y0(y0_arr: jax.Array, spec: SensitivitySpec) -> jax.Array:
-    """Check that ``(n, n_aug)`` holds the joint initial state ``[y0, dy0_0, ...]``.
-
-    Raises:
-        ValueError: It is not as wide as the joint system.
-    """
-    if y0_arr.shape[1] != spec.n_aug:
-        raise ValueError(
-            f"a joint initial state has {spec.n_aug} components, got {y0_arr.shape[1]}"
-        )
-    return y0_arr
 
 
 def augmented_error_weights(

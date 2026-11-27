@@ -128,19 +128,6 @@ class CompressedJacobian:
             )
         return slot
 
-    @property
-    def has_unwritten_slots(self) -> bool:
-        """Whether no colour sweep writes some slot of the buffer.
-
-        The grid writes every slot, and a packed layout has one slot per entry of
-        ``J``. Only a packed layout with unclaimed slots (the factorisation's
-        fill-in, or a diagonal the pattern left out) needs clearing before the
-        sweeps run.
-        """
-        if self.packed is None:
-            return False
-        return self.size > sum(1 for slot in self.packed if slot >= 0)
-
     def store_slots(self) -> npt.NDArray[np.int32] | None:
         """Where each ``(row, colour)`` sweep value goes, or ``None`` for a run.
 

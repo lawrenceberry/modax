@@ -17,7 +17,6 @@ import pytest
 from numba_cuda_mlir import cuda
 
 from modax import Rodas5P, Tsit5, solve
-from modax._sensitivity import SensitivitySpec, quantity_hook
 
 jax.config.update("jax_enable_x64", True)
 
@@ -277,10 +276,3 @@ def test_jvp_along_one_leaf_carries_one_column(quantities, n_out, method):
         atol=1e-15,
     )
     np.testing.assert_allclose(tangent, d_p[..., 0], rtol=1e-6, atol=1e-9)
-
-
-def test_quantity_hook_needs_a_spec_of_its_problem():
-    with pytest.raises(ValueError, match="sensitivity spec"):
-        quantity_hook(energy_alone, 1, 2, 2, SensitivitySpec(3, 2, n_dirs=1))
-    with pytest.raises(ValueError, match="at least one"):
-        quantity_hook(energy_alone, 0, 2, 2)

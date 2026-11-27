@@ -91,14 +91,11 @@ def test_derivatives_are_built_for_the_kernel_target(device, monkeypatch):
         def rhs(y, t, p):
             return (-p[0] * y[0],)
 
-        _sensitivity.make_tangent(rhs, 1, 1)
-        _sensitivity.make_second_tangent(rhs, 1, 1)
-        _sensitivity.quantity_hook(
-            rhs, 1, 1, 1, _sensitivity.SensitivitySpec(1, 1, n_dirs=1)
-        )
+        _sensitivity.make_tangent(rhs, 1, 1, 1)
+        _sensitivity.make_second_tangent(rhs, 1, 1, 1)
     finally:
         _sensitivity.clear_caches()
-    # quantity_hook's tangent of rhs is make_tangent's, cached, so three builds
+    # one build for the tangent, two for the second (a jvp of a jvp)
     assert jvp.call_count == 3
     assert all(call.kwargs["cc"] == (9, 0) for call in jvp.call_args_list)
 
