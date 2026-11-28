@@ -37,7 +37,8 @@ def normalize_y0_params(
     ``(N, n_params)``) form. A 1-D input repeats across the other's ``N``.
 
     Returns:
-        ``(y0, params, N, n_vars)``, both arrays 2-D float64.
+        ``(y0, params, N, n_vars)``, both arrays 2-D in the working
+        precision (:func:`modax.set_precision`).
 
     Raises:
         ValueError: If either input is not 1-D or 2-D, or both are 2-D with
@@ -72,21 +73,38 @@ def normalize_y0_params(
     return y0_arr, params_arr, n, y0_arr.shape[1]
 
 
+def fold_directions(d, batched: bool, axis_size: int) -> jax.Array:
+    """Directions under a vmap, ``(axis, ..., n_dirs, k)`` or shared ``(..., n_dirs, k)``, as ``(..., axis * n_dirs, k)``."""
+    d = jnp.asarray(d)
+    if not batched:
+        d = jnp.broadcast_to(d, (axis_size,) + d.shape)
+    d = jnp.moveaxis(d, 0, -3)
+    return d.reshape(d.shape[:-3] + (d.shape[-3] * d.shape[-2], d.shape[-1]))
+
+
+def unfold_tangents(tangent, axis_size: int, n_dirs: int):
+    """Every leaf's tangents ``(N, n_save, axis * n_dirs, k)`` back as ``(axis, N, n_save, n_dirs, k)``."""
+    return jax.tree_util.tree_map(
+        lambda x: jnp.moveaxis(
+            x.reshape(x.shape[:2] + (axis_size, n_dirs) + x.shape[3:]), 2, 0
+        ),
+        tangent,
+    )
+
+
 @dataclass(frozen=True)
 class EnsembleInputs:
     """The array inputs of one launch, in kernel order, and their extents.
 
-    ``n_vars`` is the state dimension and ``n_system`` the number of
-    components the kernel integrates. They match unless a sensitivity spec
-    augments the state, and then ``y0`` and ``weights`` already hold the
-    augmented arrays.
+    ``n_system`` is the number of components the kernel integrates: the
+    state dimension, or more when a sensitivity spec augments the state, and
+    then ``y0`` and ``weights`` already hold the augmented arrays.
     """
 
     y0: jax.Array
     times: jax.Array
     params: jax.Array
     weights: jax.Array
-    n_vars: int
     n_system: int
     time_rows: int = 1  # 1 for a shared save grid, N for one per trajectory
     table: jax.Array | None = None  # the inputs' nodes, (R, capacity, width)
@@ -162,7 +180,6 @@ def prepare_inputs(
         times=times,
         params=params_arr,
         weights=jnp.broadcast_to(jnp.asarray(weights), (n, weights.shape[1])),
-        n_vars=n_vars,
         n_system=n_vars if spec is None else spec.n_aug,
         time_rows=time_rows,
         table=None if table is None else jnp.asarray(table, _precision.jnp_real()),
@@ -428,15 +445,10 @@ def make_directional_solver(
         def _more_directions(axis_size, in_batched, y0, t_span, params, dy0, dparams):
             """The mapped axis as ``axis_size`` times the directions of the same trajectories."""
             total = axis_size * n_dirs
-
-            def fold(tangent, is_batched):
-                # (axis, ..., n_dirs, k) or (..., n_dirs, k) to (..., total, k)
-                if not is_batched:
-                    tangent = jnp.broadcast_to(tangent, (axis_size,) + tangent.shape)
-                tangent = jnp.moveaxis(tangent, 0, -3)
-                return tangent.reshape(tangent.shape[:-3] + (total, tangent.shape[-1]))
-
-            dy0, dparams = (fold(d, b) for d, b in zip((dy0, dparams), in_batched))
+            dy0, dparams = (
+                fold_directions(d, b, axis_size)
+                for d, b in zip((dy0, dparams), in_batched)
+            )
             # one trajectory may sit under more directions than it has inputs (a
             # function of several parameters that hands it one): the columns
             # past its own are then few, and no ensemble multiplies them
@@ -457,13 +469,7 @@ def make_directional_solver(
                     "trajectory's inputs"
                 )
             primal, tangent = _along(y0, t_span, params, dy0, dparams)
-            # (N, n_save, total, k) back to (axis, N, n_save, n_dirs, k)
-            tangent = jax.tree_util.tree_map(
-                lambda x: jnp.moveaxis(
-                    x.reshape(x.shape[:2] + (axis_size, n_dirs) + x.shape[3:]), 2, 0
-                ),
-                tangent,
-            )
+            tangent = unfold_tangents(tangent, axis_size, n_dirs)
             return (primal, tangent), (
                 jax.tree_util.tree_map(lambda _: False, primal),
                 jax.tree_util.tree_map(lambda _: True, tangent),

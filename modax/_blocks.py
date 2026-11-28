@@ -41,6 +41,7 @@ from jax.typing import ArrayLike
 from numba_cuda_mlir import types
 
 from modax import _precision
+from modax._jax_common import fold_directions, unfold_tangents
 from modax._methods import Auto, Method, Rodas5P, Tsit5
 from modax._numba_common import OdeFn, SaveHook, SolveSettings
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
@@ -626,23 +627,12 @@ def _directional(graph: _Graph):
                     lambda x: x.reshape((axis_size, -1) + x.shape[1:]), out
                 )
                 return out, jax.tree_util.tree_map(lambda _: True, out)
-            total = axis_size * n_dirs
-
-            def fold(d, batched):
-                d = jnp.asarray(d)
-                if not batched:
-                    d = jnp.broadcast_to(d, (axis_size,) + d.shape)
-                d = jnp.moveaxis(d, 0, -3)
-                return d.reshape(d.shape[:-3] + (total, d.shape[-1]))
-
-            folded = [fold(d, b) for d, b in zip(flat[3 * k :], in_batched[3 * k :])]
-            primal, tangent = solver(total)(*flat[: 3 * k], *folded)
-            tangent = jax.tree_util.tree_map(
-                lambda x: jnp.moveaxis(
-                    x.reshape(x.shape[:2] + (axis_size, n_dirs) + x.shape[3:]), 2, 0
-                ),
-                tangent,
-            )
+            folded = [
+                fold_directions(d, b, axis_size)
+                for d, b in zip(flat[3 * k :], in_batched[3 * k :])
+            ]
+            primal, tangent = solver(axis_size * n_dirs)(*flat[: 3 * k], *folded)
+            tangent = unfold_tangents(tangent, axis_size, n_dirs)
             return (primal, tangent), (
                 jax.tree_util.tree_map(lambda _: False, primal),
                 jax.tree_util.tree_map(lambda _: True, tangent),

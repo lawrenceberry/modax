@@ -333,12 +333,11 @@ rather than 11. Here the fill has slots of its own by construction, so the
 pattern may be as tight as it really is; `CompressedJacobian.n_slots` is what
 lets the buffer be larger than the slots any entry claims.
 
-On DISCO-EB's 50-variable Einstein-Boltzmann Jacobian AMD returns a *perfect*
-elimination order — zero fill, `nnz(L + U) == nnz(J) == 238`, one slot per
-entry — and the order it finds is the hand-written Schur solver's: peel each
-free-streaming hierarchy from its truncated end inwards, where every variable has
-degree two, then eliminate the dense core last. It replaced that solver and is
-22% faster than it. `docs/usage/sparse.md` carries the full
+On DISCO-EB's 42-state perturbation Jacobian (LCDM, 2026-11-28) AMD leaves
+29 fill-in entries beside the 150 nonzeros. Its order is the hand-written Schur
+solver's: peel each free-streaming hierarchy from its truncated end inwards,
+where every variable has degree two, then eliminate the dense core last. It
+replaced that solver and is 22% faster than it. `docs/usage/sparse.md` carries the full
 design argument — why AMD and not COLAMD, why no pivoting, why symbolic, why
 CSR, why unrolled — and is what to read before touching any of it.
 

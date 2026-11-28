@@ -186,6 +186,11 @@ def solve(
             ``max_directions_per_thread`` is below 1, or the batch shapes of
             ``y0``, ``params`` and ``t_span`` do not broadcast.
     """
+    if max_directions_per_thread is not None and max_directions_per_thread < 1:
+        raise ValueError(
+            "max_directions_per_thread must be at least 1, got "
+            f"{max_directions_per_thread}"
+        )
     if isinstance(ode_fn, (list, tuple)):
         if not (
             method is None and sparsity is None and save_hook is None and save_history
@@ -219,11 +224,6 @@ def solve(
     method = Rodas5P() if method is None else method
     if not isinstance(method, (Rodas5P, Tsit5, Auto)):
         raise TypeError(f"method must be Rodas5P, Tsit5 or Auto, got {method!r}")
-    if max_directions_per_thread is not None and max_directions_per_thread < 1:
-        raise ValueError(
-            "max_directions_per_thread must be at least 1, got "
-            f"{max_directions_per_thread}"
-        )
     if save_hook is None and not save_history:
         raise ValueError("save_history=False needs a save_hook to consume the saves")
     n_vars = int(jnp.shape(y0)[-1])
@@ -438,9 +438,7 @@ def _run(
     # rows' extent from the array, so one kernel serves any number of saves.
     n_out, n_kept = system.n_hook, inputs.n_save
     hook_size = n_out * n_dirs * n_kept
-    launch = _make_jax_launch(
-        system, inputs.n, inputs.n_vars, inputs.n_params, options, reads
-    )
+    launch = _make_jax_launch(system, inputs.n, inputs.n_params, options, reads)
     publishes = system.outputs is not None
     node_shape = (capacity, n_dirs * (1 + 2 * system.n_outputs)) if publishes else None
     # No global scratch: the kernel keeps a trajectory's working set in
@@ -467,7 +465,6 @@ def _run(
 def _make_jax_launch(
     system: System,
     n: int,
-    n_vars: int,
     n_params: int,
     options: KernelOptions,
     reads: bool,

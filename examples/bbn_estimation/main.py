@@ -46,7 +46,6 @@ M_N = 938.272  # MeV, nucleon mass
 M_E = 0.510999  # MeV, electron mass
 M_PL = 1.2209e22  # MeV, unreduced Planck mass
 ZETA3 = 1.2020569  # Riemann zeta(3)
-N_EFF_SM = 3.044  # Standard-model N_eff
 HBAR = 6.582119e-22  # MeV s
 HBARC = 1.973270e-11  # MeV cm
 N_AVOGADRO = 6.02214076e23

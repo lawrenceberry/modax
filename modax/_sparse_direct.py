@@ -79,8 +79,8 @@ IndexTable: TypeAlias = npt.NDArray[np.int32]
 # arrow, ring and bordered-block patterns "colamd", "nesdis" and "best" each
 # returned AMD's own fill to the entry -- on a symmetric analysis CHOLMOD runs
 # AMD for "colamd" anyway -- and "metis" was strictly worse wherever it
-# differed, 660 nonzeros against 484 on the Einstein-Boltzmann-like case, losing
-# the perfect elimination order AMD finds there. Nested dissection wins on
+# differed, 660 nonzeros against 484 on the Einstein-Boltzmann-like case. Nested
+# dissection wins on
 # meshes far larger than the tens-to-few-hundred variables this solver is for,
 # and it was the only thing a package with no wheels was buying.
 ORDERINGS: tuple[Ordering, ...] = ("amd", "natural")
@@ -102,10 +102,10 @@ def fill_reducing_order(
     unpivoted LU of ``S``, with a symmetric permutation ``P S P.T`` that keeps
     the diagonal in place.
 
-    On DISCO-EB's Einstein-Boltzmann Jacobian AMD finds a *perfect* elimination
-    order, with ``nnz(L + U) == nnz(J)``. It matches the hand-written Schur
-    solver's order: peel each free-streaming hierarchy from its truncated end
-    inwards, then eliminate the dense core last.
+    On DISCO-EB's 42-state perturbation Jacobian (LCDM, 2026-11-28) AMD
+    leaves 29 fill-in entries beside the 150 nonzeros: it peels each
+    free-streaming hierarchy from its truncated end inwards, where every
+    variable has degree two, and eliminates the dense core last.
 
     AMD comes from cvxopt, which ships it in a manylinux wheel.
 

@@ -32,9 +32,7 @@ _CUSTOM_CALL_API_VERSION = 4
 
 ABI_ARRAY = 0
 ABI_SCALAR_F64 = 1
-ABI_SCALAR_F32 = (
-    4  # a real scalar of a single precision kernel, from the same list of values
-)
+ABI_SCALAR_F32 = 4  # a single precision kernel's real scalar, from scalar_f64_values
 ABI_SCALAR_I32 = 2
 
 
@@ -418,9 +416,10 @@ def ffi_abi_call(
     """Launch a compiled kernel from JAX through the XLA FFI target.
 
     ``input_kinds`` gives each kernel argument before the outputs as
-    ``ABI_ARRAY``, ``ABI_SCALAR_F64`` or ``ABI_SCALAR_I32``. Array kinds
-    consume ``inputs`` in order and scalar kinds consume
-    ``scalar_f64_values`` or ``scalar_i32_values``. Outputs are always
+    ``ABI_ARRAY``, ``ABI_SCALAR_F64``, ``ABI_SCALAR_F32`` or
+    ``ABI_SCALAR_I32``. Array kinds consume ``inputs`` in order, the real
+    scalar kinds ``scalar_f64_values`` and the integer kind
+    ``scalar_i32_values``. Outputs are always
     arrays, shaped by ``output_specs``.
 
     ``input_output_aliases`` maps an array input's index to the output that

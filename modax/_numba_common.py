@@ -77,11 +77,11 @@ class SolveSettings:
     ``max_steps`` go in as scalars and the error weights as an array input.
     """
 
-    rtol: float = 1e-8
-    atol: float = 1e-10
-    first_step: float | None = None
-    max_steps: int = 100_000
-    error_weights: ArrayLike | None = None
+    rtol: float
+    atol: float
+    first_step: float | None
+    max_steps: int
+    error_weights: ArrayLike | None
 
     @property
     def dt0(self) -> float:

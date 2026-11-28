@@ -189,7 +189,6 @@ def _retarget_integer_results():
     from numba_cuda_mlir.numba_cuda import types
     from numba_cuda_mlir.numba_cuda.typing import templates
 
-    count = 0
     for name in ("typing.builtins", "typing.mathdecl", "cudamath"):
         module = importlib.import_module("numba_cuda_mlir.numba_cuda." + name)
         for obj in vars(module).values():
@@ -200,7 +199,6 @@ def _retarget_integer_results():
             for sig in cases:
                 if sig.return_type == types.float64 and types.float64 not in sig.args:
                     sig = templates.signature(types.float32, *sig.args)
-                    count += 1
                 new.append(sig)
             obj.cases = new
     builtins = importlib.import_module("numba_cuda_mlir.numba_cuda.typing.builtins")
@@ -217,7 +215,6 @@ def _retarget_integer_results():
         return sig
 
     builtins.Float.generic = generic
-    return count
 
 
 def _unify_to_single():

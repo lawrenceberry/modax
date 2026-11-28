@@ -2084,8 +2084,9 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     and raises a count per row after each; a reader waits on those counts
     for the nodes it reads. The kernel takes the scalars, the zeros the
     counts start from, each block's inputs (``y0``, save times, parameters,
-    error weights, time rows, and a reader's rows of the table), the table
-    and its counts, then each block's outputs. The last block's options
+    error weights, time rows, a reader's rows of the table and the node
+    times of a block with dense nodes), the table and its counts, then each
+    block's outputs. The last block's options
     supply the register cap. The kernel reads its block size from the launch,
     so one kernel serves every size.
     """

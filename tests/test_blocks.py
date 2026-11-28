@@ -112,6 +112,11 @@ def test_one_upstream_row_and_one_reader():
     np.testing.assert_allclose(rd, exact(a=a, k=k), atol=5e-6)
 
 
+def test_blocks_refuse_fewer_than_one_direction_a_thread():
+    with pytest.raises(ValueError, match="max_directions_per_thread"):
+        solve(max_directions_per_thread=0)
+
+
 def test_a_block_without_a_hook_publishes_its_state():
     up = Block(upstream)
     (b, z) = solve(
