@@ -2,8 +2,8 @@
 
 ``dense_lu_solver`` factorises ``M = I/(h*gamma) - J`` as if it were dense,
 which costs ``n_vars ** 3 / 3`` operations however few nonzeros ``M`` has. A
-hand-written solver such as DISCO-EB's Schur block-LU does far better, but
-only for the one structure it targets. This module compiles a direct solver
+hand-written solver such as a Schur block-LU does far better, but only for
+the one structure it targets. This module compiles a direct solver
 for whatever *sparsity pattern* the kernel receives, assuming no structure.
 
 The host runs the analysis once, at kernel build time:
@@ -31,11 +31,11 @@ Every thread runs the same pattern, so neither form causes divergence.
 
 **Why straight-line code matters.** Table-driven, a sparse routine spends a
 broadcast load on each value's index before it can load the value. A large
-ensemble hides that latency, but DISCO-EB's single-cosmology case is 128
-trajectories (four warps on a 46-SM device), and nothing hides it. Literal
+ensemble hides that latency, but an ensemble of 128 trajectories (four
+warps on a 46-SM device) does not. Literal
 indices remove the dependency without costing registers, since the kernel
 keeps both the matrix and the right-hand side in local memory anyway.
-Measured on DISCO-EB at N128: 528 ms table-driven, 419 ms with the solves
+Measured on a 42-state stiff system at N128: 528 ms table-driven, 419 ms with the solves
 unrolled, 398 ms with the factorisation unrolled too, against 509 ms for the
 hand-written Schur solver it replaced.
 
@@ -102,10 +102,10 @@ def fill_reducing_order(
     unpivoted LU of ``S``, with a symmetric permutation ``P S P.T`` that keeps
     the diagonal in place.
 
-    On DISCO-EB's 42-state perturbation Jacobian (LCDM, 2026-11-28) AMD
-    leaves 29 fill-in entries beside the 150 nonzeros: it peels each
-    free-streaming hierarchy from its truncated end inwards, where every
-    variable has degree two, and eliminates the dense core last.
+    On a 42-state Jacobian of truncated moment hierarchies around a dense
+    core (2026-11-28) AMD leaves 29 fill-in entries beside the 150
+    nonzeros: it peels each hierarchy from its truncated end inwards, where
+    every variable has degree two, and eliminates the dense core last.
 
     AMD comes from cvxopt, which ships it in a manylinux wheel.
 
@@ -326,8 +326,8 @@ def compressed_jacobian(pattern: Pattern, layout: SparseLULayout) -> CompressedJ
 
     Because the fill has its own slots, the pattern only needs the true
     nonzeros and can colour as tightly as it really is. A solver that owned its
-    own buffer had to declare its fill-in too, which cost DISCO-EB 12 colours
-    rather than 11.
+    own buffer had to declare its fill-in too, which cost a 50-state system
+    12 colours rather than 11.
 
     Raises:
         ValueError: If a pattern entry is missing from ``layout``, which means
@@ -534,8 +534,8 @@ def _make_solve(layout: SparseLULayout, inline: str = "always") -> MLIRDispatche
     routine runs eight times per step and dominates the solver's cost.
     Table-driven, each multiply-add loads its column index before it can load
     the value, and each row loads two more for its bounds. A full device hides
-    that latency, but a small ensemble such as DISCO-EB's 128 trajectories
-    (four warps) cannot.
+    that latency, but a small ensemble such as 128 trajectories (four
+    warps) cannot.
 
     Unrolling cannot promote ``lu`` or ``rhs`` out of local memory, since the
     kernel indexes both with loop variables elsewhere. It trades index loads

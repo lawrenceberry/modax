@@ -766,8 +766,8 @@ def _lanes(n_trajectories: int) -> int:
     A lane keeps kilobytes in local memory, so the 32 lanes of a warp overflow
     their SM's L1 and wait on L2. An ensemble too small to give every SM a
     full warp leaves SMs idle anyway, and its lanes run faster in more warps
-    of fewer lanes each: one cosmology's P(k) in DISCO-EB, a hundred
-    trajectories, solves 16 percent faster in warps of 8. Each lane's
+    of fewer lanes each: an ensemble of a hundred trajectories of a large
+    stiff system solves 16 percent faster in warps of 8. Each lane's
     arithmetic is its own, so the results do not change.
     """
     from numba_cuda_mlir import cuda

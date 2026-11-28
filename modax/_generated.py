@@ -331,7 +331,7 @@ def _wait_all(progress, table, rows_i, t, seen):
         seen[u] = _wait_one(progress, table, rows_i[u], t, seen[u])
 
 
-# Out of line, so the kernel's own loop keeps its shape: DISCO-EB's reader sits at
+# Out of line, so the kernel's own loop keeps its shape: a large reader sits at
 # the register cap, and the waits written into its loop cost it half its speed
 # whether or not they ever ran.
 wait_for_nodes = cuda.jit(device=True, inline="never")(_wait_all)
@@ -342,8 +342,8 @@ def one_table_eval_fn(m: int, ns: int) -> MLIRDispatcher:
     """The inputs at ``t`` from one upstream's piece between nodes ``j`` and ``j + 1`` of ``row``.
 
     A lane that reads one upstream keeps its piece in a scalar and searches
-    in its own loop, as the kernel did before it read several: DISCO-EB's
-    reader, at the register cap, ran 8 percent slower through the general
+    in its own loop, as the kernel did before it read several: a reader at
+    the register cap ran 8 percent slower through the general
     :func:`table_eval_fn`. The layout is that function's.
     """
     width = 1 + 2 * m
@@ -618,7 +618,7 @@ def _select(name: str, fns, args: str) -> MLIRDispatcher:
     Every coefficient of a stage function is a literal and every loop in it has
     a constant trip count, so it lowers to straight-line arithmetic. The stage
     number only picks the function. A single function indexing the tableau by
-    the stage number ran DISCO's solve 40% slower. The compiler has no ``*args``
+    the stage number ran a 42-state solve 40% slower. The compiler has no ``*args``
     for closures, hence the source.
     """
     lines = [f"def {name}(s, {args}):"]
@@ -1115,7 +1115,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # ``u`` after stage ``s``, every index a literal: ``y + sum_k a[s, k] k_k`` for the
     # first five, ``u + k_s`` after. A loop over the state, which the compiler leaves
     # rolled past some forty elements, keeps k, y and u in local memory for the whole
-    # step: DISCO's 48-state P(k) had them there, its 42-state spectra in registers.
+    # step: a 48-state system had them there, a 42-state one in registers.
     def make_advance(s):
         lines = ["def advance(u, y, k_stages):"]
         for j in range(size):
@@ -1134,8 +1134,8 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     advance = _select("advance", advances, "u, y, k_stages")
 
     # The eight stages unrolled into the step, and the step into the kernel. The
-    # compiler shares what stages at one time compute, and DISCO's perturbations,
-    # 42 states and a short right-hand side, ran twice as fast as in a loop.
+    # compiler shares what stages at one time compute, and a system of 42 states
+    # and a short right-hand side ran twice as fast as in a loop.
     stages = [make_stage(s) for s in range(8)]
     args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
     lines = [f"def run_stages(u, {args}):"]
@@ -1207,8 +1207,8 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
 
     # Or in a loop (``Rodas5P(stage_loop=True)``): one call site for the right-hand
     # side, while each stage's combinations stay literal, picked by the stage number.
-    # DISCO's recombination network, a right-hand side of 3500 instructions over five
-    # states, stalls on instruction fetches when unrolled.
+    # A right-hand side of 3500 instructions over five states stalls on
+    # instruction fetches when unrolled.
     LOOP = meth.stage_loop
     UNROLL_FUSED = not LOOP and FUSED
     UNROLL = not LOOP and not FUSED

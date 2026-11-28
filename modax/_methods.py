@@ -53,15 +53,15 @@ class Rodas5P:
             the right-hand side (``True``) instead of unrolling them, which
             inlines the right-hand side eight times (``False``, the default).
             For a long right-hand side over a small state, such as a
-            recombination network, the loop keeps the step within the
+            chemical reaction network, the loop keeps the step within the
             instruction cache and halves its compile time. For a large state
             with a short right-hand side the unrolled stages run faster.
         fuse_stages: Evaluate each unrolled stage's right-hand side straight
             into the stage's rows, every index a literal, instead of through a
             buffer (``True``). With every access to the stage vectors a
             literal, the compiler keeps them in registers and ptxas spills
-            what it must, in place of arrays in local memory: DISCO's solves
-            at 128 cosmologies ran 20 to 35 percent faster. The build takes a
+            what it must, in place of arrays in local memory: ensembles of
+            128 large stiff systems ran 20 to 35 percent faster. The build takes a
             few seconds longer. Without sensitivities and ``stage_loop``
             only.
 

@@ -136,7 +136,7 @@ def _fast_single_math() -> None:
     A float32 division is then a reciprocal and a product, within 2 ulp. The
     IEEE division compiles to a range check and a branch to a slow path
     beside the reciprocal, about ten instructions and a convergence barrier,
-    and DISCO-EB's kernel holds a thousand of them. Denormals flush to zero,
+    and a large kernel can hold a thousand of them. Denormals flush to zero,
     so libdevice's ``exp``, ``log``, ``pow`` and the square root skip their
     denormal paths: they are below 1e-38, far under any tolerance a single
     precision solve runs at. cuda.core spells the options ``false`` and

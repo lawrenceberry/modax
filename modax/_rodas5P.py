@@ -226,9 +226,9 @@ def dense_lu_solver(n_vars: int) -> tuple[MLIRDispatcher, MLIRDispatcher]:
 # Direction sets per jvp call. Several seeds in one call share one Enzyme entry
 # function, so once nvJitLink has inlined it the primal work the sweeps have in
 # common -- for an ODE whose coefficients depend on t alone, all of it -- is one
-# computation for LLVM to CSE rather than one per sweep. On DISCO-EB that was
-# the difference between 580 ms and 509 ms at N128, on top of the literal
-# seeds. numba-enzyme accepts up to 8 sets per call (its _MAX_DIRECTIONS), so
+# computation for LLVM to CSE rather than one per sweep. On a 50-state stiff
+# system that was the difference between 580 ms and 509 ms at N128, on top of
+# the literal seeds. numba-enzyme accepts up to 8 sets per call (its _MAX_DIRECTIONS), so
 # 12 colours take two calls.
 SEED_BATCH = 8
 

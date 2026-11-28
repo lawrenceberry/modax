@@ -438,11 +438,11 @@ def l2_resident_shared_memory(
     three blocks would, or when a grid of ``blocks`` fits on the GPU at once:
     its lanes then run in one wave, and a cap would only queue them.
 
-    DISCO-EB's lanes with massive neutrinos keep 7.2 KB each. Three blocks of
-    32 instead of eight solve 32 to 128 cosmologies' CMB spectra 6 to 17
+    On a large stiff system whose lanes keep 7.2 KB each, three blocks of 32
+    instead of eight solve ensembles of 32 to 128 parameter sets 6 to 17
     percent faster on 56 SMs and 48 MB of L2. Four or more overflow L2, and
-    two hide too little latency. Their P(k) of 128 cosmologies, 404 blocks in
-    one wave, runs 1 to 2 percent slower capped.
+    two hide too little latency. A grid of 404 blocks in one wave runs 1 to
+    2 percent slower capped.
     """
     libcuda = ctypes.CDLL("libcuda.so.1")
     device = _driver_int(libcuda.cuCtxGetDevice)
