@@ -171,8 +171,24 @@ Shared support modules:
   (`solver_argtypes`).
 - **`_options.py`**: `KernelOptions`, the method and launch options of one
   solve, and with the `System` the key of every kernel cache.
-- **`_codegen.py`**: `compile_device_source` and `exec_source`, the one
-  place generated source is exec'd and registered with `linecache`.
+- **`_codegen.py`**: `tuple_store` and `exec_source`. Everything that
+  needs literal indices or coefficients is a closure unrolled with
+  numba-cuda-mlir's experimental `consteval` (`for j in consteval(range(n))`
+  copies the body with `j` a literal, `consteval(x)` makes a closure value a
+  constant), which compiles to what a generated source with the same
+  literals did: the sparse LU, the Jacobian writer, the stages and advances,
+  the selectors, the reader's table search and wrappers, `state_outputs`.
+  Variable-length tuples are built in the unrolled loop (`out = out +
+  (v,)`), and a variable number of arguments goes through `f(*args)`, which
+  numba accepts for a function compiled out of line but not for an inlined
+  closure. `consteval` evaluates both branches of an `if consteval(...)`
+  before pruning one, so iterate over prepared tuples rather than index past
+  an end inside a pruned branch. Only the two kernel entry points, whose
+  parameter lists vary, are still source, exec'd by `exec_source`. numba's
+  IR inliner reads a callee's original bytecode and would skip the
+  transform, so `_compile_once._transform_inlined_callees` hands it the
+  transformed function. The transform reads the source with
+  `inspect.getsource`: do not edit modax's files while a test run compiles.
 - **`_jax_numba_custom_call.py`**: the XLA FFI shim. Compiles a launcher,
   registers it as an FFI target, and exposes `ffi_abi_call` so a numba kernel
   becomes a JAX primitive.
@@ -646,7 +662,7 @@ stiff sensitivity system; this is what to know before touching the code.
   or `Auto` (the warp votes on the method), and `make_graph_kernel` puts a
   graph of systems in one launch (below). The lane's solve is a closure,
   `_make_run`'s `run`, in which every feature is a constant flag the
-  compiler prunes. The parts that need literals are generated source
+  compiler prunes. The parts that need literals unroll with `consteval`
   (`_codegen`). The plan (`_Plan`) is one system, with its inputs' Hermite
   block when it reads an upstream.
 - **Reading** (the reader block). The callbacks become `(y, t, p, u)`.

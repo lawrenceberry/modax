@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import (
-    Callable,
-    Iterator,
-)
 
 import numpy as np
 import numpy.typing as npt
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.cuda.experimental import consteval
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
-from modax._codegen import compile_device_source
+from modax import _precision
 
 # fmt: off
 # Rodas5P W-transformed coefficients (Steinebach 2023, BIT 63:27).
@@ -101,18 +98,24 @@ FACTOR_MIN = 0.2
 FACTOR_MAX = 6.0
 
 
-def _dense_combination(row, j) -> str:
-    return " + ".join(f"({float(c)!r}) * k[{s}, {j}]" for s, c in enumerate(row))
+DENSE_ROWS = (DENSE_W, DENSE_D, DENSE_H)
 
 
 @functools.cache
 def dense_terms() -> MLIRDispatcher:
     """``terms(k, j) -> (w, d, h)``: element ``j`` of the continuous extension's three stage combinations."""
-    lines = ["def terms(k, j):"]
-    for name, row in (("w", DENSE_W), ("d", DENSE_D), ("h", DENSE_H)):
-        lines.append(f"    {name} = {_dense_combination(row, 'j')}")
-    lines.append("    return w, d, h")
-    return compile_device_source("terms", lines)
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def terms(k, j):
+        out = ()
+        for row in consteval(DENSE_ROWS):
+            acc = consteval(row[0]) * k[0, j]
+            for s in consteval(range(1, 8)):
+                acc = acc + consteval(row[s]) * k[s, j]
+            out = out + (acc,)
+        return out
+
+    return terms
 
 
 @functools.cache
@@ -128,29 +131,39 @@ def picked_dense(
     ``len(states)`` elements of ``out`` to NaN, so a hook that reads one
     returns NaN.
     """
-    terms = ["def terms(k, work, dT, h3):"]
-    value = [
-        "def value(theta, y, u, k, work, dT, h3, out):",
-        "    theta1 = 1.0 - theta",
-    ]
-    start = ["def start(out, src):"]
-    for j in states:
-        for name, row in (("work", DENSE_W), ("dT", DENSE_D), ("h3", DENSE_H)):
-            terms.append(f"    {name}[{j}] = {_dense_combination(row, j)}")
-        value.append(
-            f"    out[{j}] = theta1 * y[{j}] + theta * (u[{j}] + k[7, {j}] + theta1"
-            f" * (work[{j}] + theta * (dT[{j}] + theta * h3[{j}])))"
-        )
-    picked = set(states)
-    start += [
-        f"    out[{j}] = src[{j}]" if j in picked else f"    out[{j}] = math.nan"
-        for j in range(size)
-    ]
-    return (
-        compile_device_source("terms", terms),
-        compile_device_source("value", value),
-        compile_device_source("start", start, {"math": math}),
-    )
+    others = tuple(j for j in range(size) if j not in set(states))
+
+    # ``row`` arrives as a constant tuple, which folds once this is inlined
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def combination(k, row, j):
+        acc = row[0] * k[0, j]
+        for s in consteval(range(1, 8)):
+            acc = acc + row[s] * k[s, j]
+        return acc
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def terms(k, work, dT, h3):
+        for j in consteval(states):
+            work[j] = combination(k, DENSE_W, j)
+            dT[j] = combination(k, DENSE_D, j)
+            h3[j] = combination(k, DENSE_H, j)
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def value(theta, y, u, k, work, dT, h3, out):
+        theta1 = 1.0 - theta
+        for j in consteval(states):
+            out[j] = theta1 * y[j] + theta * (
+                u[j] + k[7, j] + theta1 * (work[j] + theta * (dT[j] + theta * h3[j]))
+            )
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def start(out, src):
+        for j in consteval(states):
+            out[j] = src[j]
+        for j in consteval(others):
+            out[j] = math.nan
+
+    return terms, value, start
 
 
 @functools.cache
@@ -239,10 +252,13 @@ def _make_literal_seed_jacobian(
     n_params: int,
     n_colours: int,
     store_table: npt.NDArray[np.int32] | None,
-    namespace: dict[str, object],
+    seed_table: npt.NDArray[np.floating],
+    tangent_of,
+    clear_matrix: MLIRDispatcher,
+    lu_dtype,
     inline: str,
 ) -> MLIRDispatcher:
-    """Generate the Jacobian writer with every colour's seed row spelled out.
+    """The Jacobian writer with every colour's seed row a literal, unrolled by ``consteval``.
 
     ``store_table`` maps ``(row, colour)`` to a slot, with ``-1`` for none. With
     ``None`` the layout is the plain colour grid, entry ``(row, g)`` at
@@ -256,60 +272,61 @@ def _make_literal_seed_jacobian(
     n_batches = -(-n_directions // SEED_BATCH)
     batch = -(-n_directions // n_batches)
 
-    def slots_for(g: int) -> Iterator[tuple[int, int]]:
-        for row in range(n_vars):
-            if store_table is None:
-                yield row, row * n_colours + g
-            else:
-                slot = int(store_table[row * n_colours + g])
-                if slot >= 0:
-                    yield row, slot
+    def slots_for(g: int) -> tuple[tuple[int, int], ...]:
+        if store_table is None:
+            return tuple((row, row * n_colours + g) for row in range(n_vars))
+        slots = (int(store_table[row * n_colours + g]) for row in range(n_vars))
+        return tuple((row, slot) for row, slot in enumerate(slots) if slot >= 0)
 
-    # (state seed row, time seed, parameter seed): the colours, the time
-    # direction, then zero directions to fill the last batch (their results
-    # are not read)
-    zero_p = f"seed[{zero_row}, 0:{n_params}]"
-    directions = [(g, "0.0", zero_p) for g in range(n_colours)] + [
-        (zero_row, "1.0", zero_p)
-    ]
-    directions += [(zero_row, "0.0", zero_p)] * (-len(directions) % batch)
-
-    def stores(
-        direction: tuple[int, str, str], value_of: Callable[[int], str]
-    ) -> list[str]:
-        g, dt_seed, _ = direction
-        if dt_seed == "1.0":
-            return [f"    dT[{row}] = {value_of(row)}" for row in range(n_vars)]
-        if g == zero_row:
-            return []  # padding
-        return [
-            f"    lu[{slot}] = lu_dtype(-{value_of(row)})" for row, slot in slots_for(g)
-        ]
-
-    lines = [
-        "def write_negated_jacobian(y_local, t, p_row, lu, dT):",
-        "    seed = cuda.const.array_like(colour_seeds)",
-        f"    column = cuda.local.array({n_vars}, float64)",
-        "    clear_matrix(lu)",
-    ]
-    if batch > 1:
-        lines.append(f"    block = cuda.local.array(({batch}, {n_vars}), float64)")
-    for start in range(0, len(directions), batch):
-        group = directions[start : start + batch]
-        if len(group) == 1:
-            g, dt_seed, p_seed = group[0]
-            lines.append(
-                f"    tangent_of(column, y_local, t, p_row, seed[{g}, 0:{n_vars}], {dt_seed}, {p_seed})"
-            )
-            lines += stores(group[0], lambda row: f"column[{row}]")
-        else:
-            dirs = ", ".join(
-                f"seed[{g}, 0:{n_vars}], {dt_seed}, {p_seed}"
-                for g, dt_seed, p_seed in group
-            )
-            lines.append(f"    tangent_of(block, y_local, t, p_row, {dirs})")
-            for k, direction in enumerate(group):
-                lines += stores(direction, lambda row, k=k: f"block[{k}, {row}]")
-    return compile_device_source(
-        "write_negated_jacobian", lines, namespace, inline=inline
+    # (state seed row, time seed, whether it is the time sweep, the (row, slot)
+    # stores): the colours, the time direction, then zero directions to fill the
+    # last batch, whose results are not read
+    directions = [(g, 0.0, False, slots_for(g)) for g in range(n_colours)]
+    directions.append((zero_row, 1.0, True, ()))
+    directions += [(zero_row, 0.0, False, ())] * (-len(directions) % batch)
+    groups = tuple(
+        tuple(directions[i : i + batch]) for i in range(0, len(directions), batch)
     )
+    seeds = np.asarray(seed_table, dtype=_precision.REAL_NP)
+    real = _precision.REAL_T
+
+    @cuda.jit(device=True, inline=inline, experimental_ast_transforms=True)
+    def write_negated_jacobian(y_local, t, p_row, lu, dT):
+        seed = cuda.const.array_like(seeds)
+        clear_matrix(lu)
+        if consteval(batch == 1):
+            column = cuda.local.array(n_vars, real)
+            for g, dt_seed, is_time, stores in consteval(directions):
+                tangent_of(
+                    column,
+                    y_local,
+                    t,
+                    p_row,
+                    seed[g, 0:n_vars],
+                    dt_seed,
+                    seed[zero_row, 0:n_params],
+                )
+                if consteval(is_time):
+                    for row in consteval(range(n_vars)):
+                        dT[row] = column[row]
+                for row, slot in consteval(stores):
+                    lu[slot] = lu_dtype(-column[row])
+        else:
+            block = cuda.local.array((batch, n_vars), real)
+            for group in consteval(groups):
+                dirs = ()
+                for g, dt_seed, is_time, stores in consteval(group):
+                    dirs = dirs + (
+                        seed[g, 0:n_vars],
+                        dt_seed,
+                        seed[zero_row, 0:n_params],
+                    )
+                tangent_of(block, y_local, t, p_row, *dirs)
+                for k, (g, dt_seed, is_time, stores) in consteval(enumerate(group)):
+                    if consteval(is_time):
+                        for row in consteval(range(n_vars)):
+                            dT[row] = block[k, row]
+                    for row, slot in consteval(stores):
+                        lu[slot] = lu_dtype(-block[k, row])
+
+    return write_negated_jacobian

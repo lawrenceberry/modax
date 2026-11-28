@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 import numpy as np
 from numba_cuda_mlir import cuda, types
+from numba_cuda_mlir.cuda.experimental import consteval
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import (
@@ -42,7 +43,7 @@ from modax import (
 )
 from modax import _rodas5P as R
 from modax import _tsit5 as T
-from modax._codegen import compile_device_source, exec_source, tuple_store
+from modax._codegen import exec_source, tuple_store
 from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
@@ -110,15 +111,6 @@ class System:
 
 
 # --- the plan: layout and bookkeeping ---------------------------------------------------
-
-CUBIC_LINES = [
-    "    s2 = s * s",
-    "    s3 = s2 * s",
-    "    b0 = 1.0 - 3.0 * s2 + 2.0 * s3",
-    "    b1 = s - 2.0 * s2 + s3",
-    "    b2 = 3.0 * s2 - 2.0 * s3",
-    "    b3 = s3 - s2",
-]
 
 
 @dataclass(frozen=True)
@@ -246,46 +238,41 @@ def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> 
 # --- generated wrappers: the upstream quantities as polynomials of t ------------------
 
 
-def cubic_read_lines(hslot: int, names: list[str], suffix: str) -> list[str]:
-    """Lines evaluating the quantities of the Hermite block at ``hslot`` of ``p`` into ``names``."""
-    hh = f"hh{suffix}"
-    lines = [
-        f"    {hh} = p[{hslot + 1}]",
-        f"    s = (t - p[{hslot}]) / {hh}",
-        *CUBIC_LINES,
-    ]
-    for j, name in enumerate(names):
-        c = hermite_slot(hslot, j)
-        lines.append(
-            f"    {name} = b0 * p[{c}] + {hh} * b1 * p[{c + 1}]"
-            f" + b2 * p[{c + 2}] + {hh} * b3 * p[{c + 3}]"
-        )
-    return lines
+def _wrap(plan: _Plan, fn, width: int) -> MLIRDispatcher:
+    """``(y, t, p) -> fn(y, t, p, q)``: ``fn`` with the inputs read from their Hermite block in ``p``."""
+    hslot = plan.hslot
+    slots = tuple(hermite_slot(hslot, j) for j in range(plan.m))
+    callback = as_cuda_device(fn)
 
+    def wrapped(y, t, p):
+        hh = p[hslot + 1]
+        s = (t - p[hslot]) / hh
+        s2 = s * s
+        s3 = s2 * s
+        b0 = 1.0 - 3.0 * s2 + 2.0 * s3
+        b1 = s - 2.0 * s2 + s3
+        b2 = 3.0 * s2 - 2.0 * s3
+        b3 = s3 - s2
+        q = ()
+        for c in consteval(slots):
+            q = q + (
+                b0 * p[c] + hh * b1 * p[c + 1] + b2 * p[c + 2] + hh * b3 * p[c + 3],
+            )
+        return callback(y, t, p, q)
 
-def _wrap(plan: _Plan, name: str, user: str, fn, width: int) -> MLIRDispatcher:
-    """``name(y, t, p)``: ``fn`` with the inputs read from their Hermite block in ``p``."""
-    values = [f"q_{j}" for j in range(plan.m)]
-    lines = [
-        f"def {name}(y, t, p):",
-        *cubic_read_lines(plan.hslot, values, ""),
-        f"    q = ({', '.join(values)},)",
-        f"    return {user}(y, t, p, q)",
-    ]
     # numba-cuda-mlir cannot return a one-tuple from a called device function
-    return compile_device_source(
-        name,
-        lines,
-        {user: as_cuda_device(fn)},
+    return cuda.jit(
+        device=True,
         inline="never" if width > 1 else "always",
-    )
+        experimental_ast_transforms=True,
+    )(wrapped)
 
 
 def _wrap_rhs(plan: _Plan) -> MLIRDispatcher:
     """``rhs(y, t, p)``: the right-hand side, with its inputs read from ``p`` when it has any."""
     if not plan.m:
         return as_cuda_device(plan.system.rhs)
-    return _wrap(plan, "rhs", "user_rhs", plan.system.rhs, plan.n)
+    return _wrap(plan, plan.system.rhs, plan.n)
 
 
 # --- shared device functions ------------------------------------------------------
@@ -392,47 +379,47 @@ def table_eval_fn(widths: tuple[int, ...], ns: int) -> MLIRDispatcher:
     row failed (a value that is not a number).
     """
     m = sum(widths)
-    lines = [
-        "def piece_eval(table, rows_i, start, found, t, q, q1):",
-        "    failed = False",
-    ]
-    offset = 0
-    for u, mu in enumerate(widths):
-        block = 1 + 2 * mu
-        lines += [
-            f"    row = rows_i[{u}]",
-            f"    j = start[{u}]",
-            "    while table[row, j + 1, 0] < t:",
-            "        j += 1",
-            f"    found[{u}] = j",
-            "    t0 = table[row, j, 0]",
-            "    h = table[row, j + 1, 0] - t0",
-            "    s = (t - t0) / h",
-            "    s2 = s * s",
-            "    s3 = s2 * s",
-            "    v0 = 1.0 - 3.0 * s2 + 2.0 * s3",
-            "    v1 = h * (s - 2.0 * s2 + s3)",
-            "    v2 = 3.0 * s2 - 2.0 * s3",
-            "    v3 = h * (s3 - s2)",
-            "    d0 = (6.0 * s - 6.0 * s2) / h",
-            "    d1 = 1.0 - 4.0 * s + 3.0 * s2",
-            "    d3 = 3.0 * s2 - 2.0 * s",
-            f"    for d in range({1 + ns}):",
-            f"        off = d * {block} + 1",
-            f"        for k in range({mu}):",
-            "            c0 = table[row, j, off + k]",
-            f"            c1 = table[row, j, off + {mu} + k]",
-            "            c2 = table[row, j + 1, off + k]",
-            f"            c3 = table[row, j + 1, off + {mu} + k]",
-            f"            out = d * {m} + {offset} + k",
-            "            q[out] = v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3",
-            "            q1[out] = d0 * (c2 - c0) + d1 * c1 + d3 * c3",
-            f"    if math.isnan(q[{offset}]):",
-            "        failed = True",
-        ]
-        offset += mu
-    lines.append("    return failed")
-    return compile_device_source("piece_eval", lines, {"math": math})
+    # each upstream's index, input count, node block width and first input
+    upstreams = tuple(
+        (u, mu, 1 + 2 * mu, sum(widths[:u])) for u, mu in enumerate(widths)
+    )
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def piece_eval(table, rows_i, start, found, t, q, q1):
+        failed = False
+        for u, mu, block, offset in consteval(upstreams):
+            row = rows_i[u]
+            j = start[u]
+            while table[row, j + 1, 0] < t:
+                j += 1
+            found[u] = j
+            t0 = table[row, j, 0]
+            h = table[row, j + 1, 0] - t0
+            s = (t - t0) / h
+            s2 = s * s
+            s3 = s2 * s
+            v0 = 1.0 - 3.0 * s2 + 2.0 * s3
+            v1 = h * (s - 2.0 * s2 + s3)
+            v2 = 3.0 * s2 - 2.0 * s3
+            v3 = h * (s3 - s2)
+            d0 = (6.0 * s - 6.0 * s2) / h
+            d1 = 1.0 - 4.0 * s + 3.0 * s2
+            d3 = 3.0 * s2 - 2.0 * s
+            for d in range(1 + ns):
+                off = d * block + 1
+                for k in range(mu):
+                    c0 = table[row, j, off + k]
+                    c1 = table[row, j, off + mu + k]
+                    c2 = table[row, j + 1, off + k]
+                    c3 = table[row, j + 1, off + mu + k]
+                    out = d * m + offset + k
+                    q[out] = v0 * c0 + v1 * c1 + v2 * c2 + v3 * c3
+                    q1[out] = d0 * (c2 - c0) + d1 * c1 + d3 * c3
+            if math.isnan(q[offset]):
+                failed = True
+        return failed
+
+    return piece_eval
 
 
 def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
@@ -446,11 +433,7 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
     if system.hook is None:
         return None
     n, ns, n_out, P_LOCAL = plan.n, plan.ns, int(system.n_hook), plan.p_local
-    fn = (
-        _wrap(plan, "hook", "user_hook", system.hook, n_out)
-        if plan.m
-        else as_cuda_device(system.hook)
-    )
+    fn = _wrap(plan, system.hook, n_out) if plan.m else as_cuda_device(system.hook)
     width = n_out * (1 + ns)
     put = tuple_store(n_out)
     if ns == 0:
@@ -508,11 +491,7 @@ def _make_publisher(
 
     # a system that reads inputs publishes what it computes of them too: the
     # outputs read the step's Hermite block, so the time sweep takes in du/dt
-    fn = (
-        _wrap(plan, "outputs", "user_outputs", system.outputs, m)
-        if plan.m
-        else as_cuda_device(system.outputs)
-    )
+    fn = _wrap(plan, system.outputs, m) if plan.m else as_cuda_device(system.outputs)
     tangent_of = make_tangent(fn, m, n, P_LOCAL)
     put = tuple_store(m)
     if ns == 0:
@@ -612,20 +591,88 @@ def tail_fn(m: int, n_blocks: int) -> MLIRDispatcher:
 # --- the system's device functions --------------------------------------------------
 
 
-def _select(name: str, fns, args: str) -> MLIRDispatcher:
-    """One device function ``name(s, args)`` that calls ``fns[s](args)``.
+# One device function ``select(s, ...)`` that calls ``fns[s](...)``, for the stage
+# loop. Every coefficient of a stage function is a literal and every loop in it has a
+# constant trip count, so it lowers to straight-line arithmetic. The stage number only
+# picks the function. A single function indexing the tableau by the stage number ran
+# a 42-state solve 40% slower. The compiler has no ``*args`` for an inlined closure,
+# so each argument list has its own selector.
 
-    Every coefficient of a stage function is a literal and every loop in it has
-    a constant trip count, so it lowers to straight-line arithmetic. The stage
-    number only picks the function. A single function indexing the tableau by
-    the stage number ran a 42-state solve 40% slower. The compiler has no ``*args``
-    for closures, hence the source.
-    """
-    lines = [f"def {name}(s, {args}):"]
-    for i in range(len(fns)):
-        test = "else" if i == len(fns) - 1 else f"{'el' if i else ''}if s == {i}"
-        lines += [f"    {test}:", f"        f{i}({args})"]
-    return compile_device_source(name, lines, {f"f{i}": fn for i, fn in enumerate(fns)})
+
+def _select_advance(fns) -> MLIRDispatcher:
+    """``advance(s, u, y, k_stages)``: ``fns[s](u, y, k_stages)``."""
+    first, last = tuple(enumerate(fns[:-1])), fns[-1]
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def advance(s, u, y, k_stages):
+        for i, fn in consteval(first):
+            if s == i:
+                fn(u, y, k_stages)
+        if s >= consteval(len(first)):
+            last(u, y, k_stages)
+
+    return advance
+
+
+def _select_stage(fns) -> MLIRDispatcher:
+    """``one_stage(s, lu, ...)``: ``fns[s](lu, ...)``."""
+    first, last = tuple(enumerate(fns[:-1])), fns[-1]
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def one_stage(
+        s,
+        lu,
+        ipiv,
+        rhs_buf,
+        k_stages,
+        work,
+        dT,
+        y,
+        p_local,
+        t,
+        dt_use,
+        inv_dt,
+        pbuf,
+        hseed,
+        zero,
+    ):
+        for i, fn in consteval(first):
+            if s == i:
+                fn(
+                    lu,
+                    ipiv,
+                    rhs_buf,
+                    k_stages,
+                    work,
+                    dT,
+                    y,
+                    p_local,
+                    t,
+                    dt_use,
+                    inv_dt,
+                    pbuf,
+                    hseed,
+                    zero,
+                )
+        if s >= consteval(len(first)):
+            last(
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
+            )
+
+    return one_stage
 
 
 def _rows(coeff_rows):
@@ -636,21 +683,25 @@ def _jacobian_inf_norm(plan: _Plan, structure) -> MLIRDispatcher:
     """``||J||_inf`` from the negated Jacobian in its slots: its largest absolute row sum."""
     n = plan.n
     pattern = plan.pattern or tuple(tuple(range(n)) for _ in range(n))
-    lines = ["def jacobian_inf_norm(neg_a):", "    largest = 0.0"]
-    for r in range(n):
-        if not pattern[r]:
-            continue
-        terms = " + ".join(
-            f"math.fabs(_precision.REAL_NP(neg_a[{structure.slot(r, c)}]))"
-            for c in pattern[r]
-        )
-        lines += [
-            f"    row = {terms}",
-            "    if row > largest:",
-            "        largest = row",
-        ]
-    lines.append("    return largest")
-    return compile_device_source("jacobian_inf_norm", lines, {"math": math, "np": np})
+    rows = tuple(
+        tuple(int(structure.slot(r, c)) for c in pattern[r])
+        for r in range(n)
+        if pattern[r]
+    )
+    real = _precision.REAL_NP
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def jacobian_inf_norm(neg_a):
+        largest = 0.0
+        for slots in consteval(rows):
+            row = math.fabs(real(neg_a[consteval(slots[0])]))
+            for slot in consteval(slots[1:]):
+                row = row + math.fabs(real(neg_a[slot]))
+            if row > largest:
+                largest = row
+        return largest
+
+    return jacobian_inf_norm
 
 
 def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
@@ -687,24 +738,20 @@ def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
 
         return combine
 
-    # Unrolled like the Rodas5P stages, and inlined into the kernel.
-    lines = [
-        "def tstep(y, u, g6, k, fbuf, p_local, t, h, pbuf, hseed, zero):",
-        '    """One Tsit5 step from ``(t, y)`` with ``k[0] = f(t, y)``: the candidate in ``u``, its rate in ``k[6]``."""',
-    ]
-    for s in range(1, 7):
-        lines.append(f"    c{s}(u, y, k, h)")
-        if s == 5:
-            # the sixth stage's state, at t + h like the candidate
-            lines += [f"    for j in range({n}):", "        g6[j] = u[j]"]
-        lines.append(
-            f"    write(u, t + {float(c_t[s - 1])!r} * h, p_local, k[{s}], pbuf, hseed, zero)"
-        )
-    tstep = compile_device_source(
-        "tstep",
-        lines,
-        {"write": write, **{f"c{s}": make_combine(s) for s in range(1, 7)}},
-    )
+    # Unrolled like the Rodas5P stages, and inlined into the kernel: each stage's
+    # combination, its time and whether it is the sixth, whose state is kept
+    steps = tuple((make_combine(s), float(c_t[s - 1]), s, s == 5) for s in range(1, 7))
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def tstep(y, u, g6, k, fbuf, p_local, t, h, pbuf, hseed, zero):
+        """One Tsit5 step from ``(t, y)`` with ``k[0] = f(t, y)``: the candidate in ``u``, its rate in ``k[6]``."""
+        for combine, c, s, sixth in consteval(steps):
+            combine(u, y, k, h)
+            if consteval(sixth):
+                # the sixth stage's state, at t + h like the candidate
+                for j in range(n):
+                    g6[j] = u[j]
+            write(u, t + c * h, p_local, k[s], pbuf, hseed, zero)
 
     E = (T.E1, T.E2, T.E3, T.E4, T.E5, T.E6, T.E7)
 
@@ -923,16 +970,12 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     if needs_clear:
         # every colour's sweep overwrites its own slots, so only the rest is cleared
         written = {int(slot) for slot in np.asarray(store).ravel() if slot >= 0}
-        clear = compile_device_source(
-            "clear",
-            ["def clear(lu):"]
-            + [
-                f"    lu[{i}] = lu_dtype(0.0)"
-                for i in range(lu_size)
-                if i not in written
-            ],
-            {"lu_dtype": lu_dtype},
-        )
+        cleared = tuple(i for i in range(lu_size) if i not in written)
+
+        @cuda.jit(device=True, experimental_ast_transforms=True)
+        def clear(lu):
+            for i in consteval(cleared):
+                lu[i] = lu_dtype(0.0)
 
     else:
 
@@ -945,14 +988,10 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         n_params=P_LOCAL,
         n_colours=structure.n_colours,
         store_table=store,
-        namespace=dict(
-            cuda=cuda,
-            float64=_precision.REAL_T,
-            tangent_of=tangent,
-            colour_seeds=structure.seed_table(P_LOCAL),
-            clear_matrix=clear,
-            lu_dtype=lu_dtype,
-        ),
+        seed_table=structure.seed_table(P_LOCAL),
+        tangent_of=tangent,
+        clear_matrix=clear,
+        lu_dtype=lu_dtype,
         inline="never",
     )
 
@@ -1117,93 +1156,151 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # rolled past some forty elements, keeps k, y and u in local memory for the whole
     # step: a 48-state system had them there, a 42-state one in registers.
     def make_advance(s):
-        lines = ["def advance(u, y, k_stages):"]
-        for j in range(size):
-            if s < 5:
-                acc = " + ".join(
-                    f"{c!r} * k_stages[{r}, {j}]" for r, c in enumerate(a_rows[s])
-                )
-                lines.append(f"    u[{j}] = y[{j}] + ({acc})")
-            else:
-                lines.append(f"    u[{j}] = u[{j}] + k_stages[{s}, {j}]")
-        return compile_device_source("advance", lines)
+        if s >= 5:
+
+            @cuda.jit(device=True, experimental_ast_transforms=True)
+            def advance_by_stage(u, y, k_stages):
+                for j in consteval(range(size)):
+                    u[j] = u[j] + k_stages[s, j]
+
+            return advance_by_stage
+        row = a_rows[s]
+
+        @cuda.jit(device=True, experimental_ast_transforms=True)
+        def advance(u, y, k_stages):
+            for j in consteval(range(size)):
+                acc = consteval(row[0]) * k_stages[0, j]
+                for r in consteval(range(1, len(row))):
+                    acc = acc + consteval(row[r]) * k_stages[r, j]
+                u[j] = y[j] + acc
+
+        return advance
 
     advances = [make_advance(s) for s in range(7)]
     # the loop picks one by the stage number; the unrolled steps call each by name, since
     # numba copies a callee whole into every call site before it prunes the dead branches
-    advance = _select("advance", advances, "u, y, k_stages")
+    advance = _select_advance(advances)
 
     # The eight stages unrolled into the step, and the step into the kernel. The
     # compiler shares what stages at one time compute, and a system of 42 states
     # and a short right-hand side ran twice as fast as in a loop.
     stages = [make_stage(s) for s in range(8)]
-    args = "lu, ipiv, rhs_buf, k_stages, work, dT, y, p_local, t, dt_use, inv_dt, pbuf, hseed, zero"
-    lines = [f"def run_stages(u, {args}):"]
-    for s in range(8):
-        lines.append(f"    f{s}({args})")
-        if s < 7:
-            lines.append(f"    a{s}(u, y, k_stages)")
-            lines.append(
-                f"    write(u, t + {float(T_AFTER[s])!r} * dt_use, p_local, work, pbuf, hseed, zero)"
+    # each stage but the last, the advance after it and the time it advances to
+    followed = tuple(zip(stages[:7], advances, (float(c) for c in T_AFTER)))
+    last_stage = stages[7]
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def run_stages(
+        u,
+        lu,
+        ipiv,
+        rhs_buf,
+        k_stages,
+        work,
+        dT,
+        y,
+        p_local,
+        t,
+        dt_use,
+        inv_dt,
+        pbuf,
+        hseed,
+        zero,
+    ):
+        for stage, advance_to, after in consteval(followed):
+            stage(
+                lu,
+                ipiv,
+                rhs_buf,
+                k_stages,
+                work,
+                dT,
+                y,
+                p_local,
+                t,
+                dt_use,
+                inv_dt,
+                pbuf,
+                hseed,
+                zero,
             )
-    run_stages = compile_device_source(
-        "run_stages",
-        lines,
-        {
-            **{f"a{s}": a for s, a in enumerate(advances)},
-            "write": write,
-            **{f"f{s}": stage for s, stage in enumerate(stages)},
-        },
-    )
+            advance_to(u, y, k_stages)
+            write(u, t + after * dt_use, p_local, work, pbuf, hseed, zero)
+        last_stage(
+            lu,
+            ipiv,
+            rhs_buf,
+            k_stages,
+            work,
+            dT,
+            y,
+            p_local,
+            t,
+            dt_use,
+            inv_dt,
+            pbuf,
+            hseed,
+            zero,
+        )
 
     # Or fused (``Rodas5P(fuse_stages=True)``): each stage's right-hand side goes
     # straight into its rows of k, every index a literal, with no buffer between.
     FUSED = meth.fuse_stages and ns == 0
-    fused_stages = []
-    for s in range(8 if FUSED else 0):
-        body = [
-            "def fused(u, t, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv):",
-            "    v = rhs(u, t, p_local)",
-        ]
-        for j in range(n):
-            value = f"v[{j}]"
-            if d_row[s] != 0.0:
-                value += f" + dt_use * {float(d_row[s])!r} * dT[{j}]"
-            if s > 0:
-                acc = " + ".join(
-                    f"{c!r} * k_stages[{r}, {j}]" for r, c in enumerate(c_rows[s])
-                )
-                value += f" + ({acc}) * inv_dt"
-            body.append(f"    k_stages[{s}, {j}] = lu_dtype({value})")
-        body.append(f"    solve_local(lu, ipiv, k_stages[{s}])")
-        fused_stages.append(
-            compile_device_source(
-                "fused",
-                body,
-                {"rhs": rhs, "lu_dtype": lu_dtype, "solve_local": solve_local},
-            )
-        )
-    stage_t = (0.0,) + T_AFTER
-    lines = [f"def run_fused(u, {args}):"]
-    for s in range(len(fused_stages)):
-        lines.append(
-            f"    g{s}(u, t + {float(stage_t[s])!r} * dt_use, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv)"
-        )
-        if s < 7:
-            lines.append(f"    a{s}(u, y, k_stages)")
-    # None without fusion; its call sits in a branch the compiler prunes
-    run_fused: Any = (
-        compile_device_source(
-            "run_fused",
-            lines,
-            {
-                **{f"a{s}": a for s, a in enumerate(advances)},
-                **{f"g{s}": g for s, g in enumerate(fused_stages)},
-            },
-        )
-        if FUSED
-        else None
+
+    def make_fused(s):
+        d = float(d_row[s])
+        row = c_rows[s] or (0.0,)  # stage 0 has no row: its branch is pruned
+
+        @cuda.jit(device=True, experimental_ast_transforms=True)
+        def fused(u, t, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv):
+            v = rhs(u, t, p_local)
+            for j in consteval(range(n)):
+                value = v[j]
+                if consteval(d != 0.0):
+                    value = value + dt_use * consteval(d) * dT[j]
+                if consteval(s > 0):
+                    acc = consteval(row[0]) * k_stages[0, j]
+                    for r in consteval(range(1, len(row))):
+                        acc = acc + consteval(row[r]) * k_stages[r, j]
+                    value = value + acc * inv_dt
+                k_stages[s, j] = lu_dtype(value)
+            solve_local(lu, ipiv, k_stages[s])
+
+        return fused
+
+    fused_stages = [make_fused(s) for s in range(8 if FUSED else 0)]
+    # each fused stage, the time it runs at, and the advance after it (the last's
+    # stands in for the eighth stage, which has none, and is pruned)
+    fused_steps = tuple(
+        (g, float(c), advances[min(s, 6)], s < 7)
+        for s, (g, c) in enumerate(zip(fused_stages, (0.0,) + T_AFTER))
     )
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def fused_steps_run(
+        u,
+        lu,
+        ipiv,
+        rhs_buf,
+        k_stages,
+        work,
+        dT,
+        y,
+        p_local,
+        t,
+        dt_use,
+        inv_dt,
+        pbuf,
+        hseed,
+        zero,
+    ):
+        for stage, at, advance_to, advances_after in consteval(fused_steps):
+            stage(u, t + at * dt_use, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv)
+            if consteval(advances_after):
+                advance_to(u, y, k_stages)
+
+    # None without fusion; its call sits in a branch the compiler prunes
+    run_fused: Any = fused_steps_run if FUSED else None
 
     # Or in a loop (``Rodas5P(stage_loop=True)``): one call site for the right-hand
     # side, while each stage's combinations stay literal, picked by the stage number.
@@ -1213,7 +1310,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     UNROLL_FUSED = not LOOP and FUSED
     UNROLL = not LOOP and not FUSED
     stage_time = np.asarray((0.0,) + T_AFTER, _precision.REAL_NP)
-    one_stage = _select("one_stage", stages, args)
+    one_stage = _select_stage(stages)
 
     @cuda.jit(device=True)
     def loop_stages(
@@ -2141,9 +2238,21 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
 @functools.cache
 def state_outputs(n: int, reads: bool) -> Callable[..., tuple[float, ...]]:
     """``(y, t, p[, u]) -> y`` as a tuple: a block's outputs when it has no save hook."""
-    args = "y, t, p, u" if reads else "y, t, p"
-    lines = [
-        f"def state({args}):",
-        f"    return ({', '.join(f'y[{j}]' for j in range(n))},)",
-    ]
-    return exec_source("state", lines)
+    # plain functions, as a callback is: the solve compiles and differentiates them
+    if reads:
+
+        def state_of_reader(y, t, p, u):
+            out = ()
+            for j in consteval(range(n)):
+                out = out + (y[j],)
+            return out
+
+        return state_of_reader
+
+    def state(y, t, p):
+        out = ()
+        for j in consteval(range(n)):
+            out = out + (y[j],)
+        return out
+
+    return state

@@ -59,9 +59,9 @@ from typing import ClassVar, TypeAlias
 import numpy as np
 import numpy.typing as npt
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.cuda.experimental import consteval
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
-from modax._codegen import compile_device_source
 from modax._methods import Ordering
 from modax._sparsity import (
     CompressedJacobian,
@@ -498,26 +498,44 @@ def _unrolled_factorize(
     upper_end: IndexTable,
     inline: str = "always",
 ) -> MLIRDispatcher:
-    """Generate the factorisation with every slot spelled out as a literal.
+    """The factorisation with every slot a literal, unrolled by ``consteval``.
 
-    Each multiplier gets its own name, so the emitted code carries only the real
+    Each multiplier gets its own value, so the code carries only the real
     dependencies and the compiler can schedule across them.
     """
     n = layout.n_vars
     row_ptr, diag_ptr = layout.row_ptr, layout.diag_ptr
-    lines = ["def sparse_direct_factorize(lu, ipiv):"]
-    for i in range(n):
-        for p in range(int(row_ptr[i]), int(diag_ptr[i])):
-            above = int(pivot_of[p])
-            lines.append(f"    f{p} = lu[{p}] * lu[{above}]")
-            lines.append(f"    lu[{p}] = f{p}")
-            q = int(dst_start[p])
-            for s in range(above + 1, int(upper_end[p])):
-                lines.append(f"    lu[{int(destination[q])}] -= f{p} * lu[{s}]")
-                q += 1
-        pivot = int(diag_ptr[i])
-        lines.append(f"    lu[{pivot}] = 1.0 / lu[{pivot}]")
-    return compile_device_source("sparse_direct_factorize", lines, inline=inline)
+    # per row: each multiplier's slot, its pivot's slot, and the (destination,
+    # source) slots of the updates it makes
+    updates = tuple(
+        tuple(
+            (
+                p,
+                int(pivot_of[p]),
+                tuple(
+                    (int(destination[int(dst_start[p]) + q]), s)
+                    for q, s in enumerate(
+                        range(int(pivot_of[p]) + 1, int(upper_end[p]))
+                    )
+                ),
+            )
+            for p in range(int(row_ptr[i]), int(diag_ptr[i]))
+        )
+        for i in range(n)
+    )
+    pivots = tuple(int(diag_ptr[i]) for i in range(n))
+
+    @cuda.jit(device=True, inline=inline, experimental_ast_transforms=True)
+    def sparse_direct_factorize(lu, ipiv):
+        for i in consteval(range(n)):
+            for p, above, targets in consteval(updates[i]):
+                factor = lu[p] * lu[above]
+                lu[p] = factor
+                for d, s in consteval(targets):
+                    lu[d] -= factor * lu[s]
+            lu[consteval(pivots[i])] = 1.0 / lu[consteval(pivots[i])]
+
+    return sparse_direct_factorize
 
 
 def _make_solve(layout: SparseLULayout, inline: str = "always") -> MLIRDispatcher:
@@ -574,26 +592,40 @@ def _make_solve(layout: SparseLULayout, inline: str = "always") -> MLIRDispatche
 
 
 def _unrolled_solve(layout: SparseLULayout, inline: str = "always") -> MLIRDispatcher:
-    """Generate the two sweeps with every slot spelled out as a literal."""
+    """The two sweeps with every slot a literal, unrolled by ``consteval``."""
     n = layout.n_vars
     row_ptr, diag_ptr = layout.row_ptr, layout.diag_ptr
     origin, col_origin = layout.row_origin, layout.col_origin
 
-    def terms(span: range) -> str:
-        return "".join(
-            f" - lu[{p}] * rhs[{col_origin[p]}]" for p in range(span.start, span.stop)
-        )
+    def terms(start: int, stop: int) -> tuple[tuple[int, int], ...]:
+        return tuple((p, int(col_origin[p])) for p in range(start, stop))
 
-    lines = ["def sparse_direct_solve(lu, ipiv, rhs):"]
-    for i in range(n):
-        row = int(origin[i])
-        lower = range(int(row_ptr[i]), int(diag_ptr[i]))
-        lines.append(f"    rhs[{row}] = rhs[{row}]{terms(lower)}")
-    for i in range(n - 1, -1, -1):
-        row, pivot = int(origin[i]), int(diag_ptr[i])
-        upper = range(pivot + 1, int(row_ptr[i + 1]))
-        lines.append(f"    rhs[{row}] = (rhs[{row}]{terms(upper)}) * lu[{pivot}]")
-    return compile_device_source("sparse_direct_solve", lines, inline=inline)
+    lower = tuple(
+        (int(origin[i]), terms(int(row_ptr[i]), int(diag_ptr[i]))) for i in range(n)
+    )
+    upper = tuple(
+        (
+            int(origin[i]),
+            int(diag_ptr[i]),
+            terms(int(diag_ptr[i]) + 1, int(row_ptr[i + 1])),
+        )
+        for i in range(n - 1, -1, -1)
+    )
+
+    @cuda.jit(device=True, inline=inline, experimental_ast_transforms=True)
+    def sparse_direct_solve(lu, ipiv, rhs):
+        for row, below in consteval(lower):
+            acc = rhs[row]
+            for p, c in consteval(below):
+                acc -= lu[p] * rhs[c]
+            rhs[row] = acc
+        for row, pivot, above in consteval(upper):
+            acc = rhs[row]
+            for p, c in consteval(above):
+                acc -= lu[p] * rhs[c]
+            rhs[row] = acc * lu[pivot]
+
+    return sparse_direct_solve
 
 
 def _pack(*arrays: npt.NDArray[np.integer]) -> tuple[IndexTable, tuple[int, ...]]:

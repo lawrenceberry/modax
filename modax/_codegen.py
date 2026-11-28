@@ -1,11 +1,19 @@
-"""Compile generated straight-line device source into a ``cuda.jit`` function.
+"""Literal indices without generated source: ``consteval`` unrolling, and the kernel entry points.
 
-The generated kernel emits as source the parts that need literals: the
-sparse factorisation and triangular solves, with every slot a literal
-(:py:obj:`modax._sparse_direct`), the Jacobian writer, with every colour's
-seed row a literal (``modax._rodas5P``), the unrolled stages and the kernel
-entry points (:py:obj:`modax._generated`). They all need the same handling
-of the text they produce, and this module does it in one place.
+The kernel needs literals in many places: the sparse factorisation and
+triangular solves with every slot a literal (:py:obj:`modax._sparse_direct`),
+the Jacobian writer with every colour's seed row a literal
+(``modax._rodas5P``), the unrolled stages and the stage advances
+(:py:obj:`modax._generated`). Each is a closure that unrolls its loops with
+numba-cuda-mlir's ``consteval``: ``for j in consteval(range(n))`` copies the
+body once per value with ``j`` a literal, and ``consteval(x)`` makes a value
+of the closure a constant. The code is what a generated source with the same
+literals compiles to. :py:obj:`modax._compile_once` makes numba's inliner
+apply it to an inlined callee too.
+
+What ``consteval`` cannot make is a parameter list, so the kernel entry
+points, whose arguments depend on the system or on the number of blocks,
+are still source, and :func:`exec_source` handles that text.
 """
 
 from __future__ import annotations
@@ -16,30 +24,10 @@ import linecache
 from typing import Mapping, Sequence
 
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.cuda.experimental import consteval
 from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _precision
-
-
-def compile_device_source(
-    name: str,
-    lines: Sequence[str],
-    namespace: Mapping[str, object] | None = None,
-    inline: str = "always",
-) -> MLIRDispatcher:
-    """Exec ``lines`` defining ``name`` and return it as a device function.
-
-    The source goes into ``linecache`` under its own filename, so a numba typing
-    error inside it points at the offending line. A debugger can read the text
-    as ``fn._generated_source``. ``namespace`` supplies the names the generated
-    body refers to.
-
-    ``inline="never"`` keeps the function out of numba's and LLVM's inlining.
-    numba deep-copies an inlined callee's IR at every call site, which costs
-    minutes of build time for a fifty-state right-hand side, while the call
-    costs the kernel nothing measurable.
-    """
-    return cuda.jit(device=True, inline=inline)(exec_source(name, lines, namespace))
 
 
 @functools.cache
@@ -51,9 +39,13 @@ def tuple_store(n: int) -> MLIRDispatcher:
     a 48-state right-hand side, copied eight times a step, it was a third of
     the kernel's instructions.
     """
-    lines = ["def store(values, out, base):"]
-    lines += [f"    out[base + {j}] = values[{j}]" for j in range(n)]
-    return compile_device_source("store", lines)
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def store(values, out, base):
+        for j in consteval(range(n)):
+            out[base + j] = values[j]
+
+    return store
 
 
 def exec_source(
@@ -62,7 +54,8 @@ def exec_source(
     """Exec ``lines`` defining ``name`` and return the plain Python function.
 
     The source goes into ``linecache`` under a name made from its digest, the
-    same in every process, as :func:`compile_device_source` describes.
+    same in every process, so a numba typing error inside it points at the
+    offending line. A debugger can read the text as ``fn._generated_source``.
     """
     source = "\n".join(lines) + "\n"
     # named by the source's digest, so that the name is the same in every process

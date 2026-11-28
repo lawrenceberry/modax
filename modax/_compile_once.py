@@ -152,5 +152,33 @@ def install_inliner() -> None:
 
     worker.run_untyped_passes = cached_untyped_passes
     worker.inline_ir = single_copy_inline_ir
+    _transform_inlined_callees(worker)
     inline_closurecall.copy = Copy()  # ty: ignore[invalid-assignment]
     _INLINER.append(True)
+
+
+def _transform_inlined_callees(worker) -> None:
+    """Apply ``consteval`` to a device function numba inlines, as it does to one it compiles.
+
+    numba-cuda-mlir runs its AST transforms, ``consteval`` among them, when it
+    compiles a function, but its IR inliner reads the callee's original
+    bytecode. An inlined callee that unrolls a loop with ``consteval`` then
+    fails to type ("Untyped global name 'consteval'"). The patch hands the
+    inliner the transformed function instead, built once per callee.
+    """
+    import weakref
+
+    from numba_cuda_mlir.ast_transforms import apply_ast_transforms
+
+    transformed: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    inline_function = worker.inline_function
+
+    def inline_transformed(self, caller_ir, block, i, function, arg_typs=None):
+        if "consteval" in function.__code__.co_names:
+            if function not in transformed:
+                options = {"experimental_ast_transforms": True}
+                transformed[function] = apply_ast_transforms(function, options, ())[0]
+            function = transformed[function]
+        return inline_function(self, caller_ir, block, i, function, arg_typs=arg_typs)
+
+    worker.inline_function = inline_transformed
