@@ -643,6 +643,44 @@ def test_one_direction_a_thread_gives_each_its_own(solve_fn, kwargs, monkeypatch
     np.testing.assert_allclose(replicated, reference, rtol=1e-6, atol=1e-8)
 
 
+@requires_cuda
+@both_solvers
+def test_by_forward_mode_seeds_independent_rows_together(solve_fn, kwargs, monkeypatch):
+    """Rows of a batch that depend on their own parameters alone: one column per parameter, every row's gradient.
+
+    Each of three cascades has its own rates ``(a_r, b_r)``. Plain
+    ``by_forward_mode`` would take a column per rate of every row, six; with
+    ``independent_rows`` one launch of two columns gives all three rows'
+    derivatives, and parameters that do not move take none.
+    """
+    import modax
+
+    rates = jnp.asarray([[A, B], [1.2 * A, B], [A, 0.8 * B]])
+    still = jnp.asarray([1.0, 1.0, 1.0])  # a second argument held fixed
+
+    def ends(rates, scale):
+        out = solve_fn(
+            cascade,
+            jnp.asarray(Y0) * scale[:, None],
+            jnp.asarray(T_SPAN),
+            rates,
+            rtol=1e-10,
+            atol=1e-12,
+            **kwargs,
+        )
+        return out[:, -1, :]  # (3, 2): row r reads rates[r] alone
+
+    seen = _launches(monkeypatch)
+    wrapped = modax.by_forward_mode(ends, independent_rows=True)
+    grad = np.asarray(jax.grad(lambda r: jnp.sum(wrapped(r, still)))(rates))
+    n, spec = seen[-1]
+    assert n == 3 and spec.n_sens == 2
+    expected = np.stack(
+        [cascade_dparams(T_SPAN, Y0, np.asarray(r))[-1].sum(axis=0) for r in rates]
+    )
+    np.testing.assert_allclose(grad, expected, rtol=1e-6, atol=1e-9)
+
+
 def test_max_directions_per_thread_must_be_positive():
     with pytest.raises(ValueError, match="max_directions_per_thread"):
         solve(cascade, Y0, T_SPAN, [A, B], max_directions_per_thread=0)

@@ -479,41 +479,123 @@ def _make_jax_launch(
     )
 
 
-def by_forward_mode(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap ``fn`` so that reverse mode differentiates it through its forward-mode Jacobian.
+def by_forward_mode(
+    fn: Callable[..., Any], *, independent_rows: bool = False
+) -> Callable[..., Any]:
+    """Wrap ``fn`` so that reverse mode differentiates it in ``fn``'s own arguments, by forward sensitivities.
 
-    ``fn`` takes arrays and returns one array. Under ``jax.grad``,
-    ``jax.vjp`` and the rest the wrapper takes ``jax.jacfwd`` of ``fn``, a
-    column per element of its arguments, and hands JAX the product of that
-    Jacobian with the tangent, which JAX transposes. Reverse mode through a
-    solve already integrates a column per moving input of the solve, its
-    initial states included. A model whose few parameters set those inputs
-    is cheaper, and better conditioned, differentiated in its parameters: a
-    column for each. Forward mode passes through unchanged, and ``jit`` must
-    sit outside the reverse-mode transform.
+    ``fn`` takes arrays and returns one array: typically a model whose few
+    parameters set the inputs of a :func:`modax.solve` (initial states,
+    parameter rows) and whose output comes from the solve.
+
+    **What it does.** Forward mode (``jax.jvp``, ``jax.jacfwd``) passes
+    through unchanged. Under reverse mode (``jax.grad``, ``jax.vjp``,
+    ``jax.jacrev``) the wrapper integrates a forward-sensitivity column per
+    element of the arguments that move, hands JAX the product of that
+    Jacobian with the tangent, and JAX transposes the product. An argument
+    that does not move takes no column.
+
+    **Why it helps.** Without it, reverse mode reaches the solve with
+    tangents whose dependence on the parameters JAX does not show it, so
+    modax seeds a unit column per raw input of the solve, every initial
+    state and every column of the parameter rows, and transposes those.
+    That costs a column per raw input where a handful of parameters move,
+    and unit columns lie outside the error control: where they are large
+    and the physical combination small, their integration error survives
+    the cancellation. On DISCO-EB the derivative in ``T_cmb`` came out 12
+    percent off ``jax.jacfwd`` at ``rtol=1e-4`` in single precision. The
+    wrapper differentiates in the parameters instead, a column for each,
+    along a physical direction.
+
+    **independent_rows.** Set it when row ``r`` of the output depends on
+    row ``r`` of every argument alone, as in a batch of independent
+    problems, with the rows on the first axis of every argument and of the
+    output. Each column is then seeded with the same element in every row,
+    so one column per element of a row gives every row's derivative, where
+    ``jax.jacfwd`` would take a column per element of every row. DISCO-EB's
+    ``solve_eb`` uses it, one row per cosmology: a gradient of two
+    cosmologies' CMB spectra in four parameters took 0.68 s, against 6.4 s
+    through the unit columns, and eight cosmologies, which ran out of
+    memory before, 0.92 s.
+
+    **When to use it.** Wrap the function of the parameters whenever a
+    gradient, a VJP or ``jax.jacrev`` passes through a solve whose inputs
+    come from fewer parameters than the solve has inputs, or whose
+    gradient must agree with ``jax.jacfwd``. It changes nothing in forward
+    mode. ``jit`` must sit outside the reverse-mode transform:
+    ``jax.jit(jax.grad(f))``, not ``jax.grad(jax.jit(f))``.
     """
+    from jax.custom_derivatives import SymbolicZero
+
     from modax._sensitivity import _reverse_mode
 
     @jax.custom_jvp
     def wrapped(*args):
         return fn(*args)
 
-    @wrapped.defjvp
+    @functools.partial(wrapped.defjvp, symbolic_zeros=True)
     def rule(primals, tangents):
-        if not _reverse_mode(tangents):
-            return jax.jvp(fn, primals, tangents)
-        argnums = tuple(range(len(primals)))
-        jacobians, out = jax.jacfwd(
-            lambda *a: (lambda v: (v, v))(fn(*a)), argnums, has_aux=True
-        )(*primals)
-        tangent = sum(
-            jnp.tensordot(jac, t, axes=jnp.ndim(t))
-            for jac, t in zip(jacobians, tangents)
-        )
+        primals = tuple(jnp.asarray(p) for p in primals)
+        live = [i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero)]
+        if not live:
+            out = fn(*primals)
+            return out, jnp.zeros_like(out)
+
+        def along(*moving):
+            # fn of the moving arguments, the others held: they take no tangent,
+            # not even a zero one, which a solve's t_span refuses
+            args = list(primals)
+            for i, x in zip(live, moving):
+                args[i] = x
+            return fn(*args)
+
+        moving = tuple(primals[i] for i in live)
+        dmoving = tuple(tangents[i] for i in live)
+        if not _reverse_mode(dmoving):
+            return jax.jvp(along, moving, dmoving)
+        if independent_rows:
+            out, tangent = _row_columns(along, moving, dmoving)
+        else:
+            jacobians, out = jax.jacfwd(
+                lambda *a: (lambda v: (v, v))(fn(*a)), tuple(live), has_aux=True
+            )(*primals)
+            tangent = sum(
+                jnp.tensordot(jac, tangents[i], axes=jnp.ndim(tangents[i]))
+                for jac, i in zip(jacobians, live)
+            )
         # in the output's precision: a tangent may be wider (single precision)
         return out, jnp.asarray(tangent).astype(out.dtype)
 
     return wrapped
+
+
+def _row_columns(fn, primals, tangents):
+    """``fn``'s output and its tangent, from one forward column per element of a row of each argument.
+
+    Row ``r`` of the output depends on row ``r`` of each argument alone, so a
+    column seeded with the same element in every row gives each row's
+    derivative in that element at once. The tangent is then the sum, over
+    the columns, of each row's derivative times that row's element of the
+    tangent: a contraction JAX transposes.
+    """
+    seeds = []  # (argument, element) of every column
+    for i in range(len(primals)):
+        width = int(np.prod(primals[i].shape[1:]))
+        seeds += [(i, e) for e in range(width)]
+    directions = []
+    for i, p in enumerate(primals):
+        stack = np.zeros((len(seeds),) + p.shape, dtype=p.dtype)
+        for s, (j, e) in enumerate(seeds):
+            if j == i:
+                stack[s].reshape(p.shape[0], -1)[:, e] = 1.0
+        directions.append(jnp.asarray(stack))
+    out, columns = jax.vmap(lambda *d: jax.jvp(fn, primals, d))(*directions)
+    out = out[0]  # the same in every column
+    tangent = 0.0
+    for s, (i, e) in enumerate(seeds):
+        t = jnp.asarray(tangents[i]).reshape(primals[i].shape[0], -1)[:, e]
+        tangent = tangent + columns[s] * t.reshape((-1,) + (1,) * (out.ndim - 1))
+    return out, tangent
 
 
 def clear_caches() -> None:

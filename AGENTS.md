@@ -691,7 +691,12 @@ stiff sensitivity system; this is what to know before touching the code.
   0.07 percent in double at 1e-6: a unit column per initial state, left out
   of error control, is large at low `k` and cancels in the physical
   combination. `modax.by_forward_mode` around the function of the
-  parameters avoids it.
+  parameters avoids it: a forward column per moving argument element
+  (symbolic zeros skip the rest), transposed by JAX. With
+  `independent_rows=True` (`_row_columns`) a column seeds one element in
+  every row of a batch of independent problems, so the batch costs a
+  column per element of one row. DISCO-EB's `solve_eb` wraps itself so:
+  its NUTS gradient of 2 cosmologies went 6.4 s -> 0.68 s, and 8 fit.
 - **Blocks** (`modax/_blocks.py`). `solve([a, b, ...], (y0_a,
   y0_b, ...), t_span, params)` with `Block(..., reads=...)`: any graph
   without loops, the list in any order (`_upstream_first` sorts it). A
