@@ -70,7 +70,10 @@ def _stack_kernel(words: int):
 
 @requires_cuda
 def test_a_launch_keeps_the_resident_stacks_in_l2():
-    """Lanes whose stacks would overflow L2 run in fewer blocks per SM, and the blocks that remain fit."""
+    """Lanes whose stacks would overflow L2 run in fewer blocks per SM, and the blocks that remain fit.
+
+    A grid that fits on the GPU at once keeps every block it can hold.
+    """
     from numba_cuda_mlir import types
 
     import modax._jax_numba_custom_call as J
@@ -85,7 +88,8 @@ def test_a_launch_keeps_the_resident_stacks_in_l2():
     stacks = sms * 32 * J.local_bytes(deep)
     fit = int(J.L2_FRACTION * l2) // stacks
     assert allowed * stacks > l2 and 3 <= fit < allowed
-    shared = J.l2_resident_shared_memory(deep, 32)
+    assert J.l2_resident_shared_memory(deep, 32, allowed * sms) == 0
+    shared = J.l2_resident_shared_memory(deep, 32, allowed * sms + 1)
     assert shared > 0
     assert J.resident_blocks(deep, 32, shared) == fit
 

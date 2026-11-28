@@ -420,7 +420,10 @@ def local_bytes(function: int) -> int:
 
 
 def l2_resident_shared_memory(
-    function: int, block_size: int, fraction: float = L2_FRACTION
+    function: int,
+    block_size: int,
+    blocks: int | None = None,
+    fraction: float = L2_FRACTION,
 ) -> int:
     """The dynamic shared memory per block that keeps ``function``'s stacks in L2.
 
@@ -431,13 +434,15 @@ def l2_resident_shared_memory(
     whose stacks fill at most ``fraction`` of it: it sets the smallest shared
     memory carveout and returns the shared memory per block that leaves room
     for exactly that many, at most seven in the 8 KB carveout. It returns 0,
-    and leaves ``function`` as it was, when the stacks fit or fewer than
-    three blocks would.
+    and leaves ``function`` as it was, when the stacks fit, when fewer than
+    three blocks would, or when a grid of ``blocks`` fits on the GPU at once:
+    its lanes then run in one wave, and a cap would only queue them.
 
     DISCO-EB's lanes with massive neutrinos keep 7.2 KB each. Three blocks of
-    32 instead of eight solve 128 cosmologies' CMB spectra 6 to 15 percent
-    faster on 56 SMs and 48 MB of L2. Four or more overflow L2, and two hide
-    too little latency.
+    32 instead of eight solve 32 to 128 cosmologies' CMB spectra 6 to 17
+    percent faster on 56 SMs and 48 MB of L2. Four or more overflow L2, and
+    two hide too little latency. Their P(k) of 128 cosmologies, 404 blocks in
+    one wave, runs 1 to 2 percent slower capped.
     """
     libcuda = ctypes.CDLL("libcuda.so.1")
     device = _driver_int(libcuda.cuCtxGetDevice)
@@ -445,11 +450,13 @@ def l2_resident_shared_memory(
     def attribute(name: int) -> int:
         return _driver_int(libcuda.cuDeviceGetAttribute, name, device)
 
-    stacks = attribute(_CU_DEVICE_MULTIPROCESSOR_COUNT) * block_size
-    stacks *= local_bytes(function)
+    sms = attribute(_CU_DEVICE_MULTIPROCESSOR_COUNT)
+    stacks = sms * block_size * local_bytes(function)
     l2 = attribute(_CU_DEVICE_L2_CACHE_SIZE)
     allowed = resident_blocks(function, block_size)
     if stacks == 0 or allowed * stacks <= l2:
+        return 0
+    if blocks is not None and blocks <= allowed * sms:
         return 0
     fit = int(fraction * l2) // stacks
     reserved = attribute(_CU_DEVICE_RESERVED_SHARED_MEMORY_PER_BLOCK)
@@ -489,12 +496,14 @@ def make_launch(
             dimensions.
     """
     function = compile_kernel(kernel, argtypes)
-    block = _as_3d(block)
+    grid, block = _as_3d(grid), _as_3d(block)
     if not shared_mem:
-        shared_mem = l2_resident_shared_memory(function, block[0] * block[1] * block[2])
+        shared_mem = l2_resident_shared_memory(
+            function, block[0] * block[1] * block[2], grid[0] * grid[1] * grid[2]
+        )
     return CudaLaunch(
         function=function,
-        grid=_as_3d(grid),
+        grid=grid,
         block=block,
         shared_mem=int(shared_mem),
     )

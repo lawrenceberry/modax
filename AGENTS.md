@@ -819,11 +819,13 @@ stiff sensitivity system; this is what to know before touching the code.
   blocks the registers allow would hold more stack than L2, the launch caps
   the blocks per SM, through a dynamic shared memory request in the 8 KB
   carveout, at the most whose stacks fill at most `L2_FRACTION` (0.9) of
-  L2, and at no fewer than three. DISCO-EB's spectra with massive neutrinos
-  (7.2 KB per lane, 8 blocks of 32 allowed, 3 fit) run 6-15 percent faster
-  at 128 cosmologies, bitwise alike. Two blocks hide too little latency,
-  four or more overflow L2, and a cap on stacks that already fit loses
-  (W0WACDM's 3 KB lanes at 7 blocks instead of 8: 3 percent slower).
+  L2, and at no fewer than three. A grid the GPU holds at once keeps its
+  occupancy. DISCO-EB's spectra with massive neutrinos (7.2 KB per lane, 8
+  blocks of 32 allowed, 3 fit) run 6-17 percent faster at 32 to 128
+  cosmologies, bitwise alike. Two blocks hide too little latency, four or
+  more overflow L2, a cap on stacks that already fit loses (W0WACDM's 3 KB
+  lanes at 7 blocks instead of 8: 3 percent slower), and so does a cap on a
+  grid of one wave (their P(k) of 128 cosmologies: 1-2 percent).
 
 ### Reference and benchmarks
 
