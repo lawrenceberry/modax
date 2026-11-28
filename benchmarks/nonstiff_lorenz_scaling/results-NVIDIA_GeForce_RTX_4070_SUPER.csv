@@ -1,14 +1,14 @@
 solver_key,solver,ensemble_size,solve_time_ms
-modax tsit5,modax tsit5,3,3.5119459498673677
-modax tsit5,modax tsit5,10,3.297416027635336
-modax tsit5,modax tsit5,30,3.2111669424921274
-modax tsit5,modax tsit5,100,3.2895260956138372
-modax tsit5,modax tsit5,300,3.206895897164941
-modax tsit5,modax tsit5,1000,3.245546016842127
-modax tsit5,modax tsit5,3000,4.1400049813091755
-modax tsit5,modax tsit5,10000,10.355368023738265
-modax tsit5,modax tsit5,30000,33.94112293608487
-modax tsit5,modax tsit5,100000,86.29011316224933
+modax tsit5,modax tsit5,3,2.661045997228939
+modax tsit5,modax tsit5,10,2.6382650030427612
+modax tsit5,modax tsit5,30,2.678805001778528
+modax tsit5,modax tsit5,100,2.6418760025990196
+modax tsit5,modax tsit5,300,2.666295004019048
+modax tsit5,modax tsit5,1000,2.639764999912586
+modax tsit5,modax tsit5,3000,3.499683996778913
+modax tsit5,modax tsit5,10000,9.150593003141694
+modax tsit5,modax tsit5,30000,29.88592500332743
+modax tsit5,modax tsit5,100000,77.6619469979778
 diffrax tsit5,diffrax tsit5,3,119.35135500971228
 diffrax tsit5,diffrax tsit5,10,89.09669099375606
 diffrax tsit5,diffrax tsit5,30,83.18182802759111

@@ -30,7 +30,7 @@ consumer-grade device with a similar number of CUDA cores to, and the same
 architecture as, an L4-class datacentre GPU. DiffEqGPU.jl runs with
 `cpu_offload = 0`, so that every trajectory is solved on the GPU. Each point is
 measured in a child process of its own, and a point that does not compile and
-solve within 180 s is recorded as a timeout and left off the plot. Reported
+solve within 600 s is recorded as a timeout and left off the plot. Reported
 times exclude compilation: each is the mean over repeated solves after one
 warm-up call. The discussion follows Section 3 of the
 [paper](https://arxiv.org/abs/2609.35661).
@@ -41,14 +41,10 @@ warm-up call. The discussion follows Section 3 of the
 
 modax Tsit5 is the fastest solver at every dimension and scales roughly
 linearly with $D$, since the right-hand side is $O(D)$ arithmetic per stage and
-no matrix is factorised. At low dimension and small ensembles the state and
-stage vectors live in shared memory; past $D = 16$ they move to the slower but
-more abundant thread-local memory, which is the kink between 16 and 32. The
-switch is set below the point that actually exhausts shared memory, to keep
-warp occupancy high: an SM holds several resident warps, and while one waits on
-DRAM the scheduler can run another. The dip in Diffrax's timings at
-$D = 16$ looks like a backend shape-specialisation effect rather than a change
-in numerical work, since its step counts match the neighbouring dimensions.
+no matrix is factorised. At the
+smallest dimensions the state and stage vectors fit in registers but eventually they spill to
+slower but more abundant thread-local memory, cached in L1. Solves start slowing down when the L1 cache too 
+starts to fill up.
 
 ```bash
 uv run python benchmarks/nonstiff_vdp_dimensionality/main.py
@@ -66,10 +62,9 @@ Jacobian costs extra steps. Exploiting sparsity is therefore what lets the
 solver scale. The lattice's pattern is banded, so the number of colours, and
 with it the number of forward-mode sweeps per Jacobian, is constant in $D$ and
 the Jacobian's cost grows only linearly. The sparsity-aware FP32 modax solver keeps a
-50–110× lead over Diffrax Kvaerno5 across the whole range, while the dense
-solvers lose theirs as $D$ grows and time out at $D = 128$. DiffEqGPU.jl's
-`EnsembleGPUKernel` appears to exceed register or cache limits, and does not
-compile and solve within the 180 s cap above $D = 16$.
+65–120× lead over Diffrax Kvaerno5 across the whole range, while the dense
+solvers lose theirs as $D$ grows. DiffEqGPU.jl's
+`EnsembleGPUKernel` did not compile and solve within 180 s above $D = 16$.
 
 ```bash
 uv run python benchmarks/stiff_vdp_dimensionality/main.py
@@ -92,8 +87,7 @@ fills in, since each extra neighbour adds colour sweeps and fill-in to the
 sparse LU, but at 25 per cent density it is still over 15× faster than the
 dense solvers. This is not limited to banded systems: any pattern in which a
 substantial fraction of the Jacobian is known to be zero benefits. DiffEqGPU.jl's
-`EnsembleGPUKernel` does not compile and solve within the 180 s cap at
-$D = 64$.
+`EnsembleGPUKernel` did not compile and solve within 180s at $D = 64$.
 
 ```bash
 uv run python benchmarks/stiff_vdp_sparsity/main.py
@@ -112,7 +106,7 @@ system. Diffrax is differentiated by `jax.value_and_grad`, in reverse mode
 through its default recursive checkpointing adjoint. DiffEqGPU.jl
 differentiates neither ensemble backend, so it integrates hand-derived forward
 sensitivity equations instead. The sparsity-aware modax solver returns value
-and gradient at two to four times the cost of the plain solve -- one extra
+and gradient at 1.2 to 3.6 times the cost of the plain solve -- one extra
 forward-mode sweep and one pair of triangular solves per stage for the
 sensitivity column -- and is roughly two orders of magnitude faster than both
 Diffrax and `EnsembleGPUArray` at every dimension.

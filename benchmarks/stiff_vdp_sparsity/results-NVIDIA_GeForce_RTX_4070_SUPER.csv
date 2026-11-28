@@ -1,20 +1,20 @@
 solver_key,solver,coupling_range,jacobian_density,solve_time_ms
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),1,0.0390625,5.605692975223064
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),2,0.0546875,6.300691980868578
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),3,0.0703125,7.306218962185085
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),4,0.0859375,7.233278942294419
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),6,0.1171875,8.415585034526885
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),8,0.1484375,9.380953037180007
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),12,0.2109375,18.33227905444801
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),16,0.265625,23.670702008530498
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),1,0.0390625,382.9803040716797
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),2,0.0546875,384.56178503111005
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),3,0.0703125,384.7268670797348
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),4,0.0859375,382.5524599524215
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),6,0.1171875,380.71872701402754
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),8,0.1484375,383.4583340212703
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),12,0.2109375,380.5668100249022
-modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),16,0.265625,381.49049400817603
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),1,0.0390625,3.8347029985743575
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),2,0.0546875,5.204847999266349
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),3,0.0703125,5.337358998076525
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),4,0.0859375,5.056695001258049
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),6,0.1171875,6.421453996154014
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),8,0.1484375,6.5681880005286075
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),12,0.2109375,21.005948998208623
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),16,0.265625,25.876218001940288
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),1,0.0390625,369.81653600378195
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),2,0.0546875,367.93055899761384
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),3,0.0703125,368.4228309939499
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),4,0.0859375,369.1738310008077
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),6,0.1171875,365.9749639991787
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),8,0.1484375,369.30104400380515
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),12,0.2109375,368.5921549986233
+modax rodas5P fp32 (dense),modax rodas5P fp32 (dense),16,0.265625,370.47685599827673
 diffrax kvaerno5,diffrax kvaerno5,1,0.0390625,491.79655802436173
 diffrax kvaerno5,diffrax kvaerno5,2,0.0546875,562.4831080203876
 diffrax kvaerno5,diffrax kvaerno5,3,0.0703125,632.2254369733855

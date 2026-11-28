@@ -23,7 +23,7 @@ consumer-grade device with a similar number of CUDA cores to, and the same
 architecture as, an L4-class datacentre GPU. DiffEqGPU.jl runs with
 `cpu_offload = 0`, so that every trajectory is solved on the GPU. Each point is
 measured in a child process of its own, and a point that does not compile and
-solve within 180 s is recorded as a timeout and left off the plot. Reported
+solve within 600 s is recorded as a timeout and left off the plot. Reported
 times exclude compilation: each is the mean over repeated solves after one
 warm-up call. The discussion follows Section 3 of the
 [paper](https://arxiv.org/abs/2609.35661).
@@ -34,8 +34,8 @@ warm-up call. The discussion follows Section 3 of the
 
 Wall-clock solve time against ensemble size $N$, from 3 to $10^5$ identical
 trajectories, for modax, Diffrax, torchdiffeq (Dopri8, one adaptive step shared
-by the whole ensemble) and both DiffEqGPU.jl backends. At $N = 1000$ modax is 30× faster than Diffrax, consistent with
-eliminating essentially all kernel launch overhead, and 2.5× faster than
+by the whole ensemble) and both DiffEqGPU.jl backends. At $N = 1000$ modax is 40× faster than Diffrax, consistent with
+eliminating essentially all kernel launch overhead, and 3× faster than
 DiffEqGPU.jl's `EnsembleGPUKernel`, scaling slightly more favourably as $N$
 grows. We speculate that this is because the kernel has a lower register and
 cache footprint, which allows higher warp occupancy: more trajectories execute concurrently and

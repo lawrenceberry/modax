@@ -27,7 +27,7 @@ consumer-grade device with a similar number of CUDA cores to, and the same
 architecture as, an L4-class datacentre GPU. DiffEqGPU.jl runs with
 `cpu_offload = 0`, so that every trajectory is solved on the GPU. Each point is
 measured in a child process of its own, and a point that does not compile and
-solve within 180 s is recorded as a timeout and left off the plot. Reported
+solve within 600 s is recorded as a timeout and left off the plot. Reported
 times exclude compilation: each is the mean over repeated solves after one
 warm-up call. The discussion follows Section 3 of the
 [paper](https://arxiv.org/abs/2609.35661).
@@ -39,7 +39,7 @@ warm-up call. The discussion follows Section 3 of the
 Wall-clock solve time against ensemble size, from 1 to $10^5$ identical
 trajectories. Diffrax has no Rodas5P, so its fifth-order Kvaerno5 implicit
 Runge-Kutta method stands in. At $N = 1000$ modax Rodas5P is 6× faster than
-DiffEqGPU.jl's `EnsembleGPUKernel` and 700× faster than Diffrax. As a fully
+DiffEqGPU.jl's `EnsembleGPUKernel` and 770× faster than Diffrax. As a fully
 implicit Runge-Kutta method, Kvaerno5 needs an iterative quasi-Newton solve at
 every stage, and the variable iteration counts cause severe thread divergence;
 a Rosenbrock method's fixed-cost linear solves avoid it, which is why they suit

@@ -1,36 +1,36 @@
 solver_key,solver,dim,solve_time_ms
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),2,0.2830890007317066
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),4,0.31152006704360247
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),6,0.3635489847511053
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),8,0.41240802966058254
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),10,0.5038789240643382
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),12,0.623878906480968
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),16,0.7496479665860534
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),32,1.5986149664968252
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),64,5.941073992289603
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),96,9.452674072235823
-modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),128,14.824419980868697
-modax rodas5P fp32,modax rodas5P fp32,2,0.2744190860539675
-modax rodas5P fp32,modax rodas5P fp32,4,0.35974907223135233
-modax rodas5P fp32,modax rodas5P fp32,6,0.5423189140856266
-modax rodas5P fp32,modax rodas5P fp32,8,0.8859779918566346
-modax rodas5P fp32,modax rodas5P fp32,10,1.29415700212121
-modax rodas5P fp32,modax rodas5P fp32,12,1.9023660570383072
-modax rodas5P fp32,modax rodas5P fp32,16,4.704948980361223
-modax rodas5P fp32,modax rodas5P fp32,32,43.43629698269069
-modax rodas5P fp32,modax rodas5P fp32,64,380.0640550907701
-modax rodas5P fp32,modax rodas5P fp32,96,1231.888233916834
-modax rodas5P fp32,modax rodas5P fp32,128,
-modax rodas5P fp64,modax rodas5P fp64,2,0.2796190092340112
-modax rodas5P fp64,modax rodas5P fp64,4,0.42986904736608267
-modax rodas5P fp64,modax rodas5P fp64,6,0.7466280367225409
-modax rodas5P fp64,modax rodas5P fp64,8,1.0912070283666253
-modax rodas5P fp64,modax rodas5P fp64,10,1.7116450471803546
-modax rodas5P fp64,modax rodas5P fp64,12,2.4401939008384943
-modax rodas5P fp64,modax rodas5P fp64,16,4.266018979251385
-modax rodas5P fp64,modax rodas5P fp64,32,52.98087408300489
-modax rodas5P fp64,modax rodas5P fp64,64,334.0240129036829
-modax rodas5P fp64,modax rodas5P fp64,96,1440.252530039288
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),2,0.26923900441033766
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),4,0.3317990049254149
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),6,0.36944900057278574
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),8,0.42713999573607
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),10,0.5021990000386722
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),12,0.5744890004280023
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),16,0.7332979948841967
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),32,1.5164270007517189
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),64,4.232431994751096
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),96,7.43725700158393
+modax rodas5P fp32 (sparse),modax rodas5P fp32 (sparse),128,10.490600994671695
+modax rodas5P fp32,modax rodas5P fp32,2,0.25239000387955457
+modax rodas5P fp32,modax rodas5P fp32,4,0.33106899354606867
+modax rodas5P fp32,modax rodas5P fp32,6,0.5527589964913204
+modax rodas5P fp32,modax rodas5P fp32,8,0.8691580005688593
+modax rodas5P fp32,modax rodas5P fp32,10,1.2568669990287162
+modax rodas5P fp32,modax rodas5P fp32,12,2.1035660029156134
+modax rodas5P fp32,modax rodas5P fp32,16,4.621182000846602
+modax rodas5P fp32,modax rodas5P fp32,32,43.403790004958864
+modax rodas5P fp32,modax rodas5P fp32,64,368.9326189996791
+modax rodas5P fp32,modax rodas5P fp32,96,1227.8089480023482
+modax rodas5P fp32,modax rodas5P fp32,128,3333.931057000882
+modax rodas5P fp64,modax rodas5P fp64,2,0.28275899967411533
+modax rodas5P fp64,modax rodas5P fp64,4,0.4578689986374229
+modax rodas5P fp64,modax rodas5P fp64,6,0.6905680056661367
+modax rodas5P fp64,modax rodas5P fp64,8,1.4025069976923987
+modax rodas5P fp64,modax rodas5P fp64,10,1.5983080011210404
+modax rodas5P fp64,modax rodas5P fp64,12,2.0636059998651035
+modax rodas5P fp64,modax rodas5P fp64,16,4.42297200061148
+modax rodas5P fp64,modax rodas5P fp64,32,52.80128500453429
+modax rodas5P fp64,modax rodas5P fp64,64,322.37891200202284
+modax rodas5P fp64,modax rodas5P fp64,96,1387.7920699960669
 modax rodas5P fp64,modax rodas5P fp64,128,
 diffrax kvaerno5,diffrax kvaerno5,2,19.392583053559065
 diffrax kvaerno5,diffrax kvaerno5,4,21.717087016440928
