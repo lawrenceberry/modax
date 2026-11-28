@@ -5,6 +5,107 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.6.0 (2026-11-28)
+
+### Bug Fixes
+
+- Free every kernel cache in clear_caches
+  ([`c0c13fe`](https://github.com/lawrenceberry/modax/commit/c0c13fe151fff765b8e3f8206b266b2571d20ae5))
+
+### Chores
+
+- **examples**: Save example plots as PDF
+  ([`dc8ce78`](https://github.com/lawrenceberry/modax/commit/dc8ce786514f6a119b517479829fe33858df8734))
+
+### Continuous Integration
+
+- Release from the upstream repository only
+  ([`052b1a6`](https://github.com/lawrenceberry/modax/commit/052b1a664aed380ca372fd59aecd598fe26dbeb6))
+
+### Documentation
+
+- Describe save_states
+  ([`6ce0294`](https://github.com/lawrenceberry/modax/commit/6ce02947165515c2eb39a8d8bed39c30949f4359))
+
+- Describe the benchmarks more generally
+  ([`d435c4c`](https://github.com/lawrenceberry/modax/commit/d435c4c7fafe8669e0f4f70f2914eaa98363e531))
+
+- Describe the one generated kernel
+  ([`d3f9c32`](https://github.com/lawrenceberry/modax/commit/d3f9c32e0034270931a3f921f44d6a406f4de231))
+
+### Features
+
+- Add a precision setting, double by default
+  ([`c1236bb`](https://github.com/lawrenceberry/modax/commit/c1236bb7b2513ad772fbdd5d78a4eb88de66a665))
+
+- Add node times and end-only saves to Block
+  ([`20f531d`](https://github.com/lawrenceberry/modax/commit/20f531ded517a9562daf1b4e3c68b96798934888))
+
+- Compose systems as blocks in one kernel
+  ([`9f5fdde`](https://github.com/lawrenceberry/modax/commit/9f5fdde032e394847f8998356a52ceb5a544a9a9))
+
+- Support reverse mode by transposed jacfwd
+  ([`7b642fa`](https://github.com/lawrenceberry/modax/commit/7b642fa78389d08c262707f795861226ba7e884b))
+
+- **benchmarks**: Add --exclude to drop cases
+  ([`9b619eb`](https://github.com/lawrenceberry/modax/commit/9b619ebebb43316827813455ff98a2fecc3c547f))
+
+### Performance Improvements
+
+- Copy a tuple's elements with literal indices
+  ([`1e32ed1`](https://github.com/lawrenceberry/modax/commit/1e32ed1b532333db29acde973da19dd5af28c101))
+
+- Evaluate only the states a save hook reads
+  ([`b1615ed`](https://github.com/lawrenceberry/modax/commit/b1615ed734d1ae21c6705d571db3cc9e299687a7))
+
+- Fewer lanes per warp for a small ensemble
+  ([`092c530`](https://github.com/lawrenceberry/modax/commit/092c530820805ad9867dbb186f67ecd379c42aa7))
+
+- Flush single-precision denormals at link time
+  ([`1f15cd5`](https://github.com/lawrenceberry/modax/commit/1f15cd5471e3e931b15160b0d1fc99f315e0938d))
+
+- Fuse each Rosenbrock stage on request
+  ([`15c80cb`](https://github.com/lawrenceberry/modax/commit/15c80cb8a99052093338a6e6ef093454a9ed2226))
+
+- Generate the stage advances with literals
+  ([`6b49beb`](https://github.com/lawrenceberry/modax/commit/6b49beba1d1b84176a3d50ca25f34da888e2f518))
+
+- Keep the resident lanes' stacks in L2
+  ([`ca53c42`](https://github.com/lawrenceberry/modax/commit/ca53c420d78edf5d8d373dcbc036cc86ea723d32))
+
+- Leave a grid of one wave uncapped
+  ([`a62fa74`](https://github.com/lawrenceberry/modax/commit/a62fa7442d7787ddbe0debbd7d9b652c5c9f0f91))
+
+- Link single precision with approximate division
+  ([`444b095`](https://github.com/lawrenceberry/modax/commit/444b095f24727a1e9d5dee91bf6b820672b6ed0f))
+
+- Loop over the Rodas5P stages on request
+  ([`9c0b1d3`](https://github.com/lawrenceberry/modax/commit/9c0b1d3c304a38505ed4c3264bde81ac0ca44c7a))
+
+- Solve each Rosenbrock stage in its own row
+  ([`a4a0ced`](https://github.com/lawrenceberry/modax/commit/a4a0ced6647f48b0466718815ac96a61425eb391))
+
+- Stop zeroing the save hook's output row
+  ([`620acd5`](https://github.com/lawrenceberry/modax/commit/620acd54087e0309eab9ed7fd338aa02c6dccf43))
+
+### Refactoring
+
+- Drop dead kernel builder options
+  ([`cba205e`](https://github.com/lawrenceberry/modax/commit/cba205e336bb24a3a7b71ce64a1c8433d761e5bf))
+
+- Drop hand-written kernel leftovers
+  ([`19b1109`](https://github.com/lawrenceberry/modax/commit/19b110952bcecfe5c400abe8d25448e0ee17075e))
+
+- Drop two compile patch env switches
+  ([`6b56ed9`](https://github.com/lawrenceberry/modax/commit/6b56ed90204062e5dbeaaca98059ac56ad350756))
+
+- Share direction folds, drop dead fields
+  ([`e6db44d`](https://github.com/lawrenceberry/modax/commit/e6db44dc84ce20d035847bf02026d1ee00407484))
+
+- Unroll with consteval, not generated code
+  ([`c0735ea`](https://github.com/lawrenceberry/modax/commit/c0735ea52115612693f25aa62302a989cbbe520e))
+
+
 ## v0.5.0 (2026-11-18)
 
 ### Chores
