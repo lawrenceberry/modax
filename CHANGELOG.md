@@ -5,6 +5,19 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.7.0 (2026-11-28)
+
+### Chores
+
+- **benchmarks**: Rerun modax with a 600 s cap
+  ([`8de05a2`](https://github.com/lawrenceberry/modax/commit/8de05a21f52c0ad4157daf40e140351ec9af1ab9))
+
+### Features
+
+- By_forward_mode over independent rows
+  ([`8375c66`](https://github.com/lawrenceberry/modax/commit/8375c66dfa2bc0a1ec4f9a2c90a79250b3c9c44f))
+
+
 ## v0.6.0 (2026-11-28)
 
 ### Bug Fixes
