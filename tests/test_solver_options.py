@@ -50,6 +50,49 @@ def test_trajectories_per_block():
         )
 
 
+def _stack_kernel(words: int):
+    """A kernel whose lanes keep ``words`` floats in local memory, read in a scattered order."""
+    from numba_cuda_mlir import types
+
+    @cuda.jit
+    def deep(out, n):
+        stack = cuda.local.array(words, types.float32)
+        i = cuda.grid(1)
+        for j in range(words):
+            stack[j] = i + j
+        total = 0.0
+        for j in range(n):
+            total += stack[(7 * j + i) % words]
+        out[i] = total
+
+    return deep
+
+
+@requires_cuda
+def test_a_launch_keeps_the_resident_stacks_in_l2():
+    """Lanes whose stacks would overflow L2 run in fewer blocks per SM, and the blocks that remain fit."""
+    from numba_cuda_mlir import types
+
+    import modax._jax_numba_custom_call as J
+
+    device = cuda.get_current_device()
+    sms, l2 = device.MULTIPROCESSOR_COUNT, device.L2_CACHE_SIZE
+    argtypes = (types.float32[::1], types.int32)
+    # stacks for four and a half blocks of 32 lanes per SM in L2_FRACTION of L2
+    words = int(J.L2_FRACTION * l2 / (4.5 * sms * 32)) // 4
+    deep = J.compile_kernel(_stack_kernel(words), argtypes)
+    allowed = J.resident_blocks(deep, 32)
+    stacks = sms * 32 * J.local_bytes(deep)
+    fit = int(J.L2_FRACTION * l2) // stacks
+    assert allowed * stacks > l2 and 3 <= fit < allowed
+    shared = J.l2_resident_shared_memory(deep, 32)
+    assert shared > 0
+    assert J.resident_blocks(deep, 32, shared) == fit
+
+    shallow = J.compile_kernel(_stack_kernel(64), argtypes)
+    assert J.l2_resident_shared_memory(shallow, 32) == 0
+
+
 @requires_cuda
 def test_the_time_derivative_term_reaches_the_stages():
     t_span = np.linspace(0.0, 1.0, 11, dtype=np.float64)

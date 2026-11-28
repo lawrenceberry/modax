@@ -377,6 +377,98 @@ def compile_kernel(kernel: MLIRDispatcher, argtypes: Sequence[Type]) -> int:
     return int(function.value)
 
 
+_CU_FUNC_LOCAL_SIZE_BYTES = 3
+_CU_FUNC_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+_CU_DEVICE_MULTIPROCESSOR_COUNT = 16
+_CU_DEVICE_L2_CACHE_SIZE = 38
+_CU_DEVICE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81
+_CU_DEVICE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111
+_CARVEOUT_BYTES = 8192  # the smallest shared memory carveout above zero
+_SHARED_UNIT = 128  # the granularity of a block's shared memory
+
+L2_FRACTION = 0.9
+"""The share of L2 that :func:`l2_resident_shared_memory` lets the resident lanes' stacks fill."""
+
+
+def _driver_int(call, *args) -> int:
+    value = ctypes.c_int()
+    err = call(ctypes.byref(value), *args)
+    if err != 0:
+        raise RuntimeError(f"CUDA driver error {err} in an occupancy query")
+    return value.value
+
+
+def resident_blocks(function: int, block_size: int, shared_mem: int = 0) -> int:
+    """The blocks of ``function`` an SM holds at once, with ``shared_mem`` bytes each."""
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    return _driver_int(
+        libcuda.cuOccupancyMaxActiveBlocksPerMultiprocessor,
+        ctypes.c_void_p(function),
+        block_size,
+        ctypes.c_size_t(shared_mem),
+    )
+
+
+def local_bytes(function: int) -> int:
+    """The local memory one thread of ``function`` keeps, its stack and spills, in bytes."""
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    return _driver_int(
+        libcuda.cuFuncGetAttribute,
+        _CU_FUNC_LOCAL_SIZE_BYTES,
+        ctypes.c_void_p(function),
+    )
+
+
+def l2_resident_shared_memory(
+    function: int, block_size: int, fraction: float = L2_FRACTION
+) -> int:
+    """The dynamic shared memory per block that keeps ``function``'s stacks in L2.
+
+    A lane of an implicit solve keeps kilobytes in local memory, more than L1
+    holds, so the stacks of the resident lanes stream through L2. When they
+    exceed L2, dirty lines go out to DRAM and come back. If the blocks the
+    registers allow would overflow L2, this caps the blocks per SM at the most
+    whose stacks fill at most ``fraction`` of it: it sets the smallest shared
+    memory carveout and returns the shared memory per block that leaves room
+    for exactly that many, at most seven in the 8 KB carveout. It returns 0,
+    and leaves ``function`` as it was, when the stacks fit or fewer than
+    three blocks would.
+
+    DISCO-EB's lanes with massive neutrinos keep 7.2 KB each. Three blocks of
+    32 instead of eight solve 128 cosmologies' CMB spectra 6 to 15 percent
+    faster on 56 SMs and 48 MB of L2. Four or more overflow L2, and two hide
+    too little latency.
+    """
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    device = _driver_int(libcuda.cuCtxGetDevice)
+
+    def attribute(name: int) -> int:
+        return _driver_int(libcuda.cuDeviceGetAttribute, name, device)
+
+    stacks = attribute(_CU_DEVICE_MULTIPROCESSOR_COUNT) * block_size
+    stacks *= local_bytes(function)
+    l2 = attribute(_CU_DEVICE_L2_CACHE_SIZE)
+    allowed = resident_blocks(function, block_size)
+    if stacks == 0 or allowed * stacks <= l2:
+        return 0
+    fit = int(fraction * l2) // stacks
+    reserved = attribute(_CU_DEVICE_RESERVED_SHARED_MEMORY_PER_BLOCK)
+    per_block = (
+        (_CARVEOUT_BYTES // max(fit, 1) - reserved) // _SHARED_UNIT * _SHARED_UNIT
+    )
+    if not 3 <= fit < allowed or per_block <= 0:
+        return 0
+    shared = attribute(_CU_DEVICE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)
+    carveout = _CU_FUNC_PREFERRED_SHARED_MEMORY_CARVEOUT
+    libcuda.cuFuncSetAttribute(
+        ctypes.c_void_p(function), carveout, -(-100 * _CARVEOUT_BYTES // shared)
+    )
+    if resident_blocks(function, block_size, per_block) != fit:
+        libcuda.cuFuncSetAttribute(ctypes.c_void_p(function), carveout, -1)
+        return 0
+    return per_block
+
+
 def make_launch(
     kernel: MLIRDispatcher,
     argtypes: Sequence[Type],
@@ -389,16 +481,21 @@ def make_launch(
 
     ``grid`` and ``block`` take an int or up to three dimensions, padded to
     three with ones. ``shared_mem`` is the dynamic shared memory per block, in
-    bytes.
+    bytes. Without it, :func:`l2_resident_shared_memory` picks the amount that
+    keeps the resident lanes' stacks in L2.
 
     Raises:
         ValueError: If ``grid`` or ``block`` is empty or has more than three
             dimensions.
     """
+    function = compile_kernel(kernel, argtypes)
+    block = _as_3d(block)
+    if not shared_mem:
+        shared_mem = l2_resident_shared_memory(function, block[0] * block[1] * block[2])
     return CudaLaunch(
-        function=compile_kernel(kernel, argtypes),
+        function=function,
         grid=_as_3d(grid),
-        block=_as_3d(block),
+        block=block,
         shared_mem=int(shared_mem),
     )
 

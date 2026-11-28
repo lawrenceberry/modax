@@ -813,6 +813,17 @@ stiff sensitivity system; this is what to know before touching the code.
   small ensemble's speed turns on: in 128-thread blocks a 1000-trajectory
   Lorenz solve sat on one SM at 6.9 ms, in 32-thread blocks it took 3.2 ms
   (RTX 4070 SUPER), the local arrays promoted to registers at these sizes.
+- Resident stacks in L2 (`l2_resident_shared_memory`, applied by
+  `make_launch`). A large implicit system's lanes keep kilobytes of stack
+  each, more than L1 holds, so every step streams them through L2. When the
+  blocks the registers allow would hold more stack than L2, the launch caps
+  the blocks per SM, through a dynamic shared memory request in the 8 KB
+  carveout, at the most whose stacks fill at most `L2_FRACTION` (0.9) of
+  L2, and at no fewer than three. DISCO-EB's spectra with massive neutrinos
+  (7.2 KB per lane, 8 blocks of 32 allowed, 3 fit) run 6-15 percent faster
+  at 128 cosmologies, bitwise alike. Two blocks hide too little latency,
+  four or more overflow L2, and a cap on stacks that already fit loses
+  (W0WACDM's 3 KB lanes at 7 blocks instead of 8: 3 percent slower).
 
 ### Reference and benchmarks
 
