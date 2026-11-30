@@ -192,12 +192,33 @@ def build_error_weights(
     ``None`` gives all ones. A 1-D array of length ``n_vars`` applies to every
     trajectory, and a 2-D ``(n, n_vars)`` array passes through as it is. The
     kernel reads it per component as the weight in each error contribution.
+
+    A launch that ``jax.vmap`` made of ``B`` ensembles of ``N`` trajectories
+    has ``n = B N`` of them, ensemble ``b``'s trajectory ``i`` at row
+    ``b N + i``, and the weights of one ensemble: their ``N`` rows repeat in
+    that order. The kernel reads a row per trajectory and checks no bound, so
+    any other row count is refused here.
+
+    Raises:
+        ValueError: The weights are not ``n_vars`` wide, or their rows do not
+            divide the launch's trajectories.
     """
     if error_weights is None:
         return np.ones((n, n_vars), dtype=_precision.REAL_NP)
     weights = np.asarray(error_weights, dtype=_precision.REAL_NP)
+    if weights.ndim not in (1, 2) or weights.shape[-1] != n_vars:
+        raise ValueError(
+            f"error_weights must be ({n_vars},) or (N, {n_vars}), got shape {weights.shape}"
+        )
     if weights.ndim == 1:
         weights = np.broadcast_to(weights, (n, n_vars))
+    elif weights.shape[0] != n:
+        rows = weights.shape[0]
+        if rows == 0 or n % rows:
+            raise ValueError(
+                f"error_weights has {rows} rows, the launch {n} trajectories"
+            )
+        weights = np.tile(weights, (n // rows, 1))
     return np.ascontiguousarray(weights, dtype=_precision.REAL_NP)
 
 
