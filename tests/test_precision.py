@@ -7,8 +7,7 @@ import textwrap
 import pytest
 
 import modax
-
-cuda = pytest.importorskip("numba_cuda_mlir.cuda")
+from modax._target import cuda  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 
@@ -68,6 +67,7 @@ SINGLE = textwrap.dedent(
 )
 
 
+@pytest.mark.skipif(modax.target != "cuda", reason="the CPU target is double only")
 def test_single_precision_in_a_process_of_its_own():
     done = subprocess.run(
         [sys.executable, "-c", SINGLE], capture_output=True, text=True, timeout=900

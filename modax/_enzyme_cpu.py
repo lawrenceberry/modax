@@ -131,7 +131,7 @@ def _tools_under(root: Path, origin: str) -> tuple[Tools | None, list[str]]:
         missing.append(
             f"the Enzyme plugin LLVMEnzyme-15 (not in {root}, {root}/enzyme or {root}/lib)"
         )
-    if missing:
+    if missing or plugin is None:
         return None, missing
     return (
         Tools(found["opt"], found["llvm-link"], found["llvm-extract"], plugin, origin),

@@ -9,11 +9,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from modax._target import cuda
 
 from modax import Rodas5P, Tsit5, solve
 from modax._params import as_param_row, param_leaves, param_width
 from modax._sensitivity import make_sensitivity_solver
+from modax._target import cuda
 from tests.test_sensitivity import (
     T_SPAN,
     Y0,

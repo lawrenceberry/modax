@@ -13,10 +13,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from modax._target import cuda
 
 from modax import Rodas5P, Tsit5, solve
 from modax._sensitivity import SensitivitySpec, own_params
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 

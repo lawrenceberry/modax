@@ -11,9 +11,6 @@ import jax
 import numpy as np
 import numpy.typing as npt
 from jax.typing import ArrayLike
-from numba_cuda_mlir import cuda, types
-from numba_cuda_mlir.descriptor import MLIRDispatcher
-from numba_cuda_mlir.numba_cuda.types import Type
 
 from modax import _precision
 from modax._compile_once import install as _compile_callees_once
@@ -24,11 +21,14 @@ from modax._jax_numba_custom_call import (
     ABI_SCALAR_F64,
     ABI_SCALAR_I32,
 )
+from modax._target import TARGET, Type, cuda, types
+from modax._target import DeviceFunction as MLIRDispatcher
 
-# numba-cuda-mlir compiles every device callee twice without it (modax._compile_once)
-_compile_callees_once()
-# and its inliner rebuilds and copies a callee at every call site
-_install_inliner()
+if TARGET == "cuda":
+    # numba-cuda-mlir compiles every device callee twice without it (modax._compile_once)
+    _compile_callees_once()
+    # and its inliner rebuilds and copies a callee at every call site
+    _install_inliner()
 
 OdeFn: TypeAlias = (
     Callable[[Sequence[float], float, Sequence[float]], tuple[float, ...]]

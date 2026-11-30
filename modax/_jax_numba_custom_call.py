@@ -21,10 +21,10 @@ from typing import Callable, Sequence, cast
 import jax
 import numpy as np
 from jax.typing import ArrayLike
-from modax._target import DeviceFunction as MLIRDispatcher
-from modax._target import Type
 
 from modax import _precision
+from modax._target import DeviceFunction as MLIRDispatcher
+from modax._target import Type
 
 _CAPSULE_NAME = b"xla._CUSTOM_CALL_TARGET"
 _TARGET_NAME = "modax_numba_cuda_abi_launch"

@@ -11,7 +11,9 @@ after it: the setting is one for the process, made before the first solve.
 from __future__ import annotations
 
 import numpy as np
-from numba_cuda_mlir.numba_cuda import types as _types
+
+from modax._target import TARGET
+from modax._target import types as _types
 
 # Read by kernel code at compile time, like ``np.float64`` itself: the NumPy scalar type and the
 # numba type of a real.
@@ -32,9 +34,12 @@ def set_precision(precision: str) -> None:
     too, a float32 division is within 2 ulp instead of exact, and denormals
     flush to zero.
 
+    The CPU target (:mod:`modax._target`) computes in double precision only.
+
     Raises:
         ValueError: ``precision`` is neither name.
         RuntimeError: A kernel was already built in the other precision.
+        NotImplementedError: Single precision on the CPU target.
     """
     global _single
     if precision not in ("double", "single"):
@@ -42,6 +47,11 @@ def set_precision(precision: str) -> None:
     want = precision == "single"
     if want == _single:
         return
+    if want and TARGET == "cpu":
+        raise NotImplementedError(
+            "the CPU target computes in double precision only: plain numba types "
+            "a real constant as float64, and its Enzyme sweeps take float64 arrays"
+        )
     if _built:
         raise RuntimeError(
             "the precision cannot change after a kernel has been built in this process"

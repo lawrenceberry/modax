@@ -54,7 +54,8 @@ from typing import Callable
 import numpy as np
 
 from modax._numba_common import as_cuda_device
-from modax._target import N_DRIVER_COLUMNS, DeviceFunction, cuda, types
+from modax._target import DRIVER_COLUMNS as N_DRIVER_COLUMNS
+from modax._target import DeviceFunction, cuda, types
 
 _EPS = float(np.finfo(np.float64).eps)
 FIRST_ORDER_STEP = _EPS ** (1.0 / 3.0)

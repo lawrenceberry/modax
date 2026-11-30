@@ -23,11 +23,9 @@ import hashlib
 import linecache
 from typing import Mapping, Sequence
 
-from numba_cuda_mlir import cuda
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
-
 from modax import _precision
+from modax._target import DeviceFunction as MLIRDispatcher
+from modax._target import consteval, cuda
 
 
 @functools.cache

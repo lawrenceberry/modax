@@ -9,7 +9,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from modax._target import cuda
 
 from modax import Rodas5P, solve
 from modax._sparsity import (
@@ -18,6 +17,7 @@ from modax._sparsity import (
     dense_jacobian,
     normalize_sparsity,
 )
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 

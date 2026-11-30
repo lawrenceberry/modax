@@ -2,8 +2,9 @@
 
 The kernels are written against numba-CUDA: ``cuda.jit(device=True)``
 functions over thread-local ``cuda.local.array`` buffers, one trajectory per
-thread. Nothing in them is collective -- no shared memory a step depends on,
-no barrier -- so the same source is also a correct CPU program once those
+thread. A lane's solve (``run`` in :mod:`modax._generated`) is collective in
+two places only: the warp's votes, and the counts a block of a graph raises
+for its readers. So the same source is also a correct CPU program once those
 names mean something there. This module decides the target once, at import,
 and exports the names every other module uses:
 
@@ -15,20 +16,23 @@ and exports the names every other module uses:
     installed CUDA stack with no usable GPU is still the CUDA target, and
     needs ``MODAX_TARGET=cpu`` to run here.
 
-``cuda``, ``types``, ``DeviceFunction``
-    On CUDA, ``numba_cuda_mlir.cuda``, ``numba_cuda_mlir.types`` and its
-    ``MLIRDispatcher`` themselves: the CUDA path differs from one that
-    imported them directly by this indirection and nothing else. On the CPU
-    they are stand-ins with plain-numba meanings:
+``cuda``, ``types``, ``consteval``, ``DeviceFunction``
+    On CUDA, ``numba_cuda_mlir.cuda``, ``numba_cuda_mlir.types``, its
+    ``consteval`` and its ``MLIRDispatcher`` themselves: the CUDA path differs
+    from one that imported them directly by this indirection and nothing
+    else. On the CPU they are stand-ins with plain-numba meanings:
 
     ==============================  ======================================
-    ``cuda.jit(device=True)``       ``numba.njit(error_model="numpy")``
+    ``cuda.jit(device=True)``       ``numba.njit(error_model="numpy")`` of
+                                    the function with its ``consteval``
+                                    rewritten (:mod:`modax._consteval`)
     ``cuda.local.array(n, dtype)``  a zeroed array on the stack (Enzyme),
                                     ``np.zeros(n, dtype)`` (differences)
     ``cuda.const.array_like(a)``    ``a`` (numba freezes a closed-over array)
     ``cuda.shared.array(s, dtype)`` as ``cuda.local.array``
     ``cuda.blockIdx.x`` etc.        ``0``
     ``cuda.grid(1)``                ``0``
+    ``cuda.activemask()``           ``1``
     ``cuda.ballot_sync(m, p)``      ``1 if p else 0``
     ``cuda.any_sync(m, p)``         ``p``
     ``types``                       ``numba.types``
@@ -39,28 +43,31 @@ and exports the names every other module uses:
     How the CPU target differentiates a user's function: ``"enzyme"`` or
     ``"differences"`` (on CUDA always ``"enzyme"``). ``MODAX_CPU_DERIVATIVES``
     chooses: ``auto`` (the default) is Enzyme where it can run
-    ([`modax._enzyme_cpu`][]: numba 0.61, ``numba-enzyme-cuda`` and the LLVM
+    (:mod:`modax._enzyme_cpu`: numba 0.61, ``numba-enzyme-cuda`` and the LLVM
     15 tools with the Enzyme plugin) and finite differences, with one
     warning saying why, where it cannot; ``enzyme`` insists and fails at
     import without it; ``differences`` never tries. CUDA does not read it.
 
-A kernel finds its trajectory from its thread's index (``cuda.blockIdx``,
-``cuda.threadIdx``, ``cuda.grid``) and, in the hierarchy kernel, votes with the
-other lanes of its warp (``cuda.ballot_sync``, ``cuda.any_sync``). On the CPU a
-kernel is called once per trajectory on that trajectory's own rows of every
-array, so the index is always zero and a warp is one lane: the index names are
-zero, a ballot is the lane's own predicate, and the kernels' source is the
-same text on both targets. :func:`ensemble_driver` makes those calls from a
-parallel loop.
+A lane's solve takes its trajectory's index and votes with the other lanes of
+its warp (``cuda.ballot_sync``, ``cuda.any_sync``). On the CPU a warp is one
+lane: a ballot is the lane's own predicate, and the lane's source is the
+same text on both targets. What differs is the entry point, which on CUDA
+finds the index from the thread's and on the CPU is a parallel loop over the
+trajectories (:func:`lane_loop`, :func:`jit_driver`). A graph of blocks runs
+one block after another there, every block after those it reads, so a reader
+finds its upstreams' nodes complete and nothing waits.
 
 With Enzyme the CPU target's derivatives are those of CUDA: the kernels take
-the CUDA branch's Jacobian writer (``_make_literal_seed_jacobian`` in
-``modax/_rodas5P.py``, one direction a sweep) and its forward sweeps, built by
-[`modax._enzyme_cpu`][] instead of ``numba_enzyme.jvp``. With finite
+the same Jacobian writer (``_make_literal_seed_jacobian`` in
+``modax/_rodas5P.py``, one direction a sweep) and forward sweeps, built by
+:mod:`modax._enzyme_cpu` instead of ``numba_enzyme.jvp``. With finite
 differences the Jacobian is ``make_difference_jacobian`` in
-``modax/_rodas5P.py`` and the sweeps are [`modax._differences`][]: accurate to
-rounding over a step, not to rounding, and unable to see past a switch in the
-function the way a derivative does; both modules say what that costs.
+``modax/_rodas5P.py`` and the sweeps are :mod:`modax._differences`: accurate
+to rounding over a step, not to rounding, and unable to see past a switch in
+the function the way a derivative does. Both modules say what that costs.
+
+The CPU target computes in double precision only
+(:func:`modax.set_precision`).
 """
 
 from __future__ import annotations
@@ -69,6 +76,7 @@ import importlib.util
 import math
 import os
 import sys
+import threading
 import types as _pytypes
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -162,13 +170,27 @@ def _choose_derivatives(target: str) -> Literal["enzyme", "differences"]:
 CPU_DERIVATIVES: Literal["enzyme", "differences"] = _choose_derivatives(TARGET)
 """How a user's function is differentiated; ``"enzyme"`` on CUDA."""
 
+DRIVER_COLUMNS = 3
+"""The entries a finite difference reads at the end of the parameter row it is handed.
 
-def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
-    """The CPU meanings of ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``."""
+``atol / rtol``, the first step and ``rtol``: the scale of a state or a time
+near zero, and how fine a step is worth taking (:mod:`modax._differences`).
+"""
+
+N_DRIVER_COLUMNS = (
+    DRIVER_COLUMNS if TARGET == "cpu" and CPU_DERIVATIVES == "differences" else 0
+)
+"""How many entries a lane appends to its local parameter row: :data:`DRIVER_COLUMNS` with finite differences, none with Enzyme."""
+
+
+def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """The CPU meanings of ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``."""
     from numba import njit
     from numba import types as numba_types
     from numba.core.registry import CPUDispatcher
     from numba.core.typing.templates import Signature as NumbaSignature
+
+    from modax._consteval import consteval, rewrite, uses_consteval
 
     # CUDA arithmetic is IEEE: a division by zero is an infinity the step
     # controller rejects, not an exception. numba's default error model would
@@ -195,17 +217,10 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
             return array
 
     else:
-        # Zeroed, not empty. With three blocks the hierarchy kernel hands a
-        # reader the second-derivative coefficients of an upstream
-        # sensitivity before anything has written them (found by starting
-        # every local array as NaN, MODAX_POISON=1). A differenced sweep
-        # sizes its step by the stale entry, and three blocks' sensitivities
-        # came out NaN on x86-64 until the entry was a number that does no
-        # harm. The read is in the kernel on either target: unmodified
-        # v0.4.0 on a Tesla P100 gives NaN for the same three-block
-        # sensitivities (cpu_harness/reference/cuda-check), though whether
-        # that is this read or that card's unsupported stack was not
-        # established.
+        # Zeroed, not empty: a differenced sweep sizes its step by the entries
+        # of the rows it is handed, and one that nothing has written yet must
+        # be a number that does no harm (found on the v0.4 hierarchy kernel
+        # by starting every local array as NaN, MODAX_POISON=1).
         @device
         def local_array(shape, dtype):
             return np.zeros(shape, dtype)
@@ -219,6 +234,10 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
         return 0
 
     @device
+    def activemask():
+        return 1
+
+    @device
     def ballot_sync(mask, predicate):
         return 1 if predicate else 0
 
@@ -227,53 +246,87 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
         return predicate
 
     def jit(*args: Any, **options: Any) -> Any:
-        """``cuda.jit``: ``njit``, whatever CUDA options (``device``, ``max_registers``) it was given."""
+        """``cuda.jit``: ``njit`` of the function with its ``consteval`` rewritten.
+
+        The CUDA options (``device``, ``inline``, ``max_registers``,
+        ``experimental_ast_transforms``) mean nothing here. The rewrite
+        happens now, not at the first call, so a function that unrolls with
+        ``consteval`` sees its closure as it is when it is decorated.
+        """
+
+        def decorate(function: Any) -> Any:
+            if isinstance(function, CPUDispatcher):
+                return function
+            if uses_consteval(function):
+                function = rewrite(function)
+            return device(function)
+
         if len(args) == 1 and callable(args[0]) and not options:
-            return device(args[0])
-        return device
+            return decorate(args[0])
+        return decorate
 
     name = f"{__name__}.cuda"
-    namespace = _pytypes.ModuleType(name)
-    local = _pytypes.ModuleType(f"{name}.local")
-    const = _pytypes.ModuleType(f"{name}.const")
-    local.array = local_array  # type: ignore[attr-defined]
-    const.array_like = array_like  # type: ignore[attr-defined]
-    namespace.local = local  # type: ignore[attr-defined]
-    namespace.const = const  # type: ignore[attr-defined]
+    namespace: Any = _pytypes.ModuleType(name)
+    local: Any = _pytypes.ModuleType(f"{name}.local")
+    const: Any = _pytypes.ModuleType(f"{name}.const")
+    local.array = local_array
+    const.array_like = array_like
+    namespace.local = local
+    namespace.const = const
     # modules, so that numba resolves ``cuda.blockIdx.x`` to the constant
     for index_name in ("blockIdx", "threadIdx", "blockDim", "shared"):
-        index = _pytypes.ModuleType(f"{name}.{index_name}")
-        index.x = 0  # type: ignore[attr-defined]
+        index: Any = _pytypes.ModuleType(f"{name}.{index_name}")
+        index.x = 0
         setattr(namespace, index_name, index)
         sys.modules[index.__name__] = index
-    namespace.shared.array = local_array  # type: ignore[attr-defined]
-    namespace.grid = grid  # type: ignore[attr-defined]
-    namespace.ballot_sync = ballot_sync  # type: ignore[attr-defined]
-    namespace.any_sync = any_sync  # type: ignore[attr-defined]
-    namespace.jit = jit  # type: ignore[attr-defined]
+    namespace.shared.array = local_array
+    namespace.grid = grid
+    namespace.activemask = activemask
+    namespace.ballot_sync = ballot_sync
+    namespace.any_sync = any_sync
+    namespace.jit = jit
     # "a solve can run here", which is what callers ask it for
-    namespace.is_available = lambda: True  # type: ignore[attr-defined]
-    namespace.to_device = np.ascontiguousarray  # type: ignore[attr-defined]
+    namespace.is_available = lambda: True
+    namespace.to_device = np.ascontiguousarray
     # numba resolves a module's attributes at compile time only for modules it
     # can find again by name.
     sys.modules[name] = namespace
     sys.modules[local.__name__] = local
     sys.modules[const.__name__] = const
-    return namespace, numba_types, CPUDispatcher, numba_types.Type, NumbaSignature
+    return (
+        namespace,
+        numba_types,
+        CPUDispatcher,
+        numba_types.Type,
+        NumbaSignature,
+        consteval,
+    )
 
 
 if TYPE_CHECKING or TARGET == "cuda":
     from numba_cuda_mlir import cuda, types
+    from numba_cuda_mlir.cuda.experimental import consteval
     from numba_cuda_mlir.descriptor import MLIRDispatcher as DeviceFunction
     from numba_cuda_mlir.numba_cuda.types import Type
     from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 else:
-    cuda, types, DeviceFunction, Type, Signature = _cpu_namespace()
+    cuda, types, DeviceFunction, Type, Signature, consteval = _cpu_namespace()
 
 
 def available() -> bool:
     """Whether a solve can run here: a CUDA device is present, or the target is the CPU."""
-    return bool(cuda.is_available())
+    return bool(cuda.is_available())  # ty: ignore[unresolved-attribute]
+
+
+def device_return_type(function: Any, argument_types: tuple[Any, ...]) -> Any:
+    """The type a device function returns for arguments of ``argument_types``."""
+    if TARGET == "cuda":
+        return function.compile_device(argument_types).signature.return_type
+    function.compile(tuple(argument_types))
+    return function.overloads[tuple(argument_types)].signature.return_type
+
+
+# --- the CPU launch ---------------------------------------------------------------------
 
 
 def _claim_next() -> Any:
@@ -294,48 +347,22 @@ def _claim_next() -> Any:
     return claim
 
 
-N_DRIVER_COLUMNS = 3
-"""Columns :func:`ensemble_driver` appends to a trajectory's parameter row."""
+def serial() -> bool:
+    """Whether the CPU launch runs its trajectories in one thread (``MODAX_SERIAL``)."""
+    return bool(os.environ.get(_SERIAL_ENV_VAR))
 
 
-def device_return_type(function: Any, argument_types: tuple[Any, ...]) -> Any:
-    """The type a device function returns for arguments of ``argument_types``."""
-    if TARGET == "cuda":
-        return function.compile_device(argument_types).signature.return_type
-    function.compile(tuple(argument_types))
-    return function.overloads[tuple(argument_types)].signature.return_type
-
-
-def ensemble_driver(kernel: Any) -> Callable[..., None]:
-    """The CPU launch of a kernel: one call per trajectory, in parallel.
-
-    ``kernel`` takes the fourteen arguments of
-    :py:obj:`SOLVER_ARGTYPES <modax._numba_common.SOLVER_ARGTYPES>`. Each call
-    gets one trajectory's rows of every array (a save grid of its own, one row
-    of ``y0``, of the weights and of each output), so the kernel finds its
-    trajectory at index zero, which is what the index names mean here.
-
-    The parameter row is a copy with :data:`N_DRIVER_COLUMNS` more columns
-    than the kernel was built for. A right-hand side reads only its own
-    columns; the finite differences (``make_difference_jacobian`` in
-    ``modax/_rodas5P.py``, :mod:`modax._differences`) read the ones after
-    them, which they have no other way to be told without the kernels' source
-    differing between the targets. Enzyme reads none of them; they are
-    appended whichever engine runs:
-
-    * ``atol / rtol``, the size at which the two tolerances meet, as the
-      typical size of a state that is zero or far below it;
-    * the first step (the one given, or the kernel's own default of ``1e-6`` of
-      the window), as the scale of time where time itself is near zero;
-    * ``rtol``, which bounds how fine a difference step is worth taking.
+def lane_loop(count: str, call: str, tag: str = "") -> list[str]:
+    """Source lines of one block's CPU launch: ``call`` for every lane ``i`` below ``count``.
 
     Trajectories take very different numbers of steps, and numba's default
     threading layer hands each thread a fixed share of a loop, so a loop over
     the trajectories leaves most threads idle while one finishes the expensive
     share. The loop is therefore over the threads, each of which claims the
-    next unclaimed trajectory from a shared counter until none is left. The
-    caller runs it with ``numba.parallel_chunksize(1)`` (:func:`run_ensemble`
-    does), so that each thread gets one iteration.
+    next unclaimed trajectory from a shared counter until none is left.
+    :func:`run_ensemble` runs it with ``numba.parallel_chunksize(1)``, so that
+    each thread gets one iteration. ``tag`` tells the loops of one function
+    apart.
 
     An exception raised inside the parallel loop is lost, and with it whatever
     the thread had left to do. Device code raises none of its own, but numba's
@@ -344,74 +371,48 @@ def ensemble_driver(kernel: Any) -> Callable[..., None]:
     it one, for debugging. Without bounds checking such an index reads or
     writes whatever is there, as it does on the device.
     """
-    from numba import get_num_threads, njit, prange
+    if serial():
+        return [f"    for i in range({count}):", f"        {call}"]
+    return [
+        f"    n{tag} = {count}",
+        f"    counter{tag} = np.zeros(1, np.int64)",
+        f"    for thread{tag} in prange(min(n{tag}, get_num_threads())):",
+        "        while True:",
+        f"            i = claim(counter{tag})",
+        f"            if i >= n{tag}:",
+        "                break",
+        f"            {call}",
+    ]
 
-    serial = bool(os.environ.get(_SERIAL_ENV_VAR))
-    extra = N_DRIVER_COLUMNS
 
-    @njit(error_model="numpy")
-    def one(
-        i, row, y0, times, params, dt0, rtol, atol, max_steps, time_rows,
-        weights, hist, accepted, rejected, loops, hook,
-    ):  # fmt: skip
-        n_save = times.shape[0] // time_rows
-        start = (i if time_rows > 1 else 0) * n_save
-        own_times = times[start : start + n_save]
-        n_params = params.shape[1]
-        for j in range(n_params):
-            row[0, j] = params[i, j]
-        row[0, n_params] = atol / rtol if rtol > 0.0 else 1.0
-        window = own_times[n_save - 1] - own_times[0]
-        row[0, n_params + 1] = dt0 if dt0 > 0.0 else window * 1e-6
-        row[0, n_params + 2] = rtol
-        kernel(
-            y0[i : i + 1], own_times, row, dt0, rtol, atol, max_steps, 1,
-            weights[i : i + 1], hist[i : i + 1], accepted[i : i + 1],
-            rejected[i : i + 1], loops[i : i + 1], hook[i : i + 1],
-        )  # fmt: skip
+def driver_names() -> dict[str, Any]:
+    """The names :func:`lane_loop`'s lines use."""
+    from numba import get_num_threads, prange
 
-    claim = _claim_next()
+    return {
+        "np": np,
+        "prange": prange,
+        "get_num_threads": get_num_threads,
+        "claim": _claim_next(),
+    }
 
-    if serial:
 
-        @njit(error_model="numpy")
-        def driver(
-            y0, times, params, dt0, rtol, atol, max_steps, time_rows,
-            weights, hist, accepted, rejected, loops, hook,
-        ):  # fmt: skip
-            row = np.empty((1, params.shape[1] + extra))
-            for i in range(y0.shape[0]):
-                one(
-                    i, row, y0, times, params, dt0, rtol, atol, max_steps,
-                    time_rows, weights, hist, accepted, rejected, loops, hook,
-                )  # fmt: skip
+def jit_driver(driver: Callable[..., None]) -> Callable[..., None]:
+    """Compile a CPU entry point made of :func:`lane_loop` lines."""
+    from numba import njit
 
-        return driver
+    return njit(parallel=not serial(), error_model="numpy")(driver)
 
-    @njit(parallel=True, error_model="numpy")
-    def driver(  # noqa: F811
-        y0, times, params, dt0, rtol, atol, max_steps, time_rows,
-        weights, hist, accepted, rejected, loops, hook,
-    ):  # fmt: skip
-        n = y0.shape[0]
-        counter = np.zeros(1, np.int64)
-        for thread in prange(min(n, get_num_threads())):
-            row = np.empty((1, params.shape[1] + extra))
-            while True:
-                i = claim(counter)
-                if i >= n:
-                    break
-                one(
-                    i, row, y0, times, params, dt0, rtol, atol, max_steps,
-                    time_rows, weights, hist, accepted, rejected, loops, hook,
-                )  # fmt: skip
 
-    return driver
+# One launch at a time: numba's workqueue threading layer aborts the process
+# when two parallel regions start at once, and JAX may call back from two of
+# its own threads.
+_LAUNCH_LOCK = threading.Lock()
 
 
 def run_ensemble(driver: Callable[..., None], *args: Any) -> None:
-    """Call a CPU :func:`ensemble_driver`, one iteration of its loop to a thread."""
+    """Call a CPU entry point, one iteration of its loops to a thread."""
     import numba
 
-    with numba.parallel_chunksize(1):
+    with _LAUNCH_LOCK, numba.parallel_chunksize(1):
         driver(*args)

@@ -38,7 +38,6 @@ import numpy as np
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
-from numba_cuda_mlir import types
 
 from modax import _precision
 from modax._jax_common import fold_directions, unfold_tangents
@@ -53,6 +52,7 @@ from modax._sensitivity import (
     quantity_count,
 )
 from modax._sparsity import normalize_sparsity
+from modax._target import TARGET, types
 
 if TYPE_CHECKING:
     from modax._sparsity import Sparsity
@@ -432,7 +432,7 @@ def _concurrent(graph: _Graph, specs, arrays) -> list[Raw]:
 def _graph_launch(systems, n_params, options, ns):
     """Compile, load and size the launch of a graph of blocks."""
     from modax._generated import make_graph_kernel
-    from modax._jax_numba_custom_call import make_launch
+    from modax._jax_numba_custom_call import CpuLaunch, make_launch
     from modax._numba_common import solver_argtypes
 
     # the kernel reads its block size, so every size shares one build
@@ -445,6 +445,8 @@ def _graph_launch(systems, n_params, options, ns):
             for o in options
         ),
     )
+    if TARGET == "cpu":
+        return CpuLaunch(kernel)
     real, i32 = _precision.REAL_T, types.int32
     argtypes: list[Any] = [real, real, real, i32, i32[::1]]
     for system in systems:
@@ -768,8 +770,11 @@ def _lanes(n_trajectories: int) -> int:
     full warp leaves SMs idle anyway, and its lanes run faster in more warps
     of fewer lanes each: an ensemble of a hundred trajectories of a large
     stiff system solves 16 percent faster in warps of 8. Each lane's
-    arithmetic is its own, so the results do not change.
+    arithmetic is its own, so the results do not change. The CPU target has
+    no blocks, and the count means nothing there.
     """
+    if TARGET == "cpu":
+        return DEFAULT_TRAJECTORIES_PER_BLOCK
     from numba_cuda_mlir import cuda
 
     sms = cuda.get_current_device().MULTIPROCESSOR_COUNT  # ty: ignore[unresolved-attribute]

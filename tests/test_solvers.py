@@ -3,17 +3,17 @@ import jax.numpy as jnp
 import pytest
 
 from modax import Rodas5P, Tsit5, solve
-from tests.benchmark_helpers import (
-    assert_case_output,
-    benchmark_solve,
-    parametrize_system_cases,
-)
 
 # Every test here launches a kernel, so every one of them needs a device. The
 # guard is not belt and braces: without it `numba_cuda_mlir` raises
 # `CudaSupportError` at driver init and the whole file *fails* on a machine
 # with no GPU rather than skipping, which is what the rest of the suite does.
 from modax._target import cuda  # noqa: E402
+from tests.benchmark_helpers import (
+    assert_case_output,
+    benchmark_solve,
+    parametrize_system_cases,
+)
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 

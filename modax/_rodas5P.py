@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import numpy.typing as npt
-from numba_cuda_mlir import cuda
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _precision
+from modax._target import TARGET, consteval, cuda
+from modax._target import DeviceFunction as MLIRDispatcher
+
+if TYPE_CHECKING:
+    from modax._sparsity import CompressedJacobian, Pattern
 
 # fmt: off
 # Rodas5P W-transformed coefficients (Steinebach 2023, BIT 63:27).
@@ -242,8 +245,8 @@ def dense_lu_solver(n_vars: int) -> tuple[MLIRDispatcher, MLIRDispatcher]:
 # computation for LLVM to CSE rather than one per sweep. On a 50-state stiff
 # system that was the difference between 580 ms and 509 ms at N128, on top of
 # the literal seeds. numba-enzyme accepts up to 8 sets per call (its _MAX_DIRECTIONS), so
-# 12 colours take two calls.
-SEED_BATCH = 8
+# 12 colours take two calls. The CPU target's sweeps take one direction a call.
+SEED_BATCH = 8 if TARGET == "cuda" else 1
 
 
 def _make_literal_seed_jacobian(
@@ -328,5 +331,138 @@ def _make_literal_seed_jacobian(
                             dT[row] = block[k, row]
                     for row, slot in consteval(stores):
                         lu[slot] = lu_dtype(-block[k, row])
+
+    return write_negated_jacobian
+
+
+_SQRT_EPS = math.sqrt(float(np.finfo(np.float64).eps))
+JACOBIAN_STEP_PER_RTOL = 0.1
+"""The Jacobian's relative difference step as a fraction of ``rtol``, where that exceeds ``sqrt(eps)``."""
+
+
+def make_difference_jacobian(
+    *,
+    ode_write: MLIRDispatcher,
+    structure: CompressedJacobian,
+    pattern: Pattern | None,
+    clear_matrix: MLIRDispatcher,
+    lu_dtype: type,
+    slot_of: Callable[[int, int], int] | None = None,
+) -> MLIRDispatcher:
+    """The Jacobian writer of the CPU target without Enzyme: forward differences of ``ode_write``.
+
+    The contract of :func:`_make_literal_seed_jacobian`'s writer (``-df/dy``
+    into the layout's slots of ``lu``, ``df/dt`` into ``dT``).
+    ``ode_write(y, t, p, out)`` stores the rates. The colouring is used the
+    same way: the columns of a group share no row, so one right-hand side
+    evaluated with the whole group perturbed yields every entry of the group,
+    ``n_colours + 2`` evaluations a step with the one at the base point.
+
+    Column ``c`` is stepped by ``sqrt(eps) max(|y_c|, typical)``: the
+    forward-difference step for a component of size ``|y_c|``, with
+    ``typical`` the size of a component that is zero or far below it. Without
+    a floor of that kind a small component is stepped by so little that the
+    difference drowns in the rounding of ``f``, whose other terms need not be
+    small: an entry for a state of size 1e-6 beside a forcing term of order
+    one is wrong in the third digit. Each entry is divided by the step its
+    own column took, which is why this is written against the pattern and
+    not as a directional derivative along the group's indicator. Time is
+    stepped by ``sqrt(eps) max(|t|, scale)``.
+
+    The relative step is ``sqrt(eps)`` only for a tight solve: it is
+    ``max(sqrt(eps), 0.1 rtol)``. ``sqrt(eps)`` is the best step for a function
+    computed to double precision and far too small for one that is not. A
+    Jacobian need not be finer than the solve it serves, and a looser solve
+    is where a cheaper right-hand side is likely.
+
+    ``typical``, the time ``scale`` and ``rtol`` are not arguments, so that
+    the kernel calls this writer as it calls Enzyme's. They are the last
+    three entries of the lane's parameter row, where the lane puts
+    ``atol / rtol``, the first step and ``rtol``
+    (:py:obj:`driver_column <modax._differences.driver_column>`).
+
+    Forward differences at ``sqrt(eps)`` leave each entry with rounding noise
+    of about ``1e-8`` of its size, which changes with the last digit of the
+    input. With the float64 linear solve that is what limits how reproducible
+    a solve is: a parameter moved by one unit in its last place moves a
+    Robertson solution by ``1e-10`` (``1e-15`` with the exact Jacobian in this
+    writer's place).
+
+    The step can land where the function has no value. RECFAST freezes helium
+    below ``x_He = 1e-8``, where its rate equation would overflow at late
+    times. A state resting just under that guard was stepped over it, the
+    probe returned NaN, and with a NaN in the matrix every step was rejected
+    until ``max_steps`` ran out. A group whose difference comes out
+    non-finite is therefore differenced again with the step reversed, which
+    stays on the state's own side of such a guard. For the same reason the
+    step stays as small as rounding allows.
+
+    With no pattern every column is its own colour and every row an entry.
+    ``slot_of(row, col)`` places an entry where the layout is not the
+    structure's own.
+    """
+    from modax._differences import driver_column
+
+    n_vars, n_colours = structure.n_vars, structure.n_colours
+    if slot_of is None:
+        slot_of = structure.slot
+    rows_of = (
+        tuple(tuple(range(n_vars)) for _ in range(n_vars))
+        if pattern is None
+        else tuple(
+            tuple(r for r, cols in enumerate(pattern) if c in cols)
+            for c in range(n_vars)
+        )
+    )
+    groups: list[list[int]] = [[] for _ in range(n_colours)]
+    for c, g in enumerate(structure.colour):
+        groups[g].append(c)
+    entries = [[(r, c) for c in group for r in rows_of[c]] for group in groups]
+    col_start = np.cumsum([0, *(len(g) for g in groups)]).astype(np.int32)
+    col_index = np.array([c for g in groups for c in g], dtype=np.int32)
+    ent_start = np.cumsum([0, *(len(e) for e in entries)]).astype(np.int32)
+    ent_row = np.array([r for e in entries for r, _ in e], dtype=np.int32)
+    ent_col = np.array([c for e in entries for _, c in e], dtype=np.int32)
+    ent_slot = np.array([slot_of(r, c) for e in entries for r, c in e], dtype=np.int32)
+    real = _precision.REAL_T
+
+    @cuda.jit(device=True)
+    def write_negated_jacobian(y_local, t, p_row, lu, dT):
+        base = cuda.local.array(n_vars, real)
+        moved = cuda.local.array(n_vars, real)
+        y_moved = cuda.local.array(n_vars, real)
+        clear_matrix(lu)
+        ode_write(y_local, t, p_row, base)
+        typical = driver_column(p_row, 0)
+        relative = max(_SQRT_EPS, JACOBIAN_STEP_PER_RTOL * driver_column(p_row, 2))
+        for j in range(n_vars):
+            y_moved[j] = y_local[j]
+        for g in range(n_colours):
+            sign = 1.0
+            for attempt in range(2):
+                for a in range(col_start[g], col_start[g + 1]):
+                    c = col_index[a]
+                    y_moved[c] = y_local[c] + sign * relative * max(
+                        abs(y_local[c]), typical
+                    )
+                ode_write(y_moved, t, p_row, moved)
+                finite = True
+                for a in range(ent_start[g], ent_start[g + 1]):
+                    c = ent_col[a]
+                    r = ent_row[a]
+                    # the step taken, after rounding into y_moved
+                    entry = -(moved[r] - base[r]) / (y_moved[c] - y_local[c])
+                    finite = finite and math.isfinite(entry)
+                    lu[ent_slot[a]] = lu_dtype(entry)
+                for a in range(col_start[g], col_start[g + 1]):
+                    c = col_index[a]
+                    y_moved[c] = y_local[c]
+                if finite:
+                    break
+                sign = -1.0
+        t_moved = t + relative * max(abs(t), driver_column(p_row, 1))
+        ode_write(y_local, t_moved, p_row, moved)
+        for j in range(n_vars):
+            dT[j] = (moved[j] - base[j]) / (t_moved - t)
 
     return write_negated_jacobian

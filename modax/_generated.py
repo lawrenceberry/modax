@@ -33,18 +33,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
-from numba_cuda_mlir import cuda, types
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
 
-from modax import (
-    _cuda_extras,  # noqa: F401  (cuda.threadfence)
-    _precision,
-)
+from modax import _precision
 from modax import _rodas5P as R
 from modax import _tsit5 as T
 from modax._codegen import exec_source, tuple_store
-from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
     Auto,
@@ -61,6 +54,23 @@ from modax._sensitivity import (
 )
 from modax._sparse_direct import sparse_direct_solver_for
 from modax._sparsity import Pattern, dense_jacobian
+from modax._target import (
+    N_DRIVER_COLUMNS,
+    TARGET,
+    consteval,
+    cuda,
+    driver_names,
+    jit_driver,
+    lane_loop,
+    types,
+)
+from modax._target import DeviceFunction as MLIRDispatcher
+
+if TARGET == "cuda":
+    from modax import _cuda_extras  # noqa: F401  (cuda.threadfence)
+
+DIFFERENCES = N_DRIVER_COLUMNS > 0
+"""Whether derivatives are finite differences (the CPU target without Enzyme)."""
 
 # --- the user's description -----------------------------------------------------------
 
@@ -261,11 +271,22 @@ def _wrap(plan: _Plan, fn, width: int) -> MLIRDispatcher:
         return callback(y, t, p, q)
 
     # numba-cuda-mlir cannot return a one-tuple from a called device function
-    return cuda.jit(
+    device = cuda.jit(
         device=True,
         inline="never" if width > 1 else "always",
         experimental_ast_transforms=True,
     )(wrapped)
+    if DIFFERENCES:
+        # A quantity's four Hermite coefficients are sized together: its value
+        # passes through zero while its other coefficients do not.
+        from modax._differences import set_parameter_groups
+
+        groups = list(range(plan.p_local))
+        for first in slots:
+            for c in range(first, first + 4):
+                groups[c] = first
+        set_parameter_groups(device, plan.p_local, tuple(groups))
+    return device
 
 
 def _wrap_rhs(plan: _Plan) -> MLIRDispatcher:
@@ -983,17 +1004,31 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         def clear(lu):
             pass
 
-    jac = R._make_literal_seed_jacobian(
-        n_vars=n,
-        n_params=P_LOCAL,
-        n_colours=structure.n_colours,
-        store_table=store,
-        seed_table=structure.seed_table(P_LOCAL),
-        tangent_of=tangent,
-        clear_matrix=clear,
-        lu_dtype=lu_dtype,
-        inline="never",
-    )
+    if DIFFERENCES:
+
+        @cuda.jit(device=True)
+        def write_rates(z, t, p_local, out):
+            put_rates(rhs(z, t, p_local), out, 0)
+
+        jac = R.make_difference_jacobian(
+            ode_write=write_rates,
+            structure=structure,
+            pattern=plan.pattern,
+            clear_matrix=clear,
+            lu_dtype=lu_dtype,
+        )
+    else:
+        jac = R._make_literal_seed_jacobian(
+            n_vars=n,
+            n_params=P_LOCAL,
+            n_colours=structure.n_colours,
+            store_table=store,
+            seed_table=structure.seed_table(P_LOCAL),
+            tangent_of=tangent,
+            clear_matrix=clear,
+            lu_dtype=lu_dtype,
+            inline="never",
+        )
 
     AUTO = meth.kind == "auto"
     if AUTO:
@@ -1510,6 +1545,8 @@ def _make_run(
     n, size, P, N_PARAMS = plan.n, plan.size, plan.p_local, plan.n_params
     MQ, NS1, HCOLS = max(1, plan.mq), max(1, plan.ns), max(1, 4 * plan.m)
     real = _precision.REAL_NP
+    # with finite differences the row ends with their scales, past everything P counts
+    P_ROW, DRIVER = P + N_DRIVER_COLUMNS, DIFFERENCES
     WRITES, WAITS = writes, waits
     READS = plan.m > 0  # the system reads inputs from a table
     UPS = max(1, len(plan.system.upstreams))  # the upstreams it reads
@@ -1610,16 +1647,23 @@ def _make_run(
         times = times_all[t_row : t_row + n_save]
         tf = times[n_save - 1]
         dt_init = dt0 if dt0 > 0.0 else (tf - times[0]) * 1e-6
-        p_local = cuda.local.array(P, real)
+        p_local = cuda.local.array(P_ROW, real)
         pbuf = cuda.local.array(P, real)
         zero = cuda.local.array(ZERO, real)
         y_save = cuda.local.array(Y_SAVE, real)
         for c in range(ZERO):
             zero[c] = 0.0
-        for c in range(P):
+        for c in range(P_ROW):
             p_local[c] = 0.0
         for c in range(N_PARAMS):
             p_local[c] = params[i, c]
+        if DRIVER:
+            # the scales the finite differences read at the row's end (modax._differences)
+            p_local[P] = 1.0
+            if rtol > 0.0:
+                p_local[P] = atol / rtol
+            p_local[P + 1] = dt_init
+            p_local[P + 2] = rtol
         hseed = cuda.local.array((NS1, HCOLS), real)
         for kk in range(NS1):
             for c in range(HCOLS):
@@ -2112,11 +2156,18 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
     table = "table, rows" if reads else ""
     published = "nodes, node_count" if publishes else ""
     params = ", ".join(x for x in (_INPUTS, table, _OUTPUTS, published) if x)
+    call = (
+        f"run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
+        f"{published or 'hist, accepted_out'}, accepted_out, times_all)"
+    )
+    if TARGET == "cpu":
+        # the same arguments, and a parallel loop over the lanes in place of the threads
+        lines = [f"def kernel({params}):", *lane_loop("y0.shape[0]", call)]
+        return exec_source("kernel", lines, {"run": run, **driver_names()})
     lines = [
         f"def kernel({params}):",
         f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
-        f"    run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
-        f"{published or 'hist, accepted_out'}, accepted_out, times_all)",
+        f"    {call}",
     ]
     kernel = exec_source("kernel", lines, {"run": run, "cuda": cuda})
     return kernel
@@ -2144,6 +2195,11 @@ def _build(system: System, n_params: int, options):
 
 
 def _jit_kernel(kernel, options):
+    if TARGET == "cpu":
+        # ``cache=True`` keeps nothing here: the cache is numba-cuda-mlir's
+        return jit_driver(kernel)
+    from modax._kernel_cache import enable_content_cache
+
     jit_options: dict[str, Any] = (
         {}
         if options.max_registers is None
@@ -2186,7 +2242,14 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     block's outputs. The last block's options
     supply the register cap. The kernel reads its block size from the launch,
     so one kernel serves every size.
+
+    On the CPU target the kernel takes the same arguments and runs the blocks
+    one after another, each a parallel loop over its lanes. A reader then
+    finds its upstreams' rows of the table complete, so no lane raises a
+    count or waits on one.
     """
+    if TARGET == "cpu":
+        return _make_cpu_graph_kernel(systems, n_params, options)
     runs: dict[str, Any] = {"cuda": cuda}
     header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
     outputs = ["nodes", "count"]
@@ -2233,6 +2296,40 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     lines = [f"def kernel({', '.join(header + outputs)}):", *body]
     kernel = exec_source("kernel", lines, runs)
     return _jit_kernel(kernel, options[-1])
+
+
+def _make_cpu_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
+    """:func:`make_graph_kernel` for the CPU: its arguments, the blocks one after another."""
+    runs: dict[str, Any] = driver_names()
+    header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
+    outputs = ["nodes", "count"]
+    body = ["    row_0 = 0"]
+    for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
+        plan, meth, fn = _build(system, n, opts)
+        reads, publishes = plan.m > 0, system.outputs is not None
+        runs[f"run_{k}"] = _make_run(plan, opts, meth, fn)
+        header += [f"y0_{k}", f"t_{k}", f"p_{k}", f"w_{k}", f"trows_{k}"]
+        if reads:
+            header.append(f"rows_{k}")
+        if system.dense_nodes:
+            header.append(f"g_{k}")
+        outs = [f"hist_{k}", f"acc_{k}", f"rej_{k}", f"loop_{k}", f"hook_{k}"]
+        outputs += outs
+        table = f"nodes, rows_{k}" if reads else f"hist_{k}, acc_{k}"
+        written = (
+            f"nodes[row_{k}:], count[row_{k}:]" if publishes else f"hist_{k}, acc_{k}"
+        )
+        call = (
+            f"run_{k}(i, y0_{k}, t_{k}, p_{k}, dt0, rtol, atol, max_steps, trows_{k}, "
+            f"w_{k}, {table}, {', '.join(outs)}, {written}, acc_{k}, "
+            f"{f'g_{k}' if system.dense_nodes else f't_{k}'})"
+        )
+        body += lane_loop(f"y0_{k}.shape[0]", call, tag=f"_{k}")
+        body.append(
+            f"    row_{k + 1} = row_{k}" + (f" + y0_{k}.shape[0]" if publishes else "")
+        )
+    lines = [f"def kernel({', '.join(header + outputs)}):", *body]
+    return jit_driver(exec_source("kernel", lines, runs))
 
 
 @functools.cache

@@ -46,7 +46,7 @@ pytestmark = pytest.mark.skipif(
 if _target.TARGET == "cpu" and _target.CPU_DERIVATIVES == "enzyme":
     from modax import _enzyme_cpu
     from modax import _rodas5P as R
-    from modax._sensitivity import make_quantity_second_tangent, make_quantity_tangent
+    from modax._sensitivity import make_second_tangent, make_tangent
 
 # Rounding of a handful of operations on numbers of order one, not a step.
 RTOL = 1e-13
@@ -61,7 +61,7 @@ def _close(out, exact):
 
 @pytest.mark.parametrize("name", list(DIRECTIONS))
 def test_enzyme_tangent_matches_autodiff(name):
-    tangent = make_quantity_tangent(chain, N, N, N_P)
+    tangent = make_tangent(chain, N, N, N_P)
     out = np.full(N, np.nan)
     tangent(out, Y, T, row(P), *DIRECTIONS[name])
     _close(out, _first(DIRECTIONS[name]))
@@ -69,7 +69,7 @@ def test_enzyme_tangent_matches_autodiff(name):
 
 def test_enzyme_tangent_reads_only_the_state_of_an_augmented_vector():
     """The state is the head of a longer vector and the row ends with the launch's columns."""
-    tangent = make_quantity_tangent(chain, N, N, N_P)
+    tangent = make_tangent(chain, N, N, N_P)
     out = np.full(N, np.nan)
     augmented = np.concatenate([Y, np.full(2 * N, np.nan)])
     tangent(out, augmented, T, row(P), *DIRECTIONS["all"])
@@ -90,7 +90,7 @@ def test_enzyme_tangent_reads_only_the_state_of_an_augmented_vector():
 )
 def test_enzyme_second_tangent_matches_autodiff(u, v, w):
     """Unlike the differences, the second direction's parameter part counts too."""
-    second = make_quantity_second_tangent(chain, N, N, N_P)
+    second = make_second_tangent(chain, N, N, N_P)
     out = np.full(N, np.nan)
     zero = (np.zeros(N), 0.0, np.zeros(N_P))
     varies = zero if w is None else DIRECTIONS[w]
@@ -116,10 +116,10 @@ def test_a_quantity_of_one_value(fn):
     dy, dp = np.array([1.5]), np.array([0.25])
     exact = math.cos(0.6) * (1.5 * 2.0 + 0.3 * 0.25) * 0.7 + math.sin(0.6) * 0.5
     out = np.full(1, np.nan)
-    make_quantity_tangent(fn, 1, 1, 1)(out, y, 0.7, p, dy, 0.5, dp)
+    make_tangent(fn, 1, 1, 1)(out, y, 0.7, p, dy, 0.5, dp)
     np.testing.assert_allclose(out[0], exact, rtol=RTOL)
     second = np.full(1, np.nan)
-    make_quantity_second_tangent(fn, 1, 1, 1)(
+    make_second_tangent(fn, 1, 1, 1)(
         second, y, 0.7, p, dy, 0.5, dp, np.zeros(1), 0.0, np.zeros(1),
         dy, 0.5, dp,
     )  # fmt: skip
@@ -140,7 +140,7 @@ def test_two_closures_of_the_same_source_get_their_own_derivatives():
     results = []
     for factor in (2.0, 5.0):
         out = np.full(2, np.nan)
-        make_quantity_tangent(_scaled(factor), 2, 1, 1)(out, y, 0.0, p, one, 0.0, zero)
+        make_tangent(_scaled(factor), 2, 1, 1)(out, y, 0.0, p, one, 0.0, zero)
         results.append(out[0])
     assert results == [2.0 * 2.0 * 3.0, 2.0 * 5.0 * 3.0]
 
@@ -165,7 +165,7 @@ def test_a_derivative_is_built_once_however_many_threads_ask():
 
 
 def test_a_sweep_takes_contiguous_arrays():
-    tangent = make_quantity_tangent(chain, N, N, N_P)
+    tangent = make_tangent(chain, N, N, N_P)
 
     @njit
     def strided(out, y, p):
@@ -198,7 +198,7 @@ def _with_local(size):
 def test_a_constant_size_local_array_is_differentiated():
     """1 + 2 + 3 = 6 copies of ``y[0] p[0]``: a stack array, which Enzyme follows."""
     out = np.full(2, np.nan)
-    make_quantity_tangent(_with_local(3), 2, 1, 1)(
+    make_tangent(_with_local(3), 2, 1, 1)(
         out, np.array([2.0]), 0.0, np.array([0.5]), np.ones(1), 0.0, np.zeros(1)
     )
     np.testing.assert_array_equal(out, [6.0 * 0.5, 1.0])
@@ -262,7 +262,7 @@ def test_a_stack_array_starts_as_zeros_and_is_its_own():
 
 @pytest.mark.parametrize("layout", ["grid", "packed"])
 def test_the_literal_seed_jacobian_matches_autodiff(layout):
-    """The CUDA branch's writer, one direction a sweep, with the Enzyme tangent."""
+    """The kernel's own writer, one direction a sweep, with the Enzyme tangent."""
     pattern = normalize_sparsity(np.tril(np.triu(np.ones((N, N), dtype=bool), -1)), N)
     if layout == "grid":
         structure, used = dense_jacobian(N), None
@@ -280,22 +280,15 @@ def test_the_literal_seed_jacobian_matches_autodiff(layout):
         n_params=N_P,
         n_colours=structure.n_colours,
         store_table=structure.store_slots(),
-        namespace=dict(
-            cuda=_target.cuda,
-            float64=_target.types.float64,
-            tangent_of=make_quantity_tangent(chain, N, N, N_P),
-            colour_seeds=structure.seed_table(N_P),
-            clear_matrix=clear,
-            lu_dtype=np.float64,
-        ),
-        batch=1,
-        coupling=1,
+        seed_table=structure.seed_table(N_P),
+        tangent_of=make_tangent(chain, N, N, N_P),
+        clear_matrix=clear,
+        lu_dtype=np.float64,
+        inline="never",
     )
     lu = np.full(structure.size, np.nan)
     dT = np.full(N, np.nan)
-    seeds = np.array([[0.5, 0.0, -2.0]])
-    coup = np.full((1, N), np.nan)
-    writer(Y, T, row(P), lu, dT, seeds, coup)
+    writer(Y, T, P, lu, dT)
     at = (jnp.asarray(Y), T, jnp.asarray(P))
     jac = np.asarray(jax.jacfwd(chain_jax)(*at))
     scale = np.abs(jac).max()
@@ -303,7 +296,6 @@ def test_the_literal_seed_jacobian_matches_autodiff(layout):
         for c in range(N) if used is None else used[r]:
             assert abs(-lu[structure.slot(r, c)] - jac[r, c]) <= RTOL * scale
     _close(dT, np.asarray(jax.jacfwd(chain_jax, argnums=1)(*at)))
-    _close(coup[0], np.asarray(jax.jacfwd(chain_jax, argnums=2)(*at)) @ seeds[0])
 
 
 def test_sensitivities_of_a_stiff_solve_match_differenced_solves():

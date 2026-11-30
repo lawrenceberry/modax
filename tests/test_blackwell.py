@@ -22,6 +22,11 @@ import pytest
 pytest.importorskip("numba_cuda_mlir")
 pytest.importorskip("numba_enzyme")
 
+import modax  # noqa: E402
+
+if modax.target != "cuda":
+    pytest.skip("checks of the CUDA compile target", allow_module_level=True)
+
 from numba_cuda_mlir import cuda, tools  # noqa: E402
 from numba_enzyme.cuda import CUDAEnzymeError  # noqa: E402
 

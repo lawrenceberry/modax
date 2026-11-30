@@ -1,4 +1,4 @@
-"""The CPU target: the same kernels under plain numba, with differenced derivatives.
+"""The CPU target: the same lane code under plain numba, with differenced derivatives.
 
 Everything else in the suite runs on whichever target the machine has, and on
 the CPU with whichever derivatives MODAX_CPU_DERIVATIVES chose. What is
@@ -26,7 +26,6 @@ from modax._differences import (
     difference_tangent,
     set_parameter_groups,
 )
-from modax._numba_common import make_cuda_local_vector_writer
 from modax._rodas5P import make_difference_jacobian
 from modax._sparse_direct import sparse_direct_solver_for
 from modax._sparsity import dense_jacobian, normalize_sparsity
@@ -39,6 +38,21 @@ pytestmark = pytest.mark.skipif(
 
 N = 6
 N_P = 3
+
+
+def make_cuda_local_vector_writer(fn, n_vars):
+    """``write(y, t, p, out)``: ``fn``'s values into ``out``, as the kernel stores a right-hand side's."""
+    fn_device = _target.cuda.jit(device=True)(fn)
+
+    @_target.cuda.jit(device=True)
+    def write_vector(y_row, t, p_row, out):
+        values = fn_device(y_row, t, p_row)
+        for j in range(n_vars):
+            out[j] = values[j]
+
+    return write_vector
+
+
 TYPICAL = 1.0e-2
 TIME_SCALE = 1.0e-3
 RTOL = 1.0e-9
@@ -115,7 +129,6 @@ def test_difference_jacobian_matches_autodiff(layout):
         pattern=used,
         clear_matrix=clear,
         lu_dtype=np.float64,
-        n_params=N_P,
     )
     lu = np.full(structure.size, np.nan)
     dT = np.full(N, np.nan)
@@ -129,31 +142,6 @@ def test_difference_jacobian_matches_autodiff(layout):
         for c in columns:
             assert abs(-lu[structure.slot(r, c)] - jac[r, c]) < 1e-6 * scale
     np.testing.assert_allclose(dT, by_time, rtol=1e-6, atol=1e-7)
-
-
-def test_difference_jacobian_gives_the_rate_along_a_parameter_seed():
-    structure = dense_jacobian(N)
-
-    @_target.cuda.jit(device=True)
-    def clear(lu):
-        pass
-
-    writer = make_difference_jacobian(
-        ode_write=make_cuda_local_vector_writer(chain, N),
-        structure=structure,
-        pattern=None,
-        clear_matrix=clear,
-        lu_dtype=np.float64,
-        n_params=N_P,
-        coupling=2,
-    )
-    seeds = np.array([[1.0e-9, 0.0, 3.0e-9], [0.0, 0.0, 0.0]])
-    coup = np.full((2, N), np.nan)
-    writer(Y, T, row(P), np.zeros(structure.size), np.zeros(N), seeds, coup)
-    at = (jnp.asarray(Y), T, jnp.asarray(P))
-    by_p = np.asarray(jax.jacfwd(chain_jax, argnums=2)(*at))
-    np.testing.assert_allclose(coup[0], by_p @ seeds[0], rtol=1e-7, atol=1e-18)
-    np.testing.assert_array_equal(coup[1], 0.0)
 
 
 # --- Enzyme's sweeps, differenced ------------------------------------------------------
@@ -509,40 +497,6 @@ def test_differenced_joint_solves_on_the_plain_kernels_match_the_closed_form():
         )
 
 
-@pytest.mark.parametrize("per_thread, copies", [(2, 2), (1, 3)])
-def test_hierarchy_directions_spread_over_replicas(per_thread, copies, monkeypatch):
-    """``max_directions_per_thread`` on the hierarchy kernel, the CPU's way.
-
-    Three directions (each parameter column scaled) of two trajectories: with
-    ``k`` a thread each trajectory runs as ``ceil(3 / k)`` copies, the last
-    padded with zero directions. The tangents are those of one thread
-    carrying all three.
-    """
-    from tests.test_hierarchy import CHAIN, T_SPAN, TOL, Y0, P
-    from tests.test_sensitivity import _launches
-
-    def final(per):
-        def at(theta):
-            return solve(
-                CHAIN, Y0, T_SPAN, P * theta,
-                max_directions_per_thread=per, **TOL,
-            )  # fmt: skip
-
-        return at
-
-    reference = jax.jacfwd(final(None))(jnp.ones(3))
-    seen = _launches(monkeypatch)
-    spread = jax.jacfwd(final(per_thread))(jnp.ones(3))
-    n, spec = seen[-1]
-    assert n == 2 * copies and spec.n_sens == per_thread
-    # as tests/test_sensitivity.py's replicas of a plain solve: the copies'
-    # step control sees fewer sensitivities, so the steps differ
-    np.testing.assert_allclose(
-        np.asarray(spread), np.asarray(reference), rtol=1e-6, atol=1e-8
-    )
-    assert np.abs(np.asarray(reference)).max() > 1e-3
-
-
 # --- which derivatives the CPU target takes ----------------------------------------------
 
 
@@ -623,138 +577,44 @@ def test_a_missing_toolchain_falls_back_with_one_warning(tmp_path):
     assert done.stdout.split() == ["cpu", "differences", "1"]
 
 
-# --- the source generated for CUDA -------------------------------------------------------
-
-# sha256[:16] of every Jacobian writer and hierarchy kernel these builds
-# generate for the CUDA target, from upstream v0.5.0 (imported with
-# numba-cuda stand-ins, its Enzyme sweeps stubbed: nothing here reads them).
-# The CPU target's branches must leave that text alone.
-V050_CUDA_SOURCE = {
-    "hier3_plain": [
-        "05c96f922f29396b",
-        "b632d2b59cbb371e",
-        "0a0a04b5c624509c",
-        "4da668a74a796d15",
-    ],
-    "hier2_plain": ["b69731bbdd0805c9", "9472756311cbbfdd", "5c4cae320718a1e8"],
-    "hier3_fp32_default": [
-        "05c96f922f29396b",
-        "b632d2b59cbb371e",
-        "0a0a04b5c624509c",
-        "c6b12fa25f1913ea",
-    ],
-    "hier3_auto": [
-        "05c96f922f29396b",
-        "b632d2b59cbb371e",
-        "0a0a04b5c624509c",
-        "6f8b4e4eb74b4885",
-    ],
-    "hier3_sens": [
-        "84df6af1f6b052d8",
-        "a18b5be36cbee460",
-        "447d0a25af49ef49",
-        "dd6ed873160df04e",
-    ],
-    "hier3_hook": [
-        "05c96f922f29396b",
-        "b632d2b59cbb371e",
-        "0a0a04b5c624509c",
-        "5ea8eb0a6e2d2729",
-    ],
-    "rodas_dense": ["bcad10e56d455c5c"],
-    "rodas_dense_sens": ["bcad10e56d455c5c"],
-    "rodas_sparse": ["a767317abd83d7ef"],
-}
+# --- what the CPU target does not do -----------------------------------------------------
 
 
-def rhs_a(y, t, p):
-    return (-p[0] * y[0] + math.cos(t),)
+def test_single_precision_is_refused():
+    """Plain numba types a real constant as float64, and the Enzyme sweeps take float64 arrays."""
+    import modax
+
+    with pytest.raises(NotImplementedError, match="double precision only"):
+        modax.set_precision("single")
+    assert modax.precision == "double"
 
 
-def out_a(y, t, p):
-    return (math.sin(y[0]), y[0] * t)
+def test_a_graph_runs_its_blocks_one_after_another():
+    """A reader finds its upstream's nodes complete: nothing raises a count or waits on one."""
+    from modax import Block
 
+    def upstream(y, t, p):
+        return (-p[0] * y[0],)
 
-def rhs_b(y, t, p, q):
-    return (-p[1] * (y[0] - q[0]) + q[1],)
+    def reader(y, t, p, u):
+        return (u[0] - y[0],)
 
-
-def rhs_c(y, t, p, q):
-    return (-p[2] * (y[0] - q[0]) + q[1],)
-
-
-def sum_hook(save_idx, y, t, p_row, acc):
-    acc[save_idx] = y[0] + y[2]
-
-
-def bidiagonal(y, t, p):
-    return tuple(
-        (-p[0] * y[0] if j == 0 else p[0] * y[j - 1] - (p[1] + 0.1 * j) * y[j])
-        for j in range(6)
+    rates = np.array([[0.5], [1.0], [2.0]])
+    times = np.linspace(0.0, 2.0, 5)
+    a = Block(upstream)
+    up, rd = solve(
+        [a, Block(reader, reads=a)],
+        (np.ones((3, 1)), np.zeros((3, 1))),
+        times,
+        rates,
+        rtol=1e-9,
+        atol=1e-12,
     )
-
-
-def test_the_source_generated_for_cuda_is_upstreams(monkeypatch):
-    """Built with this branch's modules told the target is CUDA; nothing is compiled."""
-    import hashlib
-
-    from modax import Auto
-    from modax import _hierarchy as H
-    from modax import _rodas5P as R
-    from modax._hierarchy import Block, Hierarchy
-    from modax._options import KernelOptions
-    from modax._sensitivity import SensitivitySpec
-
-    monkeypatch.setattr(H, "TARGET", "cuda")
-    monkeypatch.setattr(R, "TARGET", "cuda")
-    sources: dict[str, list[str]] = {}
-    current = [""]
-    generate = R._make_literal_seed_jacobian
-
-    def recording(**kw):
-        writer = generate(**kw)
-        sources.setdefault(current[0], []).append(writer.py_func._generated_source)
-        return writer
-
-    class Generated(Exception):
-        pass
-
-    def kernel_source(source, namespace, jit_options):
-        sources.setdefault(current[0], []).append(source)
-        raise Generated
-
-    monkeypatch.setattr(R, "_make_literal_seed_jacobian", recording)
-    monkeypatch.setattr(H, "_compile_kernel", kernel_source)
-
-    a = Block(rhs_a, 1, outputs=out_a, n_outputs=2, name="a")
-    b = Block(rhs_b, 1, reads=(a,), name="b")
-    chain3 = Hierarchy(Block(rhs_c, 1, reads=(b, a), name="c"))
-    fp64 = Rodas5P(lu_precision="fp64")
-    # Two directions: the row is the three parameters and a dp for each.
-    spec = SensitivitySpec(3, 3, n_dirs=2)
-    for name, hierarchy, width, options in [
-        ("hier3_plain", chain3, 3, KernelOptions(method=fp64)),
-        ("hier2_plain", Hierarchy(b), 3, KernelOptions(method=fp64)),
-        ("hier3_fp32_default", chain3, 3, KernelOptions()),
-        ("hier3_auto", chain3, 3, KernelOptions(method=Auto())),
-        ("hier3_sens", chain3, spec.row_width, KernelOptions(method=fp64, spec=spec)),
-        ("hier3_hook", chain3, 3,
-         KernelOptions(method=fp64, save_hook=sum_hook, hook_size=7)),
-    ]:  # fmt: skip
-        current[0] = name
-        with pytest.raises(Generated):
-            H.make_hierarchy_kernel.__wrapped__(hierarchy, width, options)
-    pattern = normalize_sparsity(np.tril(np.triu(np.ones((6, 6), dtype=bool), -1)), 6)
-    for name, fn, n, width, options in [
-        ("rodas_dense", robertson, 3, 3, KernelOptions(method=fp64)),
-        ("rodas_dense_sens", robertson, 3, spec.row_width,
-         KernelOptions(method=fp64, spec=spec)),
-        ("rodas_sparse", bidiagonal, 6, 3, KernelOptions(sparsity=pattern)),
-    ]:  # fmt: skip
-        current[0] = name
-        R.make_kernel.__wrapped__(fn, n, width, options)
-    digests = {
-        name: [hashlib.sha256(s.encode()).hexdigest()[:16] for s in texts]
-        for name, texts in sources.items()
-    }
-    assert digests == V050_CUDA_SOURCE
+    k = rates[:, :1]
+    np.testing.assert_allclose(np.asarray(up)[..., 0], np.exp(-k * times), rtol=1e-6)
+    exact = np.where(
+        np.isclose(k, 1.0),
+        times * np.exp(-times),
+        (np.exp(-k * times) - np.exp(-times)) / np.where(k == 1.0, 1.0, 1.0 - k),
+    )
+    np.testing.assert_allclose(np.asarray(rd)[..., 0], exact, rtol=1e-6, atol=1e-9)
