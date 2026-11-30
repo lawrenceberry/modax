@@ -1,5 +1,14 @@
 # DISCO-EB on modax's CPU target
 
+> **This directory records the CPU target as it was on modax v0.5.0**
+> (branch `cpu-target-0.5` of `sh2099/modax`, DISCO-EB 2.1.0). modax's `cpu`
+> branch ports that target to the v0.7.0 generated kernel. There DISCO-EB
+> and DISCO-CMB run on the CPU from their own `cpu` branches, which read
+> `modax.device`, so the launcher and the `numba_cuda_mlir` stand-in below
+> are for an unedited DISCO-EB 2.1 on the v0.5.0 branch only. The current
+> description is the "CPU target" section of `AGENTS.md`. Issue 2, reported
+> from here, is fixed on that branch (`build_error_weights`).
+
 To set it up and run it from nothing, see [`QUICKSTART.md`](QUICKSTART.md).
 
 modax compiles its kernels for the CPU when numba-CUDA is not installed

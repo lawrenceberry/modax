@@ -143,11 +143,17 @@ else differences with one warning), `enzyme` (fail without it) or
 
 Finite differences are good to about 1e-8 of a quantity's scale on smooth
 functions, but they cannot see past a switch on the state the way a
-derivative does. For DISCO-EB 2.1 they give the right values and wrong
+derivative does. For DISCO-EB they give the right values and wrong
 derivatives, so use Enzyme there. Enzyme's derivatives are exact to
 rounding, and on stiff problems with sensitivities a solve is several times
-faster with them. `cpu_harness/` runs DISCO-EB on the CPU target and records
-how it compares with a GPU; its README has the measurements.
+faster with them.
+
+The CPU target computes in double precision only, runs a trajectory per
+core, and keeps no kernel cache. A package that compiles device code of its
+own takes `cuda`, `types` and `consteval` from `modax.device`, which are
+numba-cuda-mlir's on a GPU and plain-numba stand-ins on the CPU, and
+`modax.target` says which. `cpu_harness/` records the v0.5.0 CPU target
+against a GPU with DISCO-EB 2.1.
 
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:

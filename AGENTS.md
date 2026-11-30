@@ -28,6 +28,9 @@ uv run pytest tests --cov --cov-report=term-missing
 uv run pytest tests/test_solvers.py
 uv run pytest tests/test_examples.py -v
 
+# The same suite on the CPU target (plain numba, no GPU needed)
+MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests
+
 # Format and lint
 uv run ruff format
 uv run ruff check --fix
@@ -807,89 +810,118 @@ stiff sensitivity system; this is what to know before touching the code.
   precision installs a patch of numba-cuda-mlir's typing (float literals
   and integer conversions to float32).
 
-### The CPU target (`modax/_target.py`, `modax/_enzyme_cpu.py`, `modax/_differences.py`)
+### The CPU target (`modax/_target.py`, `modax/_consteval.py`, `modax/_enzyme_cpu.py`, `modax/_differences.py`)
 
 Without `numba_cuda_mlir` and `numba_enzyme` (macOS has neither), or with
 `MODAX_TARGET=cpu`, the kernels compile with plain numba. `_target.py` decides
-at import and exports `cuda`, `types` and the dispatcher class every other
-module imports from it; on CUDA they are numba-cuda-mlir's own.
+at import and exports `cuda`, `types`, `consteval` and the dispatcher class
+every other module imports from it. On CUDA they are numba-cuda-mlir's own.
+`modax.device` re-exports them for packages that compile device code beside
+modax's (DISCO-EB), and `modax.target` names the target. Sam Hewson wrote the
+target on v0.5.0's hand-generated kernels (branch `cpu-target-0.5` of
+`sh2099/modax`, merged here), and this is its port to the one generated
+kernel.
 
-- **The kernels' source does not differ between the targets.** A kernel is
-  called once per trajectory on that trajectory's rows of every array
-  (`ensemble_driver`), so `cuda.blockIdx`, `cuda.threadIdx` and `cuda.grid`
-  are zero and a warp is one lane: `cuda.ballot_sync` is the lane's own
-  predicate and `cuda.any_sync` returns it. Keep it that way: a change to a
-  kernel that needs a CPU branch cannot be checked where it matters.
-  `test_the_source_generated_for_cuda_is_upstreams` (in
-  `tests/test_cpu_target.py`, no GPU needed) pins the text generated for
-  CUDA to upstream v0.5.0's.
+- **A lane's `run` is the same text on both targets**
+  (`_generated._make_run`). What differs is the entry point, the two
+  functions that are generated source anyway. On CUDA `kernel` finds the
+  lane from the thread's index. On the CPU it takes the same arguments and
+  is a parallel loop that calls `run(i, ...)` for every lane
+  (`_target.lane_loop`, `jit_driver`). A warp is one lane there:
+  `cuda.ballot_sync` is the lane's own predicate and `cuda.any_sync`
+  returns it, so `Auto` switches per trajectory and the step sequences
+  differ from a GPU's. Keep `run` free of CPU branches: a change there
+  that needs one cannot be checked where it matters.
+- **A graph runs its blocks one after another**
+  (`_generated._make_cpu_graph_kernel`), each a parallel loop, in the
+  upstream-first order `solve_blocks` already gives them. A reader finds
+  its upstreams' rows of the table complete, so the runs are built without
+  `writes` and `waits`: no count is raised, nothing sleeps, and the atomics
+  and the inline-PTX fence (`_cuda_extras.py`) are never typed.
 - **Threads claim trajectories** from an atomic counter, since trajectories
   differ widely in cost and numba's default layer splits a loop statically.
+  One launch runs at a time (`_target._LAUNCH_LOCK`): numba's workqueue
+  layer aborts when two parallel regions start at once, and JAX may call
+  back from two threads.
+- **The launch is `jax.pure_callback`** (`_jax_numba_custom_call._cpu_call`)
+  in place of the XLA custom call: the same arguments in the same order,
+  the outputs allocated zeroed on the host. It copies the inputs to
+  contiguous arrays, since XLA hands out read-only views that numba types
+  differently.
+- **`consteval` is rewritten by `_consteval.py`**, a small AST transform of
+  the forms the kernels use: `consteval(expr)`, `name = consteval(expr)`,
+  `for target in consteval(iterable)` and an `if` on the literal that
+  leaves. The CPU `cuda.jit` applies it when it decorates a function whose
+  code names `consteval`, not at the first compile as numba-cuda-mlir does,
+  so such a function sees its closure as it is then, and reads it as
+  globals afterwards. `with consteval():` is not supported.
+- **Double precision only.** `set_precision("single")` raises on the CPU
+  target: plain numba types a real constant as float64, the patch of
+  `_precision.py` is of numba-cuda-mlir's typing, and the Enzyme sweeps
+  take float64 arrays. DISCO-EB sets single precision on CUDA only.
+- **`cache=True` keeps nothing**: the on-disk cache is numba-cuda-mlir's.
 - **Two derivative engines**, chosen once at import by
   `MODAX_CPU_DERIVATIVES=auto|enzyme|differences` (`_target.CPU_DERIVATIVES`).
   `auto` takes Enzyme where `_enzyme_cpu.unavailable()` finds nothing
-  missing and otherwise warns once and takes differences; `enzyme` raises
+  missing and otherwise warns once and takes differences. `enzyme` raises
   without it.
-  - **Enzyme** (`_enzyme_cpu.py`): the kernels take the CUDA branch's
-    Jacobian writer (`_make_literal_seed_jacobian`, `batch=1`) and forward
-    sweeps, so the derivatives are CUDA's to rounding. A sweep is built when
-    numba types its first call: numba-enzyme's `lowering.lower`, a
-    forward-only driver from its private `driver` API (all of that use is
-    in one section of `_enzyme_cpu.py`), `llvm-extract`, `llvm-link`, `opt
-    -passes=enzyme`, then the IR is renamed apart and linked into the
-    calling kernel through a numba code library. Second order is Enzyme
-    over the first-order entry. Builds are keyed on the Python function
-    object (numba-enzyme's own CPU cache is keyed on source text, which
-    closures share) and run under numba's compiler lock. `cuda.local.array`
-    is a zeroed `alloca`, since Enzyme cannot see through NRT allocation;
-    a size numba cannot see as a constant falls back to `np.zeros`, and a
-    derivative reaching one (or any `np.zeros`) refuses to build with
-    `EnzymeBuildError`. Needs numba 0.61 / llvmlite 0.44 (numba-enzyme reads
-    typed-pointer IR), `numba-enzyme-cuda`, and LLVM 15 tools with the
-    Enzyme plugin: the wheel's own on Linux, `MODAX_ENZYME_TOOLS` on macOS
-    (`cpu_harness/build_enzyme_toolchain.sh`). `MODAX_ENZYME_KEEP=dir`
-    keeps every build's IR files. Not done: an on-disk cache (lowering, which
-    it could not skip, is most of a build) and several directions a sweep.
-  - **Finite differences**: the Jacobian has a writer of its own
-    (`make_difference_jacobian` in `_rodas5P.py`): forward differences by
-    colour, each column stepped by its own size, a group redone backwards
-    when the probe is non-finite. Enzyme's sweeps are central differences
-    behind the same calling convention (`_differences.py`); a second
-    difference whose corners land where the function is not finite
-    shortens its steps (`SHRINK_ATTEMPTS`). Accuracy is about 1e-8 of the
-    quantities' scale on smooth functions, not rounding; local arrays are
-    `np.zeros`. A difference cannot see past a switch on the state the way a
-    derivative does: on DISCO-EB 2.1, whose RECFAST switches on `x_H`,
-    `x_He` and `T_m` and whose joint launches have no sensitivity error
-    control, the differenced derivatives are wrong (values are right), so
-    use Enzyme there (`cpu_harness/README.md`).
-- **The launch appends three columns to the parameter row** (`atol / rtol`,
-  the first step and `rtol`), which the difference steps read as the scale
-  of a state or a time near zero. Enzyme reads none of them; they are
-  appended under either engine so the kernels are the same. The hierarchy
-  kernel copies them to the end of its local row, the one place its
-  generated text depends on the target. They are read from the end of the
-  row (`_differences.driver_column`), never at `p[n_params + c]`: a joint
-  launch's row holds a `dp` per direction after the parameters, and the
-  hierarchy's local row its Hermite slots. A difference copies the whole
-  row and moves only the parameters; the `dp` entries are data.
-- **The six Hermite coefficients of a quantity are sized together**
-  (`set_parameter_groups`): a quantity's value passes through zero while its
-  other coefficients do not. Only the differences read it.
+  - **Enzyme** (`_enzyme_cpu.py`): the kernel takes its own Jacobian writer
+    (`_make_literal_seed_jacobian` with `SEED_BATCH = 1`, one direction a
+    sweep) and forward sweeps, so the derivatives are CUDA's to rounding. A
+    sweep is built when numba types its first call: numba-enzyme's
+    `lowering.lower`, a forward-only driver from its private `driver` API
+    (all of that use is in one section of `_enzyme_cpu.py`),
+    `llvm-extract`, `llvm-link`, `opt -passes=enzyme`, then the IR is
+    renamed apart and linked into the calling kernel through a numba code
+    library. Second order is Enzyme over the first-order entry. Builds are
+    keyed on the Python function object and run under numba's compiler
+    lock. `cuda.local.array` is a zeroed `alloca`, since Enzyme cannot see
+    through NRT allocation. A size numba cannot see as a constant falls
+    back to `np.zeros`, and a derivative reaching one (or any `np.zeros`)
+    refuses to build with `EnzymeBuildError`. Needs numba 0.61 / llvmlite
+    0.44 (numba-enzyme reads typed-pointer IR), `numba-enzyme-cuda`, and
+    LLVM 15 tools with the Enzyme plugin: the wheel's own on Linux,
+    `MODAX_ENZYME_TOOLS` on macOS (`cpu_harness/build_enzyme_toolchain.sh`).
+    `MODAX_ENZYME_KEEP=dir` keeps every build's IR files. Not done: an
+    on-disk cache and several directions a sweep.
+  - **Finite differences** (`_differences.py`,
+    `_rodas5P.make_difference_jacobian`): the Jacobian is forward
+    differences by colour, each column stepped by its own size, a group
+    redone backwards when the probe is non-finite. Enzyme's sweeps are
+    central differences behind the same calling convention. Accuracy is
+    about 1e-8 of the quantities' scale on smooth functions. A difference
+    cannot see past a switch on the state the way a derivative does: on
+    DISCO-EB, whose RECFAST switches on `x_H`, `x_He` and `T_m`, the
+    differenced derivatives are wrong (values are right), so use Enzyme
+    there.
+- **With finite differences a lane's parameter row ends with three scales**
+  (`atol / rtol`, the first step and `rtol`: `_target.N_DRIVER_COLUMNS`,
+  written in `run` under the constant flag `DRIVER`), which the difference
+  steps read as the size of a state or a time near zero. They are read
+  from the end of the row (`_differences.driver_column`), never at
+  `p[n_params + c]`: the row holds a `dp` per direction after the
+  parameters, then the inputs' Hermite block. With Enzyme the row has none
+  of them. The four Hermite coefficients of an input are sized together
+  (`set_parameter_groups`, declared in `_generated._wrap`): an input's
+  value passes through zero while its other coefficients do not.
 - `MODAX_SERIAL=1 NUMBA_BOUNDSCHECK=1` is the debug mode. An exception or an
-  out-of-bounds index inside the parallel loop is silent.
+  out-of-bounds index inside the parallel loop is silent. `MODAX_POISON=1`
+  starts every local array as NaN.
 - `tests/test_cpu_target.py` checks the differences against JAX autodiff,
-  the launch's columns read at a joint row's end, the closed form of a
-  differenced joint solve on the plain kernels (in a subprocess under
-  `MODAX_CPU_DERIVATIVES=differences`), `max_directions_per_thread` on the
-  hierarchy, and the engine choice; `tests/test_enzyme_cpu.py` checks the
-  Enzyme sweeps to rounding and skips without Enzyme. Run the suite under
-  both engines.
-- `cpu_harness/` (not imported) runs DISCO-EB on this target, records it
-  against a GPU, and checks this branch's CUDA path against upstream;
-  `cpu_harness/reference/upstream-issues/` holds what that found in
-  upstream modax (2-D `error_weights` read past their end under `vmap`),
-  left unfixed here so the branch behaves as upstream does.
+  the scales read at a joint row's end, the closed form of a differenced
+  joint solve (in a subprocess under `MODAX_CPU_DERIVATIVES=differences`),
+  a graph of two blocks and the choice of target and engine.
+  `tests/test_enzyme_cpu.py` checks the Enzyme sweeps to rounding and skips
+  without Enzyme. The rest of the suite runs on either target
+  (`MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests`), except what
+  drives numba-CUDA itself (`test_blackwell.py`, `test_kernel_cache.py`,
+  `test_enzyme_jacobian.py`, the PTX checks of `test_examples.py`), which
+  skips on the CPU target.
+- `cpu_harness/` (not imported) is Sam's record of the v0.5.0 CPU target:
+  DISCO-EB 2.1 on it against a GPU, the check of that branch's CUDA path
+  against upstream, and the report behind issue 2. Its launcher puts a
+  stand-in under the name `numba_cuda_mlir` for an unedited DISCO-EB 2.1.
+  DISCO-EB's `cpu` branch reads `modax.device` instead and needs none.
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 
