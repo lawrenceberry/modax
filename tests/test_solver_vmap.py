@@ -152,3 +152,77 @@ def test_solver_vmap_return_stats_shapes():
     assert stats["accepted_steps"].shape == (params.shape[0], 1)
     assert stats["rejected_steps"].shape == (params.shape[0], 1)
     assert stats["loop_steps"].shape == (params.shape[0], 1)
+
+
+def _robertson(y, t, p):
+    return (
+        -p[0] * y[0] + p[1] * y[1] * y[2],
+        p[0] * y[0] - p[1] * y[1] * y[2] - p[2] * y[1] ** 2,
+        p[2] * y[1] ** 2,
+    )
+
+
+@pytest.mark.skipif(not _have_cuda(), reason="numba_cuda_mlir unavailable")
+def test_per_trajectory_error_weights_repeat_under_vmap():
+    """A mapped launch holds ``B`` ensembles of ``N`` and the weights ``N`` rows.
+
+    The kernel reads a weights row per trajectory and checks no bound, so
+    the rows of one ensemble repeat for each mapped one, ensemble ``b``'s
+    trajectory ``i`` at row ``b N + i``. The weights differ from row to row,
+    so any other order would change the steps: each mapped row then takes
+    exactly the steps, and gives the derivative, of its own unmapped call.
+    """
+    from modax import Rodas5P, solve
+
+    n, b = 4, 3
+    rng = np.random.default_rng(7)
+    base = np.array([0.04, 1.0e4, 3.0e7]) * (1.0 + 0.2 * rng.random((n, 3)))
+    y0 = np.tile([1.0, 0.0, 0.0], (n, 1))
+    times = np.array([0.0, 1.0e-2, 1.0, 1.0e2])
+    weights = np.array(
+        [[1.0, 1.0, 1.0], [0.1, 1.0, 1.0], [1.0, 0.01, 1.0], [1.0, 1.0, 0.0]]
+    )
+    scales = jnp.asarray(1.0 + 0.05 * np.arange(b))[:, None] * jnp.ones((b, 3))
+
+    def final(scale):
+        hist, stats = solve(
+            _robertson,
+            y0,
+            times,
+            base * scale,
+            error_weights=weights,
+            return_stats=True,
+            rtol=1e-6,
+            atol=1e-10,
+            method=Rodas5P(lu_precision="fp64"),
+        )
+        return hist[:, -1], stats["accepted_steps"]
+
+    jac = jax.jacfwd(final, has_aux=True)
+    mapped, mapped_steps = jax.vmap(jac)(scales)
+    for row in range(b):
+        alone, alone_steps = jac(scales[row])
+        np.testing.assert_array_equal(
+            np.asarray(mapped_steps[row]), np.asarray(alone_steps)
+        )
+        np.testing.assert_array_equal(np.asarray(mapped[row]), np.asarray(alone))
+    # the weights do set the steps: without them the trajectories step alike
+    assert len(set(np.asarray(mapped_steps[0]).tolist())) > 1
+
+
+@pytest.mark.skipif(not _have_cuda(), reason="numba_cuda_mlir unavailable")
+@pytest.mark.parametrize(
+    "weights, message",
+    [
+        (np.ones((3, 3)), "3 rows, the launch 4 trajectories"),
+        (np.ones((4, 2)), r"must be \(3,\) or \(N, 3\)"),
+        (np.ones(2), r"must be \(3,\) or \(N, 3\)"),
+    ],
+)
+def test_error_weights_of_another_shape_are_refused(weights, message):
+    from modax import solve
+
+    y0 = np.tile([1.0, 0.0, 0.0], (4, 1))
+    params = np.tile([0.04, 1.0e4, 3.0e7], (4, 1))
+    with pytest.raises(ValueError, match=message):
+        solve(_robertson, y0, np.array([0.0, 1.0]), params, error_weights=weights)
