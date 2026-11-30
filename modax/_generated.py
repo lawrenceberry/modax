@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -278,6 +279,21 @@ def _wrap_rhs(plan: _Plan) -> MLIRDispatcher:
 # --- shared device functions ------------------------------------------------------
 
 
+# sm_60 port (P100): PTX's nanosleep needs sm_70, so with MODAX_SM60 set the
+# waits below spin on their atomic reads without backing off.
+if os.environ.get("MODAX_SM60"):
+
+    @cuda.jit(device=True)
+    def _backoff():
+        pass
+
+else:
+
+    @cuda.jit(device=True)
+    def _backoff():
+        cuda.nanosleep(500)
+
+
 def _wait_for_nodes(progress, table, row, t, seen):
     """Wait until row ``row``'s published nodes reach past ``t``, and return their count.
 
@@ -294,12 +310,12 @@ def _wait_for_nodes(progress, table, row, t, seen):
             return seen
     c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
     while c < 2:
-        cuda.nanosleep(500)
+        _backoff()
         c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
     cuda.threadfence()  # ty: ignore[unresolved-attribute]
     last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
     while last < t:
-        cuda.nanosleep(500)
+        _backoff()
         c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
         cuda.threadfence()  # ty: ignore[unresolved-attribute]
         last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
