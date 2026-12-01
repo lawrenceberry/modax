@@ -7,11 +7,10 @@ import math
 
 import numpy as np
 import numpy.typing as npt
-from numba_cuda_mlir import cuda
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax import _precision
+from modax._target import TARGET, consteval, cuda
+from modax._target import DeviceFunction as MLIRDispatcher
 
 # fmt: off
 # Rodas5P W-transformed coefficients (Steinebach 2023, BIT 63:27).
@@ -243,7 +242,9 @@ def dense_lu_solver(n_vars: int) -> tuple[MLIRDispatcher, MLIRDispatcher]:
 # system that was the difference between 580 ms and 509 ms at N128, on top of
 # the literal seeds. numba-enzyme accepts up to 8 sets per call (its _MAX_DIRECTIONS), so
 # 12 colours take two calls.
-SEED_BATCH = 8
+SEED_BATCH = (
+    8 if TARGET == "cuda" else 1
+)  # Enzyme's CPU entry takes one direction a sweep
 
 
 def _make_literal_seed_jacobian(

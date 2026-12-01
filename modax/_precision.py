@@ -11,7 +11,9 @@ after it: the setting is one for the process, made before the first solve.
 from __future__ import annotations
 
 import numpy as np
-from numba_cuda_mlir.numba_cuda import types as _types
+
+from modax._target import TARGET, install_single_typing
+from modax._target import types as _types
 
 # Read by kernel code at compile time, like ``np.float64`` itself: the NumPy scalar type and the
 # numba type of a real.
@@ -99,6 +101,9 @@ def _install_single_typing() -> None:
     an integer meeting a float32 converts to float32 instead of promoting
     both to float64.
     """
+    if TARGET == "cpu":
+        install_single_typing()
+        return
     from numba_cuda_mlir.numba_cuda import types
     from numba_cuda_mlir.numba_cuda.typeconv.rules import default_type_manager as tm
     from numba_cuda_mlir.numba_cuda.typing.typeof import typeof_impl

@@ -14,7 +14,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
 
 from modax import _precision
-from modax._jax_numba_custom_call import CudaLaunch, ffi_abi_call
+from modax._jax_numba_custom_call import CpuLaunch, CudaLaunch, ffi_abi_call
 from modax._numba_common import (
     SolveSettings,
     build_error_weights,
@@ -301,7 +301,7 @@ def prepare_inputs(
 
 
 def ensemble_ffi_call(
-    launch: CudaLaunch,
+    launch: CudaLaunch | CpuLaunch,
     inputs: EnsembleInputs,
     settings: SolveSettings,
     *,
