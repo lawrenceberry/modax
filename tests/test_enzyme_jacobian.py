@@ -20,7 +20,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.benchmark_helpers import parametrize_system_cases
+from modax._target import TARGET
+
+if TARGET != "cuda":
+    pytest.skip(
+        "numba-enzyme-cuda's derivatives; the CPU target's are in test_enzyme_cpu.py",
+        allow_module_level=True,
+    )
+
+from tests.benchmark_helpers import parametrize_system_cases  # noqa: E402
 
 cuda = pytest.importorskip("numba_cuda_mlir.cuda")
 

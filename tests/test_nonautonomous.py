@@ -14,9 +14,9 @@ Closed form:    y(t) = forcing * (lambda * t - 1 + exp(-lambda t)) / lambda**2
 import jax
 import numpy as np
 import pytest
-from numba_cuda_mlir import cuda
 
 from modax import solve
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 

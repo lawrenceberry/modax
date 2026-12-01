@@ -41,6 +41,13 @@ import pytest
 
 jax.config.update("jax_enable_x64", True)
 
+from modax._target import TARGET  # noqa: E402
+
+if TARGET != "cuda":
+    pytest.skip(
+        "the examples' device callbacks are compiled to PTX", allow_module_level=True
+    )
+
 cuda = pytest.importorskip("numba_cuda_mlir.cuda")
 types = pytest.importorskip("numba_cuda_mlir.types")
 

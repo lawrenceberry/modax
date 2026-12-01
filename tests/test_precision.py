@@ -7,8 +7,7 @@ import textwrap
 import pytest
 
 import modax
-
-cuda = pytest.importorskip("numba_cuda_mlir.cuda")
+from modax._target import cuda  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 

@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 
 from modax import PIDGains, Tsit5, solve
+from modax._target import cuda  # noqa: E402
 from reference.systems.python import lorenz, robertson, vdp
 
-cuda = pytest.importorskip("numba_cuda_mlir.cuda")
 pytest.importorskip("gradsolve")
 pytest.importorskip("warp")
 

@@ -14,7 +14,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from numba_cuda_mlir import cuda
 
 from modax import Rodas5P, clear_caches
 from modax import solve as modax_solve
@@ -27,6 +26,7 @@ from modax._sparse_direct import (
     sparse_direct_solver,
 )
 from modax._sparsity import normalize_sparsity
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 
