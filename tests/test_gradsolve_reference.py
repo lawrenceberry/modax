@@ -15,9 +15,12 @@ from modax._target import cuda  # noqa: E402
 from reference.systems.python import lorenz, robertson, vdp
 
 pytest.importorskip("gradsolve")
-pytest.importorskip("warp")
+warp = pytest.importorskip("warp")
 
-pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
+# modax's side may be the CPU target, but gradsolve's Warp kernels need a CUDA device
+pytestmark = pytest.mark.skipif(
+    not cuda.is_available() or not warp.is_cuda_available(), reason="CUDA required"
+)
 
 N = 8
 KWARGS = {"first_step": 1e-4, "rtol": 1e-6, "atol": 1e-8}
