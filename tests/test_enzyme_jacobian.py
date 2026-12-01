@@ -20,16 +20,19 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import modax
-from tests.benchmark_helpers import parametrize_system_cases
+from modax._target import TARGET
 
-# The derivative is called from a numba-CUDA kernel written here, so this is
-# the CUDA target's check. tests/test_enzyme_cpu.py is the CPU target's.
+if TARGET != "cuda":
+    pytest.skip(
+        "numba-enzyme-cuda's derivatives; the CPU target's are in test_enzyme_cpu.py",
+        allow_module_level=True,
+    )
+
+from tests.benchmark_helpers import parametrize_system_cases  # noqa: E402
+
 cuda = pytest.importorskip("numba_cuda_mlir.cuda")
 
-pytestmark = pytest.mark.skipif(
-    modax.target != "cuda" or not cuda.is_available(), reason="CUDA required"
-)
+pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 
 
 def evaluate_derivatives(ode_fn, y, t, params):

@@ -150,12 +150,14 @@ derivatives, so use Enzyme there. Enzyme's derivatives are exact to
 rounding, and on stiff problems with sensitivities a solve is several times
 faster with them.
 
-The CPU target computes in double precision only, runs a trajectory per
-core, and keeps no kernel cache. A package that compiles device code of its
+The CPU target runs a trajectory per core and keeps no kernel cache. In
+single precision its Enzyme sweeps still differentiate in double, and
+finite differences are refused. A package that compiles device code of its
 own takes `cuda`, `types` and `consteval` from `modax.device`, which are
 numba-cuda-mlir's on a GPU and plain-numba stand-ins on the CPU, and
-`modax.target` says which. `cpu_harness/` records the v0.5.0 CPU target
-against a GPU with DISCO-EB 2.1.
+`modax.target` says which. `cpu_harness/` has Sam Hewson's launcher for an
+unedited DISCO-EB 2.5 and DISCO-CMB 0.2, a build of the Enzyme toolchain
+for an Apple Silicon Mac, and his measurements against a GPU.
 
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:

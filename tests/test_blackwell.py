@@ -18,14 +18,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-# The CUDA compile target: nothing here applies to the CPU one.
-pytest.importorskip("numba_cuda_mlir")
-pytest.importorskip("numba_enzyme")
+from modax._target import TARGET
 
-import modax  # noqa: E402
-
-if modax.target != "cuda":
-    pytest.skip("checks of the CUDA compile target", allow_module_level=True)
+if TARGET != "cuda":
+    pytest.skip(
+        "the CUDA compile target: nothing here applies to the CPU one",
+        allow_module_level=True,
+    )
 
 from numba_cuda_mlir import cuda, tools  # noqa: E402
 from numba_enzyme.cuda import CUDAEnzymeError  # noqa: E402

@@ -2,9 +2,8 @@
 
 The kernels are written against numba-CUDA: ``cuda.jit(device=True)``
 functions over thread-local ``cuda.local.array`` buffers, one trajectory per
-thread. A lane's solve (``run`` in :mod:`modax._generated`) is collective in
-two places only: the warp's votes, and the counts a block of a graph raises
-for its readers. So the same source is also a correct CPU program once those
+thread. Nothing in them is collective -- no shared memory a step depends on,
+no barrier -- so the same source is also a correct CPU program once those
 names mean something there. This module decides the target once, at import,
 and exports the names every other module uses:
 
@@ -16,25 +15,27 @@ and exports the names every other module uses:
     installed CUDA stack with no usable GPU is still the CUDA target, and
     needs ``MODAX_TARGET=cpu`` to run here.
 
-``cuda``, ``types``, ``consteval``, ``DeviceFunction``
-    On CUDA, ``numba_cuda_mlir.cuda``, ``numba_cuda_mlir.types``, its
-    ``consteval`` and its ``MLIRDispatcher`` themselves: the CUDA path differs
-    from one that imported them directly by this indirection and nothing
-    else. On the CPU they are stand-ins with plain-numba meanings:
+``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``
+    On CUDA, numba-cuda-mlir's own: the CUDA path differs from one that
+    imported them directly by this indirection and nothing else. On the CPU
+    they are stand-ins with plain-numba meanings:
 
     ==============================  ======================================
-    ``cuda.jit(device=True)``       ``numba.njit(error_model="numpy")`` of
-                                    the function with its ``consteval``
-                                    rewritten (:mod:`modax._consteval`)
+    ``cuda.jit(device=True)``       ``numba.njit(error_model="numpy")``,
+                                    after unrolling ``consteval`` loops
     ``cuda.local.array(n, dtype)``  a zeroed array on the stack (Enzyme),
                                     ``np.zeros(n, dtype)`` (differences)
     ``cuda.const.array_like(a)``    ``a`` (numba freezes a closed-over array)
     ``cuda.shared.array(s, dtype)`` as ``cuda.local.array``
     ``cuda.blockIdx.x`` etc.        ``0``
     ``cuda.grid(1)``                ``0``
-    ``cuda.activemask()``           ``1``
     ``cuda.ballot_sync(m, p)``      ``1 if p else 0``
     ``cuda.any_sync(m, p)``         ``p``
+    ``cuda.activemask()``           ``1``
+    ``cuda.atomic.add``, ``.exch``  a plain read and write
+    ``cuda.ldcg(a, i)``             ``a[i]``
+    ``cuda.threadfence()``,         nothing
+    ``cuda.nanosleep(ns)``
     ``types``                       ``numba.types``
     ``DeviceFunction``              numba's CPU dispatcher
     ==============================  ======================================
@@ -48,14 +49,19 @@ and exports the names every other module uses:
     warning saying why, where it cannot; ``enzyme`` insists and fails at
     import without it; ``differences`` never tries. CUDA does not read it.
 
-A lane's solve takes its trajectory's index and votes with the other lanes of
-its warp (``cuda.ballot_sync``, ``cuda.any_sync``). On the CPU a warp is one
-lane: a ballot is the lane's own predicate, and the lane's source is the
-same text on both targets. What differs is the entry point, which on CUDA
-finds the index from the thread's and on the CPU is a parallel loop over the
-trajectories (:func:`lane_loop`, :func:`jit_driver`). A graph of blocks runs
-one block after another there, every block after those it reads, so a reader
-finds its upstreams' nodes complete and nothing waits.
+A kernel's lane function takes the index of its trajectory. On the device a
+lane finds that index from its thread's (``cuda.blockIdx``, ``cuda.threadIdx``,
+``cuda.grid``); on the CPU the kernel is a parallel loop that passes it
+(:func:`kernel_lines`), and the lane function is the same text on both
+targets. The blocks of a graph share one launch on the device, where a
+reader waits for the nodes its upstream publishes; here they run one after
+another, each after those it reads, so every wait returns at once and the
+atomics the lanes coordinate through are plain reads and writes.
+
+``consteval`` loops, which numba-cuda-mlir unrolls before it types a
+function, are unrolled here by the same pass, a copy of numba-cuda-mlir
+0.5.1's ``ast_transforms`` under ``modax/_vendor`` with its imports changed
+and nothing else (Apache-2.0, its licence beside it): :func:`_unroll`.
 
 With Enzyme the CPU target's derivatives are those of CUDA: the kernels take
 the same Jacobian writer (``_make_literal_seed_jacobian`` in
@@ -66,8 +72,12 @@ differences the Jacobian is ``make_difference_jacobian`` in
 to rounding over a step, not to rounding, and unable to see past a switch in
 the function the way a derivative does. Both modules say what that costs.
 
-The CPU target computes in double precision only
-(:func:`modax.set_precision`).
+In single precision (``modax.set_precision("single")``) the CPU target makes
+the same changes to numba's typing as the device target makes to
+numba-cuda-mlir's (:func:`install_single_typing`), with the differences that
+function and [`modax._enzyme_cpu`][] record: the sweeps differentiate in
+double, operations on integers alone stay double, and division is IEEE's.
+Finite differences are refused in single precision.
 """
 
 from __future__ import annotations
@@ -183,14 +193,41 @@ N_DRIVER_COLUMNS = (
 """How many entries a lane appends to its local parameter row: :data:`DRIVER_COLUMNS` with finite differences, none with Enzyme."""
 
 
-def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any, Any]:
-    """The CPU meanings of ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``."""
+def _unroll(function: Callable[..., Any]) -> Callable[..., Any]:
+    """``function`` with its ``consteval`` loops unrolled and values made constants.
+
+    numba-cuda-mlir's own passes (:mod:`modax._vendor.ast_transforms`), run
+    when the function is decorated. There they run when it first compiles, so
+    a function nothing calls may unroll to an empty body, or leave an empty
+    branch: each gets a ``pass``.
+    """
+    import ast
+
+    from modax._vendor import ast_transforms as passes
+
+    tree = passes.get_function_ast(function)
+    if tree is None:
+        return function
+    context = passes.TransformContext(
+        func=function, targetoptions={"experimental_ast_transforms": True}
+    )
+    tree, modified = passes.create_default_pipeline().run(tree, context)
+    if not modified:
+        return function
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.If, ast.For, ast.While, ast.With)):
+            if not node.body:
+                node.body = [ast.Pass()]
+    ast.fix_missing_locations(tree)
+    return passes.recompile_function(function, tree, context.stored_values)
+
+
+def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
+    """The CPU meanings of ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``."""
     from numba import njit
     from numba import types as numba_types
     from numba.core.registry import CPUDispatcher
     from numba.core.typing.templates import Signature as NumbaSignature
-
-    from modax._consteval import consteval, rewrite, uses_consteval
 
     # CUDA arithmetic is IEEE: a division by zero is an infinity the step
     # controller rejects, not an exception. numba's default error model would
@@ -234,10 +271,6 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any, Any]:
         return 0
 
     @device
-    def activemask():
-        return 1
-
-    @device
     def ballot_sync(mask, predicate):
         return 1 if predicate else 0
 
@@ -245,62 +278,108 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any, Any]:
     def any_sync(mask, predicate):
         return predicate
 
-    def jit(*args: Any, **options: Any) -> Any:
-        """``cuda.jit``: ``njit`` of the function with its ``consteval`` rewritten.
+    @device
+    def activemask():
+        return 1
 
-        The CUDA options (``device``, ``inline``, ``max_registers``,
-        ``experimental_ast_transforms``) mean nothing here. The rewrite
-        happens now, not at the first call, so a function that unrolls with
-        ``consteval`` sees its closure as it is when it is decorated.
+    # One lane runs at a time against a given row of a shared array (see
+    # :func:`kernel_lines`), so an atomic is the plain operation and a fence
+    # or a wait has nothing to order.
+    @device
+    def atomic_add(array, index, value):
+        old = array[index]
+        array[index] = old + value
+        return old
+
+    @device
+    def atomic_exch(array, index, value):
+        old = array[index]
+        array[index] = value
+        return old
+
+    @device
+    def ldcg(array, index):
+        return array[index]
+
+    @device
+    def threadfence():
+        return None
+
+    @device
+    def nanosleep(nanoseconds):
+        return None
+
+    def names_consteval(function: Any) -> bool:
+        """Whether ``function``'s module or closure holds ``consteval``, which is when numba-cuda-mlir unrolls unasked."""
+        marker = globals().get("consteval")
+        if any(value is marker for value in function.__globals__.values()):
+            return True
+        for cell in function.__closure__ or ():
+            try:
+                if cell.cell_contents is marker:
+                    return True
+            except ValueError:
+                pass
+        return False
+
+    def jit(*args: Any, **options: Any) -> Any:
+        """``cuda.jit``: ``njit``, whatever CUDA options (``device``, ``inline``, ``max_registers``) it was given.
+
+        The function's ``consteval`` loops are unrolled first, with
+        numba-cuda-mlir's own pass (:func:`_unroll`), when
+        ``experimental_ast_transforms`` is true or, left unsaid, when the
+        function can see ``consteval``.
         """
 
-        def decorate(function: Any) -> Any:
+        def compiled(function: Any) -> Any:
             if isinstance(function, CPUDispatcher):
                 return function
-            if uses_consteval(function):
-                function = rewrite(function)
-            return device(function)
+            unroll = options.get("experimental_ast_transforms")
+            if unroll is None:
+                unroll = names_consteval(function)
+            return device(_unroll(function) if unroll else function)
 
         if len(args) == 1 and callable(args[0]) and not options:
-            return decorate(args[0])
-        return decorate
+            return compiled(args[0])
+        return compiled
 
     name = f"{__name__}.cuda"
     namespace: Any = _pytypes.ModuleType(name)
     local: Any = _pytypes.ModuleType(f"{name}.local")
     const: Any = _pytypes.ModuleType(f"{name}.const")
-    local.array = local_array
-    const.array_like = array_like
-    namespace.local = local
-    namespace.const = const
+    local.array = local_array  # type: ignore[attr-defined]
+    const.array_like = array_like  # type: ignore[attr-defined]
+    namespace.local = local  # type: ignore[attr-defined]
+    namespace.const = const  # type: ignore[attr-defined]
     # modules, so that numba resolves ``cuda.blockIdx.x`` to the constant
     for index_name in ("blockIdx", "threadIdx", "blockDim", "shared"):
         index: Any = _pytypes.ModuleType(f"{name}.{index_name}")
-        index.x = 0
+        index.x = 0  # type: ignore[attr-defined]
         setattr(namespace, index_name, index)
         sys.modules[index.__name__] = index
-    namespace.shared.array = local_array
-    namespace.grid = grid
-    namespace.activemask = activemask
-    namespace.ballot_sync = ballot_sync
-    namespace.any_sync = any_sync
-    namespace.jit = jit
+    namespace.shared.array = local_array  # type: ignore[attr-defined]
+    namespace.grid = grid  # type: ignore[attr-defined]
+    namespace.ballot_sync = ballot_sync  # type: ignore[attr-defined]
+    namespace.any_sync = any_sync  # type: ignore[attr-defined]
+    namespace.activemask = activemask  # type: ignore[attr-defined]
+    namespace.ldcg = ldcg  # type: ignore[attr-defined]
+    namespace.threadfence = threadfence  # type: ignore[attr-defined]
+    namespace.nanosleep = nanosleep  # type: ignore[attr-defined]
+    atomic: Any = _pytypes.ModuleType(f"{name}.atomic")
+    atomic.add = atomic_add  # type: ignore[attr-defined]
+    atomic.exch = atomic_exch  # type: ignore[attr-defined]
+    namespace.atomic = atomic  # type: ignore[attr-defined]
+    sys.modules[atomic.__name__] = atomic
+    namespace.jit = jit  # type: ignore[attr-defined]
     # "a solve can run here", which is what callers ask it for
-    namespace.is_available = lambda: True
-    namespace.to_device = np.ascontiguousarray
+    namespace.is_available = lambda: True  # type: ignore[attr-defined]
+    namespace.to_device = np.ascontiguousarray  # type: ignore[attr-defined]
     # numba resolves a module's attributes at compile time only for modules it
     # can find again by name.
     sys.modules[name] = namespace
     sys.modules[local.__name__] = local
     sys.modules[const.__name__] = const
-    return (
-        namespace,
-        numba_types,
-        CPUDispatcher,
-        numba_types.Type,
-        NumbaSignature,
-        consteval,
-    )
+    return namespace, numba_types, CPUDispatcher, numba_types.Type, NumbaSignature
 
 
 if TYPE_CHECKING or TARGET == "cuda":
@@ -310,23 +389,16 @@ if TYPE_CHECKING or TARGET == "cuda":
     from numba_cuda_mlir.numba_cuda.types import Type
     from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 else:
-    cuda, types, DeviceFunction, Type, Signature, consteval = _cpu_namespace()
+    cuda, types, DeviceFunction, Type, Signature = _cpu_namespace()
+
+    def consteval(value: Any) -> Any:
+        """The marker ``cuda.jit(experimental_ast_transforms=True)`` unrolls; never called."""
+        raise RuntimeError("consteval outside a function compiled with AST transforms")
 
 
 def available() -> bool:
     """Whether a solve can run here: a CUDA device is present, or the target is the CPU."""
     return bool(cuda.is_available())  # ty: ignore[unresolved-attribute]
-
-
-def device_return_type(function: Any, argument_types: tuple[Any, ...]) -> Any:
-    """The type a device function returns for arguments of ``argument_types``."""
-    if TARGET == "cuda":
-        return function.compile_device(argument_types).signature.return_type
-    function.compile(tuple(argument_types))
-    return function.overloads[tuple(argument_types)].signature.return_type
-
-
-# --- the CPU launch ---------------------------------------------------------------------
 
 
 def _claim_next() -> Any:
@@ -347,13 +419,22 @@ def _claim_next() -> Any:
     return claim
 
 
-def serial() -> bool:
-    """Whether the CPU launch runs its trajectories in one thread (``MODAX_SERIAL``)."""
-    return bool(os.environ.get(_SERIAL_ENV_VAR))
+def device_return_type(function: Any, argument_types: tuple[Any, ...]) -> Any:
+    """The type a device function returns for arguments of ``argument_types``."""
+    if TARGET == "cuda":
+        return function.compile_device(argument_types).signature.return_type
+    function.compile(tuple(argument_types))
+    return function.overloads[tuple(argument_types)].signature.return_type
 
 
-def lane_loop(count: str, call: str, tag: str = "") -> list[str]:
-    """Source lines of one block's CPU launch: ``call`` for every lane ``i`` below ``count``.
+def kernel_lines(parameters: str, loops: list[tuple[str, str]]) -> list[str]:
+    """The source of a kernel's CPU form, ``kernel(parameters)``: a parallel loop over each ensemble.
+
+    ``loops`` holds, for each ensemble in turn, the expression of its size
+    and the call that integrates its trajectory ``i``. On the device a lane
+    finds ``i`` from its thread's index; here the loop passes it. The
+    ensembles of a graph run one after another, each after those it reads,
+    so a reader finds every node it waits for already published.
 
     Trajectories take very different numbers of steps, and numba's default
     threading layer hands each thread a fixed share of a loop, so a loop over
@@ -361,47 +442,122 @@ def lane_loop(count: str, call: str, tag: str = "") -> list[str]:
     share. The loop is therefore over the threads, each of which claims the
     next unclaimed trajectory from a shared counter until none is left.
     :func:`run_ensemble` runs it with ``numba.parallel_chunksize(1)``, so that
-    each thread gets one iteration. ``tag`` tells the loops of one function
-    apart.
+    each thread gets one iteration.
 
     An exception raised inside the parallel loop is lost, and with it whatever
     the thread had left to do. Device code raises none of its own, but numba's
     bounds checking does (``NUMBA_BOUNDSCHECK=1``), so an out-of-bounds index
     in a kernel shows up only when the loop is serial: ``MODAX_SERIAL=1`` makes
-    it one, for debugging. Without bounds checking such an index reads or
-    writes whatever is there, as it does on the device.
+    it one, for debugging.
+
+    Compile the function with :func:`jit_kernel`, with :func:`kernel_names`
+    among its globals.
     """
-    if serial():
-        return [f"    for i in range({count}):", f"        {call}"]
-    return [
-        f"    n{tag} = {count}",
-        f"    counter{tag} = np.zeros(1, np.int64)",
-        f"    for thread{tag} in prange(min(n{tag}, get_num_threads())):",
-        "        while True:",
-        f"            i = claim(counter{tag})",
-        f"            if i >= n{tag}:",
-        "                break",
-        f"            {call}",
-    ]
+    lines = [f"def kernel({parameters}):"]
+    for k, (size, call) in enumerate(loops):
+        lines.append(f"    n_{k} = {size}")
+        if os.environ.get(_SERIAL_ENV_VAR):
+            lines += [f"    for i in range(n_{k}):", f"        {call}"]
+            continue
+        lines += [
+            f"    counter_{k} = np.zeros(1, np.int64)",
+            f"    for thread in prange(min(n_{k}, get_num_threads())):",
+            "        while True:",
+            f"            i = claim_next(counter_{k})",
+            f"            if i >= n_{k}:",
+            "                break",
+            f"            {call}",
+        ]
+    return lines
 
 
-def driver_names() -> dict[str, Any]:
-    """The names :func:`lane_loop`'s lines use."""
+def kernel_names() -> dict[str, Any]:
+    """The names :func:`kernel_lines` uses."""
     from numba import get_num_threads, prange
 
     return {
         "np": np,
         "prange": prange,
         "get_num_threads": get_num_threads,
-        "claim": _claim_next(),
+        "claim_next": _claim_next(),
     }
 
 
-def jit_driver(driver: Callable[..., None]) -> Callable[..., None]:
-    """Compile a CPU entry point made of :func:`lane_loop` lines."""
+def jit_kernel(kernel: Callable[..., None]) -> Any:
+    """Compile a kernel written by :func:`kernel_lines`."""
     from numba import njit
 
-    return njit(parallel=not serial(), error_model="numpy")(driver)
+    parallel = not os.environ.get(_SERIAL_ENV_VAR)
+    return njit(parallel=parallel, error_model="numpy")(kernel)
+
+
+def install_single_typing() -> None:
+    """Make numba type everything real as float32: the CPU form of ``modax._precision._install_single_typing``.
+
+    The same changes, but for one noted below, made to numba itself where the CUDA target makes
+    them to the copy of numba inside numba-cuda-mlir: a Python float and a
+    NumPy float64 scalar are float32, an integer meeting a float32 converts
+    to float32, ``float(i)`` is float32, and a float32 unifies with an integer
+    to float32. They hold for every
+    function numba compiles in the process afterwards, modax's or not. The
+    link options of the device (approximate division, denormals flushed)
+    have no counterpart here: a division is IEEE's.
+    """
+    import importlib
+
+    from numba.core import types as nb
+    from numba.core.typeconv.rules import default_type_manager
+    from numba.core.typing import templates
+    from numba.core.typing.context import BaseContext
+    from numba.core.typing.typeof import typeof_impl
+
+    @typeof_impl.register(float)
+    def _typeof_float(val, c):
+        return nb.float32
+
+    @typeof_impl.register(np.float64)
+    def _typeof_np_float64(val, c):
+        return nb.float32
+
+    for integer in (
+        nb.int8, nb.int16, nb.int32, nb.int64,
+        nb.uint8, nb.uint16, nb.uint32, nb.uint64, nb.boolean,
+    ):  # fmt: skip
+        default_type_manager.set_safe_convert(integer, nb.float32)
+        # Not also made an unsafe conversion to float64, as on the device: a
+        # sweep differentiates in float64 (modax._enzyme_cpu), so an integer
+        # does meet one here, and must still become one. Against a float32
+        # the float32 signature wins without it, needing no promotion.
+
+    # The device's patch also makes the integer-only operations that return
+    # float64 (``i / n``, ``math.sqrt(i)``, ``math.atan2(i, j)``) return
+    # float32. numba's lowering of them returns a double whatever their
+    # templates say, so here they stay float64, and widen what they meet until
+    # it is stored: a difference from the device in the last bits of such an
+    # expression, where a kernel has one. ``float(i)`` does convert.
+    builtins: Any = importlib.import_module("numba.core.typing.builtins")
+    float_generic = builtins.Float.generic
+
+    def generic(self, args, kws):
+        sig = float_generic(self, args, kws)
+        if (
+            sig is not None
+            and sig.return_type == nb.float64
+            and sig.args[0] != nb.float64
+        ):
+            sig = templates.signature(nb.float32, *sig.args)
+        return sig
+
+    builtins.Float.generic = generic
+    unify = BaseContext.unify_pairs
+
+    def unify_pairs(self, first, second):
+        out = unify(self, first, second)
+        if out == nb.float64 and nb.float64 not in (first, second):
+            out = nb.float32
+        return out
+
+    BaseContext.unify_pairs = unify_pairs
 
 
 # One launch at a time: numba's workqueue threading layer aborts the process
@@ -411,7 +567,7 @@ _LAUNCH_LOCK = threading.Lock()
 
 
 def run_ensemble(driver: Callable[..., None], *args: Any) -> None:
-    """Call a CPU entry point, one iteration of its loops to a thread."""
+    """Call a CPU kernel, one iteration of each of its loops to a thread."""
     import numba
 
     with _LAUNCH_LOCK, numba.parallel_chunksize(1):

@@ -209,13 +209,10 @@ def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tange
     side, a save hook or a block's outputs. The sensitivity right-hand side
     ``J_y s_b + J_p dp_b`` is the sweep seeded with ``(s_b, 0, dp_b)``.
     Building it from unit columns would cost ``n_vars + 1`` sweeps.
-
-    On the CPU target the sweep is :mod:`modax._enzyme_cpu`'s, or a central
-    difference (:mod:`modax._differences`), behind the same call.
     """
     if TARGET == "cpu":
         if CPU_DERIVATIVES == "enzyme":
-            return _enzyme_cpu.make_tangent(as_cuda_device(fn), n_outputs)
+            return _enzyme_cpu.make_tangent(fn, n_outputs, n_vars, n_params)
         return _differences.difference_tangent(fn, n_outputs, n_vars, n_params)
     # For the kernel's own target (compile_target), so the two link on Blackwell.
     return jvp(
@@ -241,7 +238,7 @@ def make_second_tangent(
     """
     if TARGET == "cpu":
         if CPU_DERIVATIVES == "enzyme":
-            return _enzyme_cpu.make_second_tangent(as_cuda_device(fn), n_outputs)
+            return _enzyme_cpu.make_second_tangent(fn, n_outputs, n_vars, n_params)
         return _differences.difference_second_tangent(fn, n_outputs, n_vars, n_params)
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()

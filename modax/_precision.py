@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from modax._target import TARGET
+from modax._target import CPU_DERIVATIVES, TARGET, install_single_typing
 from modax._target import types as _types
 
 # Read by kernel code at compile time, like ``np.float64`` itself: the NumPy scalar type and the
@@ -34,12 +34,20 @@ def set_precision(precision: str) -> None:
     too, a float32 division is within 2 ulp instead of exact, and denormals
     flush to zero.
 
-    The CPU target (:mod:`modax._target`) computes in double precision only.
+    On the CPU target (:mod:`modax._target`) the states, the steps and the
+    error control are float32 too, by the same changes to plain numba's
+    typing, with three differences from the device. Enzyme's sweeps
+    differentiate in double and round the result
+    (:mod:`modax._enzyme_cpu`), an operation on integers only stays double
+    (``i / n``, ``math.sqrt(i)``), and a division is IEEE's. Finite
+    differences are too coarse in float32, so single precision needs Enzyme
+    there.
 
     Raises:
         ValueError: ``precision`` is neither name.
         RuntimeError: A kernel was already built in the other precision.
-        NotImplementedError: Single precision on the CPU target.
+        NotImplementedError: Single precision on the CPU target with finite
+            differences for derivatives.
     """
     global _single
     if precision not in ("double", "single"):
@@ -47,10 +55,10 @@ def set_precision(precision: str) -> None:
     want = precision == "single"
     if want == _single:
         return
-    if want and TARGET == "cpu":
+    if want and TARGET == "cpu" and CPU_DERIVATIVES != "enzyme":
         raise NotImplementedError(
-            "the CPU target computes in double precision only: plain numba types "
-            "a real constant as float64, and its Enzyme sweeps take float64 arrays"
+            "single precision on the CPU target needs Enzyme's derivatives: a "
+            "finite difference in float32 keeps about three digits"
         )
     if _built:
         raise RuntimeError(
@@ -109,6 +117,9 @@ def _install_single_typing() -> None:
     an integer meeting a float32 converts to float32 instead of promoting
     both to float64.
     """
+    if TARGET == "cpu":
+        install_single_typing()
+        return
     from numba_cuda_mlir.numba_cuda import types
     from numba_cuda_mlir.numba_cuda.typeconv.rules import default_type_manager as tm
     from numba_cuda_mlir.numba_cuda.typing.typeof import typeof_impl

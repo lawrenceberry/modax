@@ -770,11 +770,10 @@ def _lanes(n_trajectories: int) -> int:
     full warp leaves SMs idle anyway, and its lanes run faster in more warps
     of fewer lanes each: an ensemble of a hundred trajectories of a large
     stiff system solves 16 percent faster in warps of 8. Each lane's
-    arithmetic is its own, so the results do not change. The CPU target has
-    no blocks, and the count means nothing there.
+    arithmetic is its own, so the results do not change.
     """
     if TARGET == "cpu":
-        return DEFAULT_TRAJECTORIES_PER_BLOCK
+        return DEFAULT_TRAJECTORIES_PER_BLOCK  # a lane is a loop iteration: nothing to size
     from numba_cuda_mlir import cuda
 
     sms = cuda.get_current_device().MULTIPROCESSOR_COUNT  # ty: ignore[unresolved-attribute]

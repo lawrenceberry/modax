@@ -529,23 +529,27 @@ def _cpu_call(
     The same contract as the CUDA custom call: the arrays arrive as given, the
     scalars are interleaved by ``input_kinds``, and the outputs are allocated
     here for the kernel to fill. They are zeroed, since a kernel need not write
-    an output it has no use for (the hook rows of an unhooked solve).
+    an output it has no use for (the hook rows of an unhooked solve), and an
+    output that aliases an input on the device (the counts of a graph's
+    nodes) starts from zeros there too.
     """
     from modax._target import run_ensemble
 
-    f64, i32 = list(scalar_f64_values), list(scalar_i32_values)
+    reals, i32 = list(scalar_f64_values), list(scalar_i32_values)
 
     def host(*arrays: np.ndarray) -> tuple[np.ndarray, ...]:
         # Contiguous copies: XLA hands out read-only views, which numba types
         # differently and would compile a second specialisation for.
         pending = [np.array(a, order="C") for a in arrays]
-        scalars_f64, scalars_i32 = list(f64), list(i32)
+        scalars_real, scalars_i32 = list(reals), list(i32)
         args: list[object] = []
         for kind in input_kinds:
             if kind == ABI_ARRAY:
                 args.append(pending.pop(0))
             elif kind == ABI_SCALAR_F64:
-                args.append(float(scalars_f64.pop(0)))
+                args.append(float(scalars_real.pop(0)))
+            elif kind == ABI_SCALAR_F32:
+                args.append(np.float32(scalars_real.pop(0)))
             else:
                 args.append(np.int32(scalars_i32.pop(0)))
         outputs = [np.zeros(spec.shape, spec.dtype) for spec in output_specs]

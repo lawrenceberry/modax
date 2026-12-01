@@ -30,8 +30,12 @@ changes: `modax.solve`, blocks, `jax.jvp`, `jax.jacfwd`, `jax.grad` and
 
 ## Differences from a GPU
 
-- **Double precision only.** `modax.set_precision("single")` raises on the
-  CPU target.
+- **Single precision differentiates in double.** With
+  `modax.set_precision("single")` the states, the steps and the error
+  control are float32 as on a GPU, but Enzyme's sweeps widen their
+  arguments, differentiate in double and round the result. An operation on
+  integers only (`i / n`, `math.sqrt(i)`) also stays double, and a division
+  is IEEE's. With finite differences single precision raises.
 - **Step sequences differ in the last digits.** The arithmetic is IEEE on
   both targets, but the math library and the contraction of products and
   sums into FMAs differ, so a solve agrees with a GPU's to its tolerance
@@ -94,8 +98,9 @@ def helper(y, out):
 
 `modax.device.real_type()` is the numba type of a real in the precision in
 force, and `modax.device.available()` says whether a solve can run here.
-On the CPU target `cuda.jit` rewrites `consteval` when it decorates the
-function, so the values a `consteval` expression reads must exist by then.
+On the CPU target `cuda.jit` unrolls `consteval` when it decorates the
+function, with a copy of numba-cuda-mlir's own pass, so the values a
+`consteval` expression reads must exist by then.
 
 ## Debugging
 

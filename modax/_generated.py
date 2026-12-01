@@ -59,9 +59,9 @@ from modax._target import (
     TARGET,
     consteval,
     cuda,
-    driver_names,
-    jit_driver,
-    lane_loop,
+    jit_kernel,
+    kernel_lines,
+    kernel_names,
     types,
 )
 from modax._target import DeviceFunction as MLIRDispatcher
@@ -2161,9 +2161,8 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
         f"{published or 'hist, accepted_out'}, accepted_out, times_all)"
     )
     if TARGET == "cpu":
-        # the same arguments, and a parallel loop over the lanes in place of the threads
-        lines = [f"def kernel({params}):", *lane_loop("y0.shape[0]", call)]
-        return exec_source("kernel", lines, {"run": run, **driver_names()})
+        lines = kernel_lines(params, [("y0.shape[0]", call)])
+        return exec_source("kernel", lines, {"run": run, **kernel_names()})
     lines = [
         f"def kernel({params}):",
         f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
@@ -2196,8 +2195,7 @@ def _build(system: System, n_params: int, options):
 
 def _jit_kernel(kernel, options):
     if TARGET == "cpu":
-        # ``cache=True`` keeps nothing here: the cache is numba-cuda-mlir's
-        return jit_driver(kernel)
+        return jit_kernel(kernel)
     from modax._kernel_cache import enable_content_cache
 
     jit_options: dict[str, Any] = (
@@ -2242,14 +2240,7 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     block's outputs. The last block's options
     supply the register cap. The kernel reads its block size from the launch,
     so one kernel serves every size.
-
-    On the CPU target the kernel takes the same arguments and runs the blocks
-    one after another, each a parallel loop over its lanes. A reader then
-    finds its upstreams' rows of the table complete, so no lane raises a
-    count or waits on one.
     """
-    if TARGET == "cpu":
-        return _make_cpu_graph_kernel(systems, n_params, options)
     runs: dict[str, Any] = {"cuda": cuda}
     header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
     outputs = ["nodes", "count"]
@@ -2263,6 +2254,9 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         "    row_0 = 0",
     ]
     branches: list[str] = []
+    # the CPU's form: each block's row of the table, then a loop over its lanes
+    table_rows = ["    row_0 = 0"]
+    loops: list[tuple[str, str]] = []
     for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
         plan, meth, fn = _build(system, n, opts)
         reads, publishes = plan.m > 0, system.outputs is not None
@@ -2285,51 +2279,25 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
             f"nodes[row_{k}:], count[row_{k}:]" if publishes else f"hist_{k}, acc_{k}"
         )
         progress = "count" if reads else f"acc_{k}"
+        arguments = (
+            f"y0_{k}, t_{k}, p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, "
+            f"{table}, {', '.join(outs)}, {written}, {progress}, "
+            f"{f'g_{k}' if system.dense_nodes else f't_{k}'}"
+        )
         branches += [
             f"    if b >= start_{k} and b < start_{k + 1}:",
-            f"        run_{k}((b - start_{k}) * tpb + cuda.threadIdx.x, y0_{k}, t_{k},",
-            f"              p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, {table},",
-            f"              {', '.join(outs)}, {written}, {progress}, "
-            f"{f'g_{k}' if system.dense_nodes else f't_{k}'})",
+            f"        run_{k}((b - start_{k}) * tpb + cuda.threadIdx.x, {arguments})",
         ]
-    body = bounds + branches
-    lines = [f"def kernel({', '.join(header + outputs)}):", *body]
+        table_rows.append(bounds[-1])
+        loops.append((f"y0_{k}.shape[0]", f"run_{k}(i, {arguments})"))
+    if TARGET == "cpu":
+        first, *loop_lines = kernel_lines(", ".join(header + outputs), loops)
+        lines = [first, *table_rows, *loop_lines]
+        runs.update(kernel_names())
+    else:
+        lines = [f"def kernel({', '.join(header + outputs)}):", *bounds, *branches]
     kernel = exec_source("kernel", lines, runs)
     return _jit_kernel(kernel, options[-1])
-
-
-def _make_cpu_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
-    """:func:`make_graph_kernel` for the CPU: its arguments, the blocks one after another."""
-    runs: dict[str, Any] = driver_names()
-    header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
-    outputs = ["nodes", "count"]
-    body = ["    row_0 = 0"]
-    for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
-        plan, meth, fn = _build(system, n, opts)
-        reads, publishes = plan.m > 0, system.outputs is not None
-        runs[f"run_{k}"] = _make_run(plan, opts, meth, fn)
-        header += [f"y0_{k}", f"t_{k}", f"p_{k}", f"w_{k}", f"trows_{k}"]
-        if reads:
-            header.append(f"rows_{k}")
-        if system.dense_nodes:
-            header.append(f"g_{k}")
-        outs = [f"hist_{k}", f"acc_{k}", f"rej_{k}", f"loop_{k}", f"hook_{k}"]
-        outputs += outs
-        table = f"nodes, rows_{k}" if reads else f"hist_{k}, acc_{k}"
-        written = (
-            f"nodes[row_{k}:], count[row_{k}:]" if publishes else f"hist_{k}, acc_{k}"
-        )
-        call = (
-            f"run_{k}(i, y0_{k}, t_{k}, p_{k}, dt0, rtol, atol, max_steps, trows_{k}, "
-            f"w_{k}, {table}, {', '.join(outs)}, {written}, acc_{k}, "
-            f"{f'g_{k}' if system.dense_nodes else f't_{k}'})"
-        )
-        body += lane_loop(f"y0_{k}.shape[0]", call, tag=f"_{k}")
-        body.append(
-            f"    row_{k + 1} = row_{k}" + (f" + y0_{k}.shape[0]" if publishes else "")
-        )
-    lines = [f"def kernel({', '.join(header + outputs)}):", *body]
-    return jit_driver(exec_source("kernel", lines, runs))
 
 
 @functools.cache

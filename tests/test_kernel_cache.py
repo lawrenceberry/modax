@@ -3,13 +3,13 @@
 import numpy as np
 import pytest
 
-# The cache is numba-cuda-mlir's, keyed here; the CPU target has none.
-pytest.importorskip("numba_cuda_mlir.caching")
+from modax._target import TARGET
 
-import modax  # noqa: E402
-
-if modax.target != "cuda":
-    pytest.skip("the CPU target keeps no kernel cache", allow_module_level=True)
+if TARGET != "cuda":
+    pytest.skip(
+        "the cache is numba-cuda-mlir's, keyed here; the CPU target has none",
+        allow_module_level=True,
+    )
 
 from modax._kernel_cache import content_digest  # noqa: E402
 

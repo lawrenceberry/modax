@@ -13,7 +13,7 @@ import pytest
 
 import modax
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
-from modax._target import cuda
+from modax._target import TARGET, cuda
 
 requires_cuda = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 
@@ -69,7 +69,7 @@ def _stack_kernel(words: int):
 
 
 @requires_cuda
-@pytest.mark.skipif(modax.target != "cuda", reason="a CUDA launch's occupancy")
+@pytest.mark.skipif(TARGET != "cuda", reason="reads the GPU's cache and SM count")
 def test_a_launch_keeps_the_resident_stacks_in_l2():
     """Lanes whose stacks would overflow L2 run in fewer blocks per SM, and the blocks that remain fit.
 

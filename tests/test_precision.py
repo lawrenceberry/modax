@@ -7,7 +7,8 @@ import textwrap
 import pytest
 
 import modax
-from modax._target import cuda  # noqa: E402
+from modax import _target
+from modax._target import cuda
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 
@@ -67,7 +68,10 @@ SINGLE = textwrap.dedent(
 )
 
 
-@pytest.mark.skipif(modax.target != "cuda", reason="the CPU target is double only")
+@pytest.mark.skipif(
+    _target.TARGET == "cpu" and _target.CPU_DERIVATIVES != "enzyme",
+    reason="single precision on the CPU target needs Enzyme",
+)
 def test_single_precision_in_a_process_of_its_own():
     done = subprocess.run(
         [sys.executable, "-c", SINGLE], capture_output=True, text=True, timeout=900

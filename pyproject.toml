@@ -8,7 +8,7 @@ authors = [{ name = "Lawrence Berry", email = "lawrenceberry@outlook.com" }]
 # PEP 639: an SPDX expression and the files themselves, rather than the old
 # free-text field and License classifier. Needs the setuptools pinned below.
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "modax/_vendor/ast_transforms/LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA",
@@ -188,6 +188,18 @@ changelog_file = "CHANGELOG.md"
 include = ["modax*"]
 exclude = ["reference*", "tests*", "benchmarks*"]
 
+[tool.setuptools.package-data]
+# Apache-2.0 asks that the licence travel with the vendored files.
+"modax._vendor.ast_transforms" = ["LICENSE"]
+
+[tool.ruff]
+# numba-cuda-mlir's AST transforms, kept as NVIDIA wrote them but for their
+# import paths (modax/_vendor): not formatted, linted or type checked here.
+# cpu_harness holds the scripts and records of the CPU target's measurements,
+# kept as they ran.
+extend-exclude = ["modax/_vendor", "cpu_harness"]
+force-exclude = true
+
 [tool.ruff.lint]
 # On top of the default `select`, enable imports sorting
 extend-select = ["I"]
@@ -197,6 +209,8 @@ extend-select = ["I"]
 # are baselines and worked problems, not the thing under test.
 source = ["modax"]
 branch = true
+# Vendored, and run by the CPU target only.
+omit = ["modax/_vendor/*"]
 
 [tool.coverage.report]
 exclude_also = [
@@ -216,6 +230,7 @@ exclude_also = [
 # neither of which ships type information, so the diagnostics there are about
 # the type checker's view of other people's libraries rather than this code.
 include = ["modax"]
+exclude = ["modax/_vendor"]
 
 [tool.ty.rules]
 # numba-cuda-mlir assembles `cuda.local`, `cuda.const` and `cuda.shared` onto

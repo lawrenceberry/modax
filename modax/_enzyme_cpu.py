@@ -29,9 +29,19 @@ The calling conventions are modax's, the same as the finite differences of
 ``tangent(out, y, t, p, dy, dt, dp)`` and
 ``second(out, y, t, p, u_y, u_t, u_p, v_y, v_t, v_p, w_y, w_t, w_p)``, one
 direction per call. ``y`` and ``p`` may be longer than what ``f`` reads (a
-caller passes its augmented state, and the launch's parameter row carries
-:data:`N_DRIVER_COLUMNS <modax._target.N_DRIVER_COLUMNS>` more columns); the
-directions need cover only what it reads.
+caller passes its augmented state, and with finite differences the launch's
+parameter row carries :data:`N_DRIVER_COLUMNS <modax._target.N_DRIVER_COLUMNS>`
+more columns); the directions need cover only what it reads.
+
+In single precision the sweeps still differentiate in double: the kernel's
+float32 arguments are widened into stack arrays, the derivative is taken of
+the function called with float64 arguments, and the result is rounded to float32
+(:func:`_widening`). The device differentiates in float32. The reason is
+DISCO-EB's baryon sound speed, whose time derivative, about 1e-17 at
+``a = 2e-7``, is NaN in float32 here (an intermediate overflows) and
+rounding noise of 1e-7 on the device; the NaN stopped every perturbation
+step. ``MODAX_ENZYME_PREPASSES`` runs the device's optimisation passes
+before Enzyme, which did not remove it.
 
 A derivative is built when numba first types a call to it, that is when the
 kernel that uses it compiles, as on CUDA. It is built once per Python
@@ -76,6 +86,7 @@ import numpy as np
 
 TOOLS_ENV_VAR = "MODAX_ENZYME_TOOLS"
 KEEP_ENV_VAR = "MODAX_ENZYME_KEEP"
+PREPASSES_ENV_VAR = "MODAX_ENZYME_PREPASSES"
 _PLUGIN_ENV_VAR = "NUMBA_ENZYME_PLUGIN_PATH"
 _TOOL_NAMES = ("opt", "llvm-link", "llvm-extract")
 _PLUGIN_NAMES = ("LLVMEnzyme-15.dylib", "LLVMEnzyme-15.so")
@@ -563,22 +574,63 @@ class FirstOrder:
     label: str
 
 
+def _real() -> tuple[Any, Any, str, int]:
+    """A sweep's real: numba's type, llvmlite's, its IR spelling and its bytes.
+
+    Double in either precision of the kernels (:mod:`modax._precision`). A
+    derivative's intermediates span more decades than its function's, and
+    which of them leave float32's range depends on the order of the
+    operations, which is the compiler's: DISCO-EB's sound speed has a time
+    derivative that is NaN at its first steps when numba's IR is
+    differentiated in float32, where the device's is finite. So a single
+    precision kernel's sweeps widen their arguments, differentiate in
+    double and round the result (:func:`_single`).
+    """
+    from llvmlite import ir
+    from numba.core import types
+
+    return types.float64, ir.DoubleType(), "double", 8
+
+
+def _single() -> bool:
+    """Whether the kernels, and so a sweep's caller, work in float32."""
+    from modax import _precision
+
+    return _precision.is_single()
+
+
+def _widened(py: Callable[..., Any], n_out: int) -> Callable[..., Any]:
+    """``py(y, t, p)`` returning float64, whatever it computes in: one value for one output, else a tuple."""
+    import numba
+    from numba.core import types
+
+    inner = numba.njit(error_model="numpy")(py)
+    values = ", ".join(f"f8(r[{j}])" for j in range(n_out))
+    source = (
+        "def widened(y, t, p):\n"
+        "    r = inner(y, t, p)\n"
+        f"    return {values if n_out == 1 else '(' + values + ')'}\n"
+    )
+    scope: dict[str, Any] = {"inner": inner, "f8": types.float64}
+    exec(source, scope)  # noqa: S102
+    return scope["widened"]
+
+
 def _array_type() -> Any:
     from numba.core import types
 
-    return types.Array(types.float64, 1, "C")
+    return types.Array(_real()[0], 1, "C")
 
 
 def build_first_order(py: Callable[..., Any], n_out: int) -> FirstOrder:
     """Lower ``py(y, t, p)`` and run Enzyme over it (steps 1 to 3 of the module docstring)."""
     import numba
-    from numba.core import types
 
     label = _label(py)
     record: dict[str, Any] = {"what": "first order", "function": label, "n_out": n_out}
     started = time.perf_counter()
-    arg_types = (_array_type(), types.float64, _array_type())
-    kernel = _lower(py, arg_types, label)
+    arg_types = (_array_type(), _real()[0], _array_type())
+    kernel = _lower(_widened(py, n_out) if _single() else py, arg_types, label)
     if kernel is None:
         # numba-enzyme lowers no one-tuple return: differentiate its element
         inner = numba.njit(error_model="numpy")(py)
@@ -602,6 +654,17 @@ def build_first_order(py: Callable[..., Any], n_out: int) -> FirstOrder:
             "llvm-extract", label, record,
         )  # fmt: skip
         _check_no_allocation((work / "primal.ll").read_text(), label)
+        prepasses = os.environ.get(PREPASSES_ENV_VAR, "")
+        if prepasses:
+            # For experiments: optimise the primal before Enzyme differentiates
+            # it, as numba-enzyme does on the device, where the pipeline is
+            # "default<O3>,function(sroa,instcombine)". Off by default.
+            _run(
+                [str(found.opt), f"-passes={prepasses}", "-S",
+                 str(work / "primal.ll"), "-o", str(work / "primal_opt.ll")],
+                "prepasses", label, record,
+            )  # fmt: skip
+            (work / "primal_opt.ll").replace(work / "primal.ll")
         (work / "driver.ll").write_text(driver_ir)
         _run(
             [str(found.llvm_link), str(work / "primal.ll"), str(work / "driver.ll"),
@@ -627,42 +690,43 @@ def _second_order_ir(first: FirstOrder, entry: str) -> str:
     it along ``v`` in its primal arguments and ``w`` in its directions gives
     the second derivative along ``(u, v)`` plus the first along ``w``.
     """
-    out_type = "double" if first.scalar else f"[{first.n_out} x double]"
+    _, _, R, SIZE = _real()
+    out_type = R if first.scalar else f"[{first.n_out} x {R}]"
     sweep_type = (
-        ("double" if first.scalar else "void")
-        + " (double*, double*, i64, i64, i64, i64, double, double, "
-        + "double*, double*, i64, i64, i64, i64"
+        (R if first.scalar else "void")
+        + f" ({R}*, {R}*, i64, i64, i64, i64, {R}, {R}, "
+        + f"{R}*, {R}*, i64, i64, i64, i64"
         + ("" if first.scalar else f", {out_type}*")
         + ")*"
     )
     arguments = f"""i8* bitcast ({sweep_type} @{first.symbol} to i8*),
-      i32 %dup, double* %y, double* %vy, i32 %dup, double* %uy, double* %wy,
-      i32 %con, i64 %ny, i32 %con, i64 8, i32 %con, i64 %ny, i32 %con, i64 8,
-      i32 %dup, double %t, double %vt, i32 %dup, double %ut, double %wt,
-      i32 %dup, double* %p, double* %vp, i32 %dup, double* %up, double* %wp,
-      i32 %con, i64 %np, i32 %con, i64 8, i32 %con, i64 %np, i32 %con, i64 8"""
+      i32 %dup, {R}* %y, {R}* %vy, i32 %dup, {R}* %uy, {R}* %wy,
+      i32 %con, i64 %ny, i32 %con, i64 {SIZE}, i32 %con, i64 %ny, i32 %con, i64 {SIZE},
+      i32 %dup, {R} %t, {R} %vt, i32 %dup, {R} %ut, {R} %wt,
+      i32 %dup, {R}* %p, {R}* %vp, i32 %dup, {R}* %up, {R}* %wp,
+      i32 %con, i64 %np, i32 %con, i64 {SIZE}, i32 %con, i64 %np, i32 %con, i64 {SIZE}"""
     if first.scalar:
         body = f"""
-  %r = call double (i8*, ...) @__enzyme_fwddiff_second({arguments})
-  store double %r, double* %out, align 8
+  %r = call {R} (i8*, ...) @__enzyme_fwddiff_second({arguments})
+  store {R} %r, {R}* %out, align {SIZE}
   ret void"""
-        declaration = "declare double @__enzyme_fwddiff_second(i8*, ...)"
+        declaration = f"declare {R} @__enzyme_fwddiff_second(i8*, ...)"
     else:
         body = f"""
-  %tmp = alloca {out_type}, align 8
-  %dtmp = alloca {out_type}, align 8
-  store {out_type} zeroinitializer, {out_type}* %tmp, align 8
-  store {out_type} zeroinitializer, {out_type}* %dtmp, align 8
+  %tmp = alloca {out_type}, align {SIZE}
+  %dtmp = alloca {out_type}, align {SIZE}
+  store {out_type} zeroinitializer, {out_type}* %tmp, align {SIZE}
+  store {out_type} zeroinitializer, {out_type}* %dtmp, align {SIZE}
   call void (i8*, ...) @__enzyme_fwddiff_second({arguments},
       i32 %dup, {out_type}* %tmp, {out_type}* %dtmp)
-  %r = load {out_type}, {out_type}* %dtmp, align 8
-  store {out_type} %r, {out_type}* %out, align 8
+  %r = load {out_type}, {out_type}* %dtmp, align {SIZE}
+  store {out_type} %r, {out_type}* %out, align {SIZE}
   ret void"""
         declaration = "declare void @__enzyme_fwddiff_second(i8*, ...)"
     return f"""{first.text}
-define void @{entry}(double* %y, double* %vy, double* %uy, double* %wy,
-                     double %t, double %vt, double %ut, double %wt,
-                     double* %p, double* %vp, double* %up, double* %wp,
+define void @{entry}({R}* %y, {R}* %vy, {R}* %uy, {R}* %wy,
+                     {R} %t, {R} %vt, {R} %ut, {R} %wt,
+                     {R}* %p, {R}* %vp, {R}* %up, {R}* %wp,
                      i64 %ny, i64 %np, {out_type}* %out) {{
 entry:
   %dup = load i32, i32* @enzyme_dup, align 4
@@ -784,12 +848,12 @@ def _check_array(typ: Any, what: str, label: str) -> None:
     if not (
         isinstance(typ, types.Array)
         and typ.ndim == 1
-        and typ.dtype == types.float64
+        and typ.dtype == _real()[0]
         and typ.layout == "C"
     ):
         raise errors.TypingError(
             f"{label}: the CPU Enzyme sweep takes {what} as a contiguous 1-D "
-            f"float64 array, not {typ}"
+            f"{_real()[0]} array, not {typ}"
         )
 
 
@@ -800,7 +864,54 @@ def _check_scalar(typ: Any, what: str, label: str) -> None:
         raise errors.TypingError(f"{label}: {what} must be a number, not {typ}")
 
 
-def make_tangent(fn: Any, n_out: int) -> Callable[..., None]:
+def _widening(
+    sweep: Any, names: tuple[str, ...], n_out: int, n_vars: int, n_params: int
+) -> Callable[..., None]:
+    """``sweep`` for float32 callers: its arguments ``names`` widened to float64, its ``out`` rounded.
+
+    The copies are stack arrays of the function's own sizes, ``n_vars`` and
+    ``n_params``: a caller's ``y`` or ``p`` may be longer than what the
+    function reads, and only that much is copied. Not inlined by numba, so
+    the copies are the callee's and go when it returns.
+    """
+    import numba
+    from numba.core import types
+
+    def size(name: str) -> int:
+        if name == "out":
+            return n_out
+        return n_vars if name.endswith("y") else n_params
+
+    lines = [f"def widened({', '.join(names)}):"]
+    passed = []
+    for name in names:
+        if name.endswith("t") and name != "out":
+            passed.append(f"f8({name})")
+            continue
+        lines.append(f"    {name}_8 = stack({size(name)}, f8)")
+        if name != "out":
+            lines += [
+                f"    for j in range(min({size(name)}, {name}.shape[0])):",
+                f"        {name}_8[j] = {name}[j]",
+            ]
+        passed.append(f"{name}_8")
+    lines += [
+        f"    sweep({', '.join(passed)})",
+        f"    for j in range({n_out}):",
+        "        out[j] = out_8[j]",
+    ]
+    scope: dict[str, Any] = {
+        "sweep": sweep,
+        "stack": make_stack_array(0.0),
+        "f8": types.float64,
+    }
+    exec("\n".join(lines) + "\n", scope)  # noqa: S102
+    return numba.njit(error_model="numpy")(scope["widened"])
+
+
+def make_tangent(
+    fn: Any, n_out: int, n_vars: int = 0, n_params: int = 0
+) -> Callable[..., None]:
     """``tangent(out, y, t, p, dy, dt, dp)``: ``out = Df(y, t, p)[(dy, dt, dp)]``, Enzyme, built on first use."""
     import numba
     from llvmlite import ir
@@ -824,7 +935,8 @@ def make_tangent(fn: Any, n_out: int) -> Callable[..., None]:
         return built, library, symbol
 
     linked = _Lazy(link)
-    f64, i64 = ir.DoubleType(), ir.IntType(64)
+    real, f64, _, _ = _real()
+    i64 = ir.IntType(64)
     p64 = f64.as_pointer()
 
     @intrinsic
@@ -856,8 +968,8 @@ def make_tangent(fn: Any, n_out: int) -> Callable[..., None]:
                     cgutils.unpack_tuple(builder, a.strides)[0],
                 ]  # fmt: skip
 
-            time_value = context.cast(builder, args[2], kinds[2], types.float64)
-            time_direction = context.cast(builder, args[5], kinds[5], types.float64)
+            time_value = context.cast(builder, args[2], kinds[2], real)
+            time_direction = context.cast(builder, args[5], kinds[5], real)
             call = fields(1, 4) + [time_value, time_direction] + fields(3, 6)
             callee = cgutils.get_or_insert_function(
                 builder.module, function_type, symbol
@@ -871,6 +983,10 @@ def make_tangent(fn: Any, n_out: int) -> Callable[..., None]:
 
         return types.void(out, y, t, p, dy, dt, dp), codegen
 
+    if _single():
+        names = ("out", "y", "t", "p", "dy", "dt", "dp")
+        return _widening(sweep, names, n_out, n_vars, n_params)
+
     @numba.njit(inline="always")
     def tangent(out, y, t, p, dy, dt, dp):
         sweep(out, y, t, p, dy, dt, dp)
@@ -878,7 +994,9 @@ def make_tangent(fn: Any, n_out: int) -> Callable[..., None]:
     return tangent
 
 
-def make_second_tangent(fn: Any, n_out: int) -> Callable[..., None]:
+def make_second_tangent(
+    fn: Any, n_out: int, n_vars: int = 0, n_params: int = 0
+) -> Callable[..., None]:
     """``second(out, y, t, p, u_y, u_t, u_p, v_y, v_t, v_p, w_y, w_t, w_p)``: ``D2f[u, v] + Df[w]``, built on first use."""
     import numba
     from llvmlite import ir
@@ -903,7 +1021,8 @@ def make_second_tangent(fn: Any, n_out: int) -> Callable[..., None]:
         return built, library, symbol
 
     linked = _Lazy(link)
-    f64, i64 = ir.DoubleType(), ir.IntType(64)
+    real, f64, _, _ = _real()
+    i64 = ir.IntType(64)
     p64 = f64.as_pointer()
     names = (
         "out",
@@ -942,7 +1061,7 @@ def make_second_tangent(fn: Any, n_out: int) -> Callable[..., None]:
                 return context.make_array(kinds[i])(context, builder, args[i])
 
             def value(i):
-                return context.cast(builder, args[i], kinds[i], types.float64)
+                return context.cast(builder, args[i], kinds[i], real)
 
             callee = cgutils.get_or_insert_function(
                 builder.module, function_type, symbol
@@ -959,6 +1078,9 @@ def make_second_tangent(fn: Any, n_out: int) -> Callable[..., None]:
             return context.get_dummy_value()
 
         return types.void(*arguments), codegen
+
+    if _single():
+        return _widening(sweep, names, n_out, n_vars, n_params)
 
     @numba.njit(inline="always")
     def second(out, y, t, p, u_y, u_t, u_p, v_y, v_t, v_p, w_y, w_t, w_p):

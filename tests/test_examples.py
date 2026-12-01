@@ -39,9 +39,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import modax
-
 jax.config.update("jax_enable_x64", True)
+
+from modax._target import TARGET  # noqa: E402
+
+if TARGET != "cuda":
+    pytest.skip(
+        "the examples' device callbacks are compiled to PTX", allow_module_level=True
+    )
 
 cuda = pytest.importorskip("numba_cuda_mlir.cuda")
 types = pytest.importorskip("numba_cuda_mlir.types")
@@ -81,16 +86,13 @@ def _compile_device(fn):
     """
     if not cuda.is_available():
         pytest.skip("compile_ptx initialises the CUDA driver")
-    if modax.target != "cuda":
-        pytest.skip("PTX is the CUDA target's")
     ptx, _ = cuda.compile_ptx(fn, _DEVICE_SIG, device=True, cc=(8, 0))
     const_bytes = sum(int(n) for n in re.findall(r"\.const .*?\[(\d+)\]", ptx))
     return ptx, const_bytes
 
 
 requires_gpu = pytest.mark.skipif(
-    modax.target != "cuda" or not cuda.is_available(),
-    reason="Enzyme derivatives are device callables",
+    not cuda.is_available(), reason="Enzyme derivatives are device callables"
 )
 
 

@@ -245,8 +245,10 @@ def dense_lu_solver(n_vars: int) -> tuple[MLIRDispatcher, MLIRDispatcher]:
 # computation for LLVM to CSE rather than one per sweep. On a 50-state stiff
 # system that was the difference between 580 ms and 509 ms at N128, on top of
 # the literal seeds. numba-enzyme accepts up to 8 sets per call (its _MAX_DIRECTIONS), so
-# 12 colours take two calls. The CPU target's sweeps take one direction a call.
-SEED_BATCH = 8 if TARGET == "cuda" else 1
+# 12 colours take two calls.
+SEED_BATCH = (
+    8 if TARGET == "cuda" else 1
+)  # Enzyme's CPU entry takes one direction a sweep
 
 
 def _make_literal_seed_jacobian(

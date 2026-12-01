@@ -580,13 +580,23 @@ def test_a_missing_toolchain_falls_back_with_one_warning(tmp_path):
 # --- what the CPU target does not do -----------------------------------------------------
 
 
-def test_single_precision_is_refused():
-    """Plain numba types a real constant as float64, and the Enzyme sweeps take float64 arrays."""
-    import modax
-
-    with pytest.raises(NotImplementedError, match="double precision only"):
-        modax.set_precision("single")
-    assert modax.precision == "double"
+def test_single_precision_needs_enzyme():
+    """A finite difference in float32 keeps about three digits, so it is refused."""
+    code = (
+        "import modax\n"
+        "try:\n"
+        "    modax.set_precision('single')\n"
+        "except NotImplementedError as error:\n"
+        "    assert 'needs Enzyme' in str(error)\n"
+        "    assert modax.precision == 'double'\n"
+        "else:\n"
+        "    raise AssertionError('single precision with finite differences')\n"
+    )
+    env = dict(os.environ, MODAX_TARGET="cpu", MODAX_CPU_DERIVATIVES="differences")
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
 
 
 def test_a_graph_runs_its_blocks_one_after_another():

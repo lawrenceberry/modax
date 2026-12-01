@@ -810,7 +810,7 @@ stiff sensitivity system; this is what to know before touching the code.
   precision installs a patch of numba-cuda-mlir's typing (float literals
   and integer conversions to float32).
 
-### The CPU target (`modax/_target.py`, `modax/_consteval.py`, `modax/_enzyme_cpu.py`, `modax/_differences.py`)
+### The CPU target (`modax/_target.py`, `modax/_vendor/`, `modax/_enzyme_cpu.py`, `modax/_differences.py`)
 
 Without `numba_cuda_mlir` and `numba_enzyme` (macOS has neither), or with
 `MODAX_TARGET=cpu`, the kernels compile with plain numba. `_target.py` decides
@@ -820,24 +820,32 @@ every other module imports from it. On CUDA they are numba-cuda-mlir's own.
 modax's (DISCO-EB), and `modax.target` names the target. Sam Hewson wrote the
 target on v0.5.0's hand-generated kernels (branch `cpu-target-0.5` of
 `sh2099/modax`, merged here), and this is its port to the one generated
-kernel.
+kernel. His own port to v0.7.0, `cpu-target-0.7`, is merged too, and where
+the two ports did the same thing the code is his: `_target.py`, the CPU
+entry points in `_generated.py`, single precision, the vendored `consteval`
+pass, the launcher for an unedited DISCO-EB 2.5 and the measurements in
+`cpu_harness/`. Added to it here are the finite differences, the launch
+lock, `modax.device`, the batched error weights of issue 2 and the CPU
+target's own tests.
 
 - **A lane's `run` is the same text on both targets**
   (`_generated._make_run`). What differs is the entry point, the two
   functions that are generated source anyway. On CUDA `kernel` finds the
   lane from the thread's index. On the CPU it takes the same arguments and
   is a parallel loop that calls `run(i, ...)` for every lane
-  (`_target.lane_loop`, `jit_driver`). A warp is one lane there:
+  (`_target.kernel_lines`, `jit_kernel`). A warp is one lane there:
   `cuda.ballot_sync` is the lane's own predicate and `cuda.any_sync`
   returns it, so `Auto` switches per trajectory and the step sequences
   differ from a GPU's. Keep `run` free of CPU branches: a change there
   that needs one cannot be checked where it matters.
-- **A graph runs its blocks one after another**
-  (`_generated._make_cpu_graph_kernel`), each a parallel loop, in the
-  upstream-first order `solve_blocks` already gives them. A reader finds
-  its upstreams' rows of the table complete, so the runs are built without
-  `writes` and `waits`: no count is raised, nothing sleeps, and the atomics
-  and the inline-PTX fence (`_cuda_extras.py`) are never typed.
+- **A graph runs its blocks one after another** (the CPU branch of
+  `_generated.make_graph_kernel`), each a parallel loop, in the
+  upstream-first order `solve_blocks` already gives them. The runs are the
+  device's, built with the same `writes` and `waits`. A reader finds its
+  upstreams' rows of the table complete, so every wait returns at once, and
+  `cuda.atomic.add`, `cuda.atomic.exch`, `cuda.ldcg`, `cuda.threadfence`
+  and `cuda.nanosleep` are plain stand-ins. `_cuda_extras.py`, the
+  inline-PTX fence, is imported on CUDA only.
 - **Threads claim trajectories** from an atomic counter, since trajectories
   differ widely in cost and numba's default layer splits a loop statically.
   One launch runs at a time (`_target._LAUNCH_LOCK`): numba's workqueue
@@ -848,17 +856,33 @@ kernel.
   the outputs allocated zeroed on the host. It copies the inputs to
   contiguous arrays, since XLA hands out read-only views that numba types
   differently.
-- **`consteval` is rewritten by `_consteval.py`**, a small AST transform of
-  the forms the kernels use: `consteval(expr)`, `name = consteval(expr)`,
-  `for target in consteval(iterable)` and an `if` on the literal that
-  leaves. The CPU `cuda.jit` applies it when it decorates a function whose
-  code names `consteval`, not at the first compile as numba-cuda-mlir does,
-  so such a function sees its closure as it is then, and reads it as
-  globals afterwards. `with consteval():` is not supported.
-- **Double precision only.** `set_precision("single")` raises on the CPU
-  target: plain numba types a real constant as float64, the patch of
-  `_precision.py` is of numba-cuda-mlir's typing, and the Enzyme sweeps
-  take float64 arrays. DISCO-EB sets single precision on CUDA only.
+- **`consteval` is unrolled by numba-cuda-mlir's own pass**, a copy of
+  version 0.5.1's `ast_transforms` package under `modax/_vendor/` (NVIDIA,
+  Apache-2.0, its `LICENSE` beside it and in the wheel) with its import
+  paths changed and nothing else. numba-cuda-mlir has no macOS build, so
+  the CPU target cannot import it. Do not edit, format or lint those files:
+  ruff, ty and coverage exclude them. The CPU `cuda.jit` runs the pass
+  (`_target._unroll`) when it is given `experimental_ast_transforms=True`
+  or, left unsaid, when the function's globals or closure hold `consteval`,
+  which is numba-cuda-mlir's rule. It runs when the function is decorated,
+  not at the first compile, so such a function sees its closure as it is
+  then. Bump the copy with numba-cuda-mlir: a form the newer pass accepts
+  would otherwise compile on CUDA and fail on the CPU.
+- **Single precision patches plain numba** (`_target.install_single_typing`,
+  called by `_precision._install_single_typing`): a Python float and a
+  float64 scalar type as float32 and an integer meeting a float32 converts
+  to it, as on the device. Three things differ. Enzyme's sweeps
+  differentiate in double (`_enzyme_cpu._widened`, `_widening`: the
+  float32 arguments go into float64 stack arrays and the result is
+  rounded), because in float32 the time derivative of DISCO-EB's baryon
+  sound speed is NaN below $a \approx 3 \times 10^{-7}$ and no
+  perturbation step is accepted. An operation on integers only (`i / n`,
+  `math.sqrt(i)`) stays double, since numba's lowering returns a double
+  whatever its template says. Division is IEEE's, the device's link options
+  having no counterpart. With finite differences `set_precision("single")`
+  raises: a difference in float32 keeps about three digits. DISCO-EB's
+  `cpu` branch sets single precision on CUDA only and solves in double on
+  the CPU. An unedited DISCO-EB 2.5 sets it on both.
 - **`cache=True` keeps nothing**: the on-disk cache is numba-cuda-mlir's.
 - **Two derivative engines**, chosen once at import by
   `MODAX_CPU_DERIVATIVES=auto|enzyme|differences` (`_target.CPU_DERIVATIVES`).

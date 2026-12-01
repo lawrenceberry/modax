@@ -26,8 +26,7 @@
 # - numba-enzyme lowers through numba 0.61's typed-pointer IR, which the LLVM
 #   15 tools read; numba 0.62 and later emit opaque pointers and fail. So the
 #   environment pins numba 0.61.2 / llvmlite 0.44.0 (and numpy 2.2, the newest
-#   numba 0.61 supports). The environment beside it on numba 0.68 keeps
-#   working with finite differences.
+#   numba 0.61 supports).
 # - Enzyme v0.0.289 is the tag numba-enzyme-cuda 0.3.1 pins for its own plugin.
 #   It builds against LLVM 15.0.7's release tree (headers and CMake files) in
 #   well under a minute; only the three tools and the plugin are kept.
@@ -120,7 +119,7 @@ uv pip install -q --python "$venv/bin/python" \
     "numba==0.61.2" "llvmlite==0.44.0" "numpy==2.2.6" \
     "jax==0.10.2" "jaxlib==0.10.2" "ml-dtypes==0.5.4" "opt-einsum==3.4.0" \
     "scipy==1.18.0" "networkx==3.6.1" "cvxopt==1.3.3" \
-    "classy==3.3.4.0" "matplotlib==3.11.0" \
+    "classy==3.4.2.0" "matplotlib==3.11.0" \
     "pytest==9.1.1" "pytest-benchmark==5.2.3" "pytest-cov==7.1.0" \
     "pytest-regressions==2.11.0" "pytest-datadir==1.8.0" "coverage==7.17.2" \
     "mpmath" "ipython"
