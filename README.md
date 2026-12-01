@@ -43,6 +43,31 @@ Every solver is compiled as a **custom CUDA kernel** using Numba-CUDA-MLIR. Each
 The [documentation](https://lawrenceberry.github.io/modax/) covers the solver
 API and explains how to use the library. The [paper](https://arxiv.org/abs/2609.35661) details the technical implementation, example applications and performance benchmarks against other GPU-accelerated ODE libraries in Julia and Python.
 
+## CPU target (this fork)
+
+This branch, `cpu-target-0.7`, is modax 0.7.0 with a second compile target:
+without `numba-cuda-mlir` the same kernels compile for the CPU with plain
+numba (`modax/_target.py`), and run on an Apple Silicon Mac or x86 Linux
+with no GPU. Derivatives are Enzyme's, as on CUDA (`modax/_enzyme_cpu.py`).
+The CUDA path is unchanged: on a GPU this branch and upstream 0.7.0 give the
+same outcome on every test of the suite.
+
+`cpu_harness/QUICKSTART.md` sets it up and runs DISCO-EB 2.5.0 and
+DISCO-CMB 0.2.1 on it, unedited; `cpu_harness/README.md` has what was
+measured and what differs from a GPU. In short:
+
+- macOS has no build of `numba-cuda-mlir` or `numba-enzyme-cuda`, so
+  `cpu_harness/build_enzyme_toolchain.sh` builds LLVM 15's tools, the Enzyme
+  plugin and a Python environment, and `MODAX_ENZYME_TOOLS` points modax at
+  them. Enzyme needs numba 0.61 and llvmlite 0.44.
+- Where the CUDA stack is installed, `MODAX_TARGET=cpu` selects the CPU
+  target.
+- `consteval` loops are unrolled by a copy of numba-cuda-mlir 0.5.1's
+  `ast_transforms` (NVIDIA, Apache-2.0) under `modax/_vendor/`, with its
+  imports changed and nothing else.
+- In single precision the CPU's derivative sweeps run in double, where the
+  device's run in float32.
+
 ## Installation
 
 <!-- start:install -->
