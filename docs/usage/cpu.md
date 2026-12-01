@@ -24,7 +24,7 @@ too.
 MODAX_TARGET=cpu JAX_PLATFORMS=cpu python my_solve.py
 ```
 
-`modax.target` is `"cuda"` or `"cpu"`, and nothing else about a solve
+`modax.target` is `"cuda"`, `"cpu"` or `"hip"` ([AMD GPUs](amd.md)), and nothing else about a solve
 changes: `modax.solve`, blocks, `jax.jvp`, `jax.jacfwd`, `jax.grad` and
 `jax.vmap` work as on a GPU.
 

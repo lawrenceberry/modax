@@ -159,6 +159,21 @@ numba-cuda-mlir's on a GPU and plain-numba stand-ins on the CPU, and
 unedited DISCO-EB 2.5 and DISCO-CMB 0.2, a build of the Enzyme toolchain
 for an Apple Silicon Mac, and his measurements against a GPU.
 
+AMD GPUs run the same kernels through `numba.hip`, the Numba backend of
+ROCm's [hip-python](https://github.com/ROCm/hip-python) (the `hip` target):
+
+```bash
+pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,device-gfx1100]==10.0.*"
+pip install "modax-solvers[amd]"
+MODAX_TARGET=hip python my_solve.py
+```
+
+The ROCm release must match `numba-hip`'s bindings. The target is double
+precision only, differentiates with Enzyme as the others do
+(`modax/_enzyme_hip.py`), and launches through the host. No AMD device has
+run it yet: ROCm's compiler builds its kernels, and nothing has executed
+them (`docs/usage/amd.md`).
+
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:
 

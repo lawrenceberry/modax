@@ -16,6 +16,7 @@ quantification, and integrating physically uncoupled systems.
 # Install dependencies (uses uv)
 uv sync                 # CPU
 uv sync --extra cuda13  # or --extra cuda12, for GPU
+uv sync --extra amd     # AMD GPUs (numba.hip; ROCm itself comes separately)
 
 # Run tests
 uv run pytest
@@ -946,6 +947,72 @@ target's own tests.
   against upstream, and the report behind issue 2. Its launcher puts a
   stand-in under the name `numba_cuda_mlir` for an unedited DISCO-EB 2.1.
   DISCO-EB's `cpu` branch reads `modax.device` instead and needs none.
+
+### The HIP target (`modax/_target.py`, `modax/_enzyme_hip.py`)
+
+AMD GPUs, through `numba.hip` (the `numba-hip` package of ROCm's hip-python
+monorepo, not the archived `ROCm/numba-hip` repository). **No AMD device has
+run it.** ROCm's compiler builds every kernel of the test suite for
+`gfx1100`, and nothing has executed one. `docs/usage/amd.md` is the user's
+page.
+
+- **Choice.** `MODAX_TARGET=hip` (or `amd`), or automatically where
+  `numba.hip` imports and NVIDIA's driver library does not load
+  (`_target._choose`). `numba.hip` imports only against the ROCm release
+  its bindings were built for: `rocm-bindings-compiler` 10.0 refuses the
+  bitcode of ROCm 10.2 ("Unknown attribute kind").
+- **Names.** `_hip_namespace` gives `cuda` its HIP meanings. `jit`,
+  `local.array`, `const.array_like`, `shared.array` and `grid` are
+  numba.hip's. numba.hip types its stubs as attributes of its own module, so
+  the namespace registers an attribute template for `local`, `const` and
+  `shared`. The votes, the atomics, `ldcg`, `threadfence` and `nanosleep`
+  take the CPU target's meanings: numba.hip has no warp vote and no atomics
+  on arrays. `consteval` loops unroll with the vendored pass, as on the CPU.
+  numba-cuda-mlir's `inline`, `max_registers` and
+  `experimental_ast_transforms` are dropped.
+- **Kernels** (`_generated.py`). A lane is `cuda.grid(1)`. A graph is one
+  kernel with a leading `stage` argument and one launch per block, each
+  after the blocks it reads, so the stand-in atomics and waits are correct
+  for the reason they are on the CPU.
+- **Launch** (`HipLaunch` in `_jax_numba_custom_call.py`). Through
+  `jax.pure_callback`, as the CPU target: `hip.to_device` the host arrays,
+  launch, copy the outputs back. A zero-size array goes as one element a
+  dimension. No XLA custom call, so JAX may be a CPU build.
+- **Derivatives** (`_enzyme_hip.py`). numba.hip lowers with llvmlite before
+  ROCm's LLVM sees anything, so the module differentiates the device's own
+  IR with the LLVM 15 tools of `_enzyme_cpu`. The steps: lower
+  `entry(out, y, t, p)` for arrays and link its callees' raw modules; rename
+  the device library's maths (`NUMBA_HIP__ZL3sind`) to libm names and drop
+  `-A5` from the data layout; run Enzyme under a driver that marks the data
+  pointers and `t` as moving; rename maths back, `llvm.cos.f64` and its
+  like included, since AMD's backend selects no instruction for them in
+  double; move every alloca to address space 5 behind an `addrspacecast`;
+  restore the layout and add the architecture's function attributes;
+  serialise as LLVM 15 bitcode, which ROCm's LLVM upgrades as it reads.
+  The intrinsic that calls a sweep adds the bitcode to its code library
+  (`add_linking_dependency`).
+- **Traps met on the way.** numba.hip links its inputs last to first, so a
+  `linkonce_odr` sweep arrives before its caller and LLVM drops it: the
+  sweeps are `weak_odr`. `sin` and `llvm.sin.f64` can both be declared in
+  one module and map to one device function: rename in the text and drop
+  the second declaration, since llvmlite renames a clash apart
+  (`NUMBA_HIP__ZL3sind.1`, undefined at load). Enzyme's dead loads of
+  `@enzyme_dup` reach the device linker as undefined symbols without
+  `function(dce),globaldce` after the `enzyme` pass.
+- **`O3` before Enzyme** (`_enzyme_hip.PREPASSES`, numba-enzyme's own
+  pipeline on CUDA). As numba lowers it, a function keeps tuples in memory
+  and Enzyme's type analysis loses the integers that index them: DISCO-EB's
+  `background_inputs` failed with "cannot handle unknown binary operator"
+  on an `add nsw i64`. With the pipeline DISCO-EB's P(k) and its `jacfwd`
+  compile for `gfx1100`, about 30 s a kernel.
+- **Without a device.** `MODAX_HIP_ARCH=gfx1100` replaces numba.hip's
+  lookups of the current device (`_compile_without_device`), and
+  `HipLaunch.code_object` builds a launch's kernel.
+  `tests/test_hip_target.py` does so in a child process, since the target
+  is chosen at import.
+- **Not done.** Single precision (`set_precision` raises). A kernel cache.
+  A zero-copy launch from a ROCm build of JAX. Several directions a sweep
+  (`SEED_BATCH` is 1, as on the CPU). Any measurement.
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 

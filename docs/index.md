@@ -84,6 +84,7 @@ usage/sparse
 usage/switching-methods
 usage/gradients
 usage/cpu
+usage/amd
 ```
 
 ```{toctree}
