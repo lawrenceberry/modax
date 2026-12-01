@@ -14,9 +14,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from numba_cuda_mlir import cuda
 
 from modax import Rodas5P, Tsit5, solve
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 
