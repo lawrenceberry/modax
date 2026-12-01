@@ -15,6 +15,13 @@ and exports the names every other module uses:
     installed CUDA stack with no usable GPU is still the CUDA target, and
     needs ``MODAX_TARGET=cpu`` to run here.
 
+    ``"hip"`` is AMD GPUs through ``numba.hip`` (ROCm's hip-python):
+    ``MODAX_TARGET=hip``, or chosen where ``numba.hip`` imports and NVIDIA's
+    driver library does not load. Its names are numba.hip's own, with the
+    CPU's meanings for what numba.hip lacks (:func:`_hip_namespace`), its
+    derivatives are :mod:`modax._enzyme_hip`, and nothing has run it on a
+    device yet.
+
 ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``
     On CUDA, numba-cuda-mlir's own: the CUDA path differs from one that
     imported them directly by this indirection and nothing else. On the CPU
@@ -97,6 +104,7 @@ _ENV_VAR = "MODAX_TARGET"
 _SERIAL_ENV_VAR = "MODAX_SERIAL"
 _POISON_ENV_VAR = "MODAX_POISON"
 _DERIVATIVES_ENV_VAR = "MODAX_CPU_DERIVATIVES"
+_HIP_ARCH_ENV_VAR = "MODAX_HIP_ARCH"
 
 
 def _missing_cuda_packages() -> list[str]:
@@ -123,26 +131,76 @@ def _missing_cuda_packages() -> list[str]:
     return missing
 
 
-def _choose() -> Literal["cuda", "cpu"]:
+def hip_module(name: str = "") -> Any:
+    """``numba.hip``, or its submodule ``name``, imported when asked for.
+
+    Through ``importlib``: numba-hip is an optional package, and the type
+    checker runs without it.
+    """
+    return importlib.import_module("numba.hip" + (f".{name}" if name else ""))
+
+
+def _hip_unavailable() -> str | None:
+    """Why ``numba.hip`` cannot compile here, or ``None`` when it can.
+
+    The package (``numba-hip``, from ROCm's hip-python) imports only against
+    a ROCm installation of the release its bindings were built for.
+    """
+    try:
+        found = importlib.util.find_spec("numba.hip") is not None
+    except (ImportError, ValueError):
+        found = False
+    if not found:
+        return "numba-hip is not installed"
+    try:
+        hip_module()
+    except Exception as exc:  # noqa: BLE001  (a missing ROCm library is an OSError or an ImportError)
+        return f"numba.hip does not import ({type(exc).__name__}: {exc})"
+    return None
+
+
+def _nvidia_driver() -> bool:
+    """Whether NVIDIA's driver library loads: the machine could run the CUDA target."""
+    import ctypes
+
+    for name in ("libcuda.so.1", "nvcuda.dll"):
+        try:
+            ctypes.CDLL(name)
+        except OSError:
+            continue
+        return True
+    return False
+
+
+def _choose() -> Literal["cuda", "hip", "cpu"]:
     requested = os.environ.get(_ENV_VAR, "auto").strip().lower()
-    if requested not in ("auto", "cuda", "cpu"):
+    requested = {"amd": "hip", "rocm": "hip"}.get(requested, requested)
+    if requested not in ("auto", "cuda", "hip", "cpu"):
         raise ValueError(
-            f"{_ENV_VAR} must be 'auto', 'cuda' or 'cpu'; got {requested!r}"
+            f"{_ENV_VAR} must be 'auto', 'cuda', 'hip' or 'cpu'; got {requested!r}"
         )
     if requested == "cpu":
         return "cpu"
+    if requested == "hip":
+        reason = _hip_unavailable()
+        if reason is not None:
+            raise ImportError(f"{_ENV_VAR}=hip, but {reason}")
+        return "hip"
     missing = _missing_cuda_packages()
-    if not missing:
-        return "cuda"
     if requested == "cuda":
-        raise ImportError(
-            f"{_ENV_VAR}=cuda, but {' and '.join(missing)} "
-            f"{'is' if len(missing) == 1 else 'are'} not installed"
-        )
-    return "cpu"
+        if missing:
+            raise ImportError(
+                f"{_ENV_VAR}=cuda, but {' and '.join(missing)} "
+                f"{'is' if len(missing) == 1 else 'are'} not installed"
+            )
+        return "cuda"
+    hip = _hip_unavailable() is None
+    if not missing and not (hip and not _nvidia_driver()):
+        return "cuda"
+    return "hip" if hip else "cpu"
 
 
-TARGET: Literal["cuda", "cpu"] = _choose()
+TARGET: Literal["cuda", "hip", "cpu"] = _choose()
 """The device the kernels are compiled for."""
 
 
@@ -153,7 +211,9 @@ def _choose_derivatives(target: str) -> Literal["enzyme", "differences"]:
             f"{_DERIVATIVES_ENV_VAR} must be 'auto', 'enzyme' or 'differences'; "
             f"got {requested!r}"
         )
-    if target == "cuda":
+    if target != "cpu":
+        # the device targets have no finite differences: on HIP a sweep that
+        # cannot be built says why when a kernel first needs it
         return "enzyme"
     if requested == "differences":
         return "differences"
@@ -178,7 +238,7 @@ def _choose_derivatives(target: str) -> Literal["enzyme", "differences"]:
 
 
 CPU_DERIVATIVES: Literal["enzyme", "differences"] = _choose_derivatives(TARGET)
-"""How a user's function is differentiated; ``"enzyme"`` on CUDA."""
+"""How a user's function is differentiated; ``"enzyme"`` on CUDA and HIP."""
 
 DRIVER_COLUMNS = 3
 """The entries a finite difference reads at the end of the parameter row it is handed.
@@ -220,6 +280,20 @@ def _unroll(function: Callable[..., Any]) -> Callable[..., Any]:
                 node.body = [ast.Pass()]
     ast.fix_missing_locations(tree)
     return passes.recompile_function(function, tree, context.stored_values)
+
+
+def _names_consteval(function: Any) -> bool:
+    """Whether ``function``'s module or closure holds ``consteval``, which is when numba-cuda-mlir unrolls unasked."""
+    marker = globals().get("consteval")
+    if any(value is marker for value in function.__globals__.values()):
+        return True
+    for cell in function.__closure__ or ():
+        try:
+            if cell.cell_contents is marker:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
@@ -309,19 +383,6 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
     def nanosleep(nanoseconds):
         return None
 
-    def names_consteval(function: Any) -> bool:
-        """Whether ``function``'s module or closure holds ``consteval``, which is when numba-cuda-mlir unrolls unasked."""
-        marker = globals().get("consteval")
-        if any(value is marker for value in function.__globals__.values()):
-            return True
-        for cell in function.__closure__ or ():
-            try:
-                if cell.cell_contents is marker:
-                    return True
-            except ValueError:
-                pass
-        return False
-
     def jit(*args: Any, **options: Any) -> Any:
         """``cuda.jit``: ``njit``, whatever CUDA options (``device``, ``inline``, ``max_registers``) it was given.
 
@@ -336,7 +397,7 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
                 return function
             unroll = options.get("experimental_ast_transforms")
             if unroll is None:
-                unroll = names_consteval(function)
+                unroll = _names_consteval(function)
             return device(_unroll(function) if unroll else function)
 
         if len(args) == 1 and callable(args[0]) and not options:
@@ -382,6 +443,155 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
     return namespace, numba_types, CPUDispatcher, numba_types.Type, NumbaSignature
 
 
+def _hip_namespace() -> tuple[Any, Any, Any, Any, Any]:
+    """The HIP meanings of ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``.
+
+    ``numba.hip`` mirrors ``numba.cuda``, so most names are its own: ``jit``,
+    ``local.array``, ``const.array_like``, ``shared.array``, ``grid``. What
+    it lacks takes the CPU target's meaning, for the same reason: a lane
+    decides for itself where a warp votes, and the blocks of a graph run in
+    one launch after another, so an atomic is a plain read and write and a
+    wait returns at once.
+    """
+    from numba import types as numba_types
+    from numba.core.typing.templates import Signature as NumbaSignature
+
+    hip = hip_module()
+    HIPDispatcher = hip_module("dispatcher").HIPDispatcher
+    device = hip.jit(device=True)
+
+    @device
+    def ballot_sync(mask, predicate):
+        return 1 if predicate else 0
+
+    @device
+    def any_sync(mask, predicate):
+        return predicate
+
+    @device
+    def activemask():
+        return 1
+
+    @device
+    def atomic_add(array, index, value):
+        old = array[index]
+        array[index] = old + value
+        return old
+
+    @device
+    def atomic_exch(array, index, value):
+        old = array[index]
+        array[index] = value
+        return old
+
+    @device
+    def ldcg(array, index):
+        return array[index]
+
+    @device
+    def threadfence():
+        return None
+
+    @device
+    def nanosleep(nanoseconds):
+        return None
+
+    def jit(*args: Any, **options: Any) -> Any:
+        """``cuda.jit``: ``hip.jit``, after unrolling ``consteval`` loops as on the CPU.
+
+        ``device`` passes through. numba-cuda-mlir's ``inline``,
+        ``max_registers`` and ``experimental_ast_transforms`` have no
+        counterpart: ROCm's compiler decides what to inline and how many
+        registers a lane takes.
+        """
+
+        def compiled(function: Any) -> Any:
+            if isinstance(function, HIPDispatcher):
+                return function
+            unroll = options.get("experimental_ast_transforms")
+            if unroll is None:
+                unroll = _names_consteval(function)
+            body = _unroll(function) if unroll else function
+            return hip.jit(device=bool(options.get("device")))(body)
+
+        if len(args) == 1 and callable(args[0]) and not options:
+            return compiled(args[0])
+        return compiled
+
+    name = f"{__name__}.cuda"
+    namespace: Any = _pytypes.ModuleType(name)
+    for own in ("local", "const", "shared", "grid", "gridsize"):
+        setattr(namespace, own, getattr(hip, own))
+
+    # numba.hip types its stubs as attributes of its own module. Reached
+    # through this one they need saying again.
+    from numba.core.typing.templates import AttributeTemplate
+
+    typing_registry = hip_module("typing_lowering.registries").typing_registry
+
+    @typing_registry.register_attr
+    class NamespaceTemplate(AttributeTemplate):
+        key = numba_types.Module(namespace)
+
+        def resolve_local(self, module):
+            return numba_types.Module(hip.local)
+
+        def resolve_const(self, module):
+            return numba_types.Module(hip.const)
+
+        def resolve_shared(self, module):
+            return numba_types.Module(hip.shared)
+
+    for standin in (ballot_sync, any_sync, activemask, ldcg, threadfence, nanosleep):
+        setattr(namespace, standin.py_func.__name__, standin)
+    atomic: Any = _pytypes.ModuleType(f"{name}.atomic")
+    atomic.add = atomic_add
+    atomic.exch = atomic_exch
+    namespace.atomic = atomic
+    namespace.jit = jit
+    namespace.is_available = hip.is_available
+    namespace.to_device = hip.to_device
+    sys.modules[name] = namespace
+    sys.modules[atomic.__name__] = atomic
+    return namespace, numba_types, HIPDispatcher, numba_types.Type, NumbaSignature
+
+
+def hip_arch() -> str:
+    """The AMD GPU architecture kernels and derivatives are compiled for, such as ``gfx1100``.
+
+    The current device's. ``MODAX_HIP_ARCH`` names one where there is no
+    device, which is enough to compile a kernel and inspect what comes out,
+    and never to run it.
+    """
+    forced = os.environ.get(_HIP_ARCH_ENV_VAR, "").strip()
+    if forced:
+        return forced
+    return str(hip_module().get_current_device().amdgpu_arch)
+
+
+def _compile_without_device(arch: str) -> None:
+    """Point ``numba.hip``'s compiler at ``arch`` where it would ask the driver for a device.
+
+    For ``MODAX_HIP_ARCH``: numba.hip reads the architecture from the current
+    device whenever it compiles, and has no option to name one. This replaces
+    those lookups, so kernels compile on a machine with ROCm's compiler and
+    no AMD GPU. Nothing can launch.
+    """
+    codegen, compiler, dispatcher = (
+        hip_module(name) for name in ("codegen", "compiler", "dispatcher")
+    )
+
+    class Device:
+        amdgpu_arch = arch
+
+    class Context:
+        device = Device()
+
+    for module in (compiler, dispatcher):
+        module.get_current_device = lambda: Device()
+    codegen.devices.get_context = lambda *args, **kwargs: Context()
+
+
 if TYPE_CHECKING or TARGET == "cuda":
     from numba_cuda_mlir import cuda, types
     from numba_cuda_mlir.cuda.experimental import consteval
@@ -389,7 +599,12 @@ if TYPE_CHECKING or TARGET == "cuda":
     from numba_cuda_mlir.numba_cuda.types import Type
     from numba_cuda_mlir.numba_cuda.typing.templates import Signature
 else:
-    cuda, types, DeviceFunction, Type, Signature = _cpu_namespace()
+    if TARGET == "hip":
+        if os.environ.get(_HIP_ARCH_ENV_VAR, "").strip():
+            _compile_without_device(os.environ[_HIP_ARCH_ENV_VAR].strip())
+        cuda, types, DeviceFunction, Type, Signature = _hip_namespace()
+    else:
+        cuda, types, DeviceFunction, Type, Signature = _cpu_namespace()
 
     def consteval(value: Any) -> Any:
         """The marker ``cuda.jit(experimental_ast_transforms=True)`` unrolls; never called."""
@@ -397,7 +612,7 @@ else:
 
 
 def available() -> bool:
-    """Whether a solve can run here: a CUDA device is present, or the target is the CPU."""
+    """Whether a solve can run here: a CUDA or an AMD device is present, or the target is the CPU."""
     return bool(cuda.is_available())  # ty: ignore[unresolved-attribute]
 
 
@@ -421,7 +636,7 @@ def _claim_next() -> Any:
 
 def device_return_type(function: Any, argument_types: tuple[Any, ...]) -> Any:
     """The type a device function returns for arguments of ``argument_types``."""
-    if TARGET == "cuda":
+    if TARGET != "cpu":
         return function.compile_device(argument_types).signature.return_type
     function.compile(tuple(argument_types))
     return function.overloads[tuple(argument_types)].signature.return_type

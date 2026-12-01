@@ -432,7 +432,7 @@ def _concurrent(graph: _Graph, specs, arrays) -> list[Raw]:
 def _graph_launch(systems, n_params, options, ns):
     """Compile, load and size the launch of a graph of blocks."""
     from modax._generated import make_graph_kernel
-    from modax._jax_numba_custom_call import CpuLaunch, make_launch
+    from modax._jax_numba_custom_call import CpuLaunch, HipLaunch, make_launch
     from modax._numba_common import solver_argtypes
 
     # the kernel reads its block size, so every size shares one build
@@ -447,6 +447,8 @@ def _graph_launch(systems, n_params, options, ns):
     )
     if TARGET == "cpu":
         return CpuLaunch(kernel)
+    if TARGET == "hip":
+        return HipLaunch(kernel, tpb, stages=tuple(int(n) for n in ns))
     real, i32 = _precision.REAL_T, types.int32
     argtypes: list[Any] = [real, real, real, i32, i32[::1]]
     for system in systems:
@@ -772,8 +774,9 @@ def _lanes(n_trajectories: int) -> int:
     stiff system solves 16 percent faster in warps of 8. Each lane's
     arithmetic is its own, so the results do not change.
     """
-    if TARGET == "cpu":
-        return DEFAULT_TRAJECTORIES_PER_BLOCK  # a lane is a loop iteration: nothing to size
+    if TARGET != "cuda":
+        # a lane is a loop iteration on the CPU, and nothing has measured an AMD device
+        return DEFAULT_TRAJECTORIES_PER_BLOCK
     from numba_cuda_mlir import cuda
 
     sms = cuda.get_current_device().MULTIPROCESSOR_COUNT  # ty: ignore[unresolved-attribute]

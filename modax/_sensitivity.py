@@ -80,6 +80,8 @@ from modax._target import (
 
 if TARGET == "cuda":
     from numba_enzyme import jvp
+elif TARGET == "hip":
+    from modax import _enzyme_hip
 elif CPU_DERIVATIVES == "enzyme":
     from modax import _enzyme_cpu
 else:
@@ -210,6 +212,8 @@ def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tange
     ``J_y s_b + J_p dp_b`` is the sweep seeded with ``(s_b, 0, dp_b)``.
     Building it from unit columns would cost ``n_vars + 1`` sweeps.
     """
+    if TARGET == "hip":
+        return _enzyme_hip.make_tangent(fn, n_outputs)
     if TARGET == "cpu":
         if CPU_DERIVATIVES == "enzyme":
             return _enzyme_cpu.make_tangent(fn, n_outputs, n_vars, n_params)
@@ -236,6 +240,8 @@ def make_second_tangent(
     direction ``w`` is the inner direction's own variation. A caller passing
     zero for it gets the plain bilinear form.
     """
+    if TARGET == "hip":
+        return _enzyme_hip.make_second_tangent(fn, n_outputs)
     if TARGET == "cpu":
         if CPU_DERIVATIVES == "enzyme":
             return _enzyme_cpu.make_second_tangent(fn, n_outputs, n_vars, n_params)
@@ -256,6 +262,8 @@ def clear_caches() -> None:
     make_tangent.cache_clear()
     make_second_tangent.cache_clear()
     quantity_count.cache_clear()
+    if TARGET == "hip":
+        _enzyme_hip.clear_caches()
     if TARGET == "cpu" and CPU_DERIVATIVES == "enzyme":
         _enzyme_cpu.clear_caches()
 

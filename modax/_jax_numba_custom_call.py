@@ -11,12 +11,13 @@ import ctypes
 import functools
 import hashlib
 import os
+import re
 import subprocess
 import sysconfig
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence, cast
+from typing import Any, Callable, Sequence, cast
 
 import jax
 import numpy as np
@@ -51,6 +52,113 @@ class CpuLaunch:
     """A kernel's CPU form: the parallel loop over trajectories, called on host arrays."""
 
     driver: Callable[..., None]
+
+
+@dataclass(frozen=True)
+class HipLaunch:
+    """A kernel's HIP form: launched on device copies of the host arrays it is called with.
+
+    ``block`` is the lanes per block of a launch. An ensemble's lane count
+    is its first array's length; a graph names its blocks' counts in
+    ``stages`` and runs one launch per block, each after those it reads,
+    which is the order the kernel numbers them in.
+    """
+
+    kernel: Any
+    block: int
+    stages: tuple[int, ...] | None = None
+
+    def run(self, args: Sequence[Any], outputs: Sequence[np.ndarray]) -> None:
+        """Copy the arrays to the device, launch, and copy the outputs back into ``outputs``."""
+        from modax._target import _LAUNCH_LOCK, hip_module
+
+        hip = hip_module()
+
+        def grid(lanes: int) -> int:
+            return max(1, (int(lanes) + self.block - 1) // self.block)
+
+        with _LAUNCH_LOCK:
+            device = [
+                hip.to_device(_allocatable(a)) if isinstance(a, np.ndarray) else a
+                for a in (*args, *outputs)
+            ]
+            if self.stages is None:
+                self.kernel[grid(args[0].shape[0]), self.block](*device)
+            else:
+                for stage, lanes in enumerate(self.stages):
+                    self.kernel[grid(lanes), self.block](np.int32(stage), *device)
+                    hip.synchronize()
+            for host, on_device in zip(outputs, device[len(args) :]):
+                if host.size:
+                    on_device.copy_to_host(host)
+
+    def _library(self, args: Sequence[Any], outputs: Sequence[np.ndarray]) -> Any:
+        """The kernel's code library for the arguments of a launch, compiled with no device."""
+        import numba
+
+        from modax._target import hip_arch, hip_module, types
+
+        compiler = hip_module("compiler")
+
+        python = self.kernel.py_func
+        stage = () if self.stages is None else (types.int32,)
+        arrays = [_allocatable(a) if isinstance(a, np.ndarray) else a for a in args]
+        arrays += [_allocatable(a) for a in outputs]
+        argtypes = (*stage, *(numba.typeof(a) for a in arrays))
+        options = {"fastmath": False, "opt": 3}
+        compiled = compiler.compile_hip(
+            python, types.void, argtypes, options=options, amdgpu_arch=hip_arch()
+        )
+        library, _ = compiled.target_context.prepare_hip_kernel(
+            compiled.library,
+            compiled.fndesc,
+            False,
+            False,
+            options,
+            python.__code__.co_filename,
+            python.__code__.co_firstlineno,
+        )
+        return library
+
+    def code_object(self, args: Sequence[Any], outputs: Sequence[np.ndarray]) -> bytes:
+        """The kernel compiled for the arguments of a launch, as ROCm's code object.
+
+        What :meth:`run` would load, built without a device: with
+        ``MODAX_HIP_ARCH`` naming an architecture this takes a kernel through
+        typing, lowering, linking and AMD's backend on any machine with
+        ROCm's compiler.
+        """
+        from modax._target import hip_arch
+
+        return bytes(self._library(args, outputs).get_codeobj(hip_arch()))
+
+    def undefined_symbols(
+        self, args: Sequence[Any], outputs: Sequence[np.ndarray]
+    ) -> list[str]:
+        """The functions the linked kernel declares and nothing defines, LLVM's intrinsics aside.
+
+        Empty for a kernel that can load. A sweep whose maths missed the
+        device library, or that was never linked, shows here.
+        """
+        from modax._target import hip_arch, hip_module
+
+        llvmutils = hip_module("util.llvmutils")
+        linked = self._library(args, outputs).get_linked_llvm_ir(hip_arch())
+        text = llvmutils.to_ir_fast(linked).decode("utf-8")
+        declared = re.findall(r'^declare [^@\n]*@"?([^"(\s]+)"?\(', text, flags=re.M)
+        return sorted(name for name in declared if not name.startswith("llvm."))
+
+
+def _allocatable(array: np.ndarray) -> np.ndarray:
+    """``array``, or one element a dimension in place of none.
+
+    A kernel never reads an empty array (the hook's rows of an unhooked
+    solve, the parameters of a system without any), and a device allocation
+    of no bytes is the driver's to refuse.
+    """
+    if array.size:
+        return array
+    return np.zeros(tuple(max(1, n) for n in array.shape), array.dtype)
 
 
 def _as_3d(value: int | Sequence[int]) -> tuple[int, int, int]:
@@ -517,14 +625,14 @@ def make_launch(
 
 
 def _cpu_call(
-    launch: CpuLaunch,
+    launch: CpuLaunch | HipLaunch,
     inputs: Sequence[ArrayLike],
     output_specs: Sequence[jax.ShapeDtypeStruct],
     input_kinds: Sequence[int],
     scalar_f64_values: Sequence[float],
     scalar_i32_values: Sequence[int],
 ) -> tuple[jax.Array, ...]:
-    """Run a CPU launch behind ``jax.pure_callback``, arguments in the kernel's order.
+    """Run a CPU or a HIP launch behind ``jax.pure_callback``, arguments in the kernel's order.
 
     The same contract as the CUDA custom call: the arrays arrive as given, the
     scalars are interleaved by ``input_kinds``, and the outputs are allocated
@@ -553,7 +661,10 @@ def _cpu_call(
             else:
                 args.append(np.int32(scalars_i32.pop(0)))
         outputs = [np.zeros(spec.shape, spec.dtype) for spec in output_specs]
-        run_ensemble(launch.driver, *args, *outputs)
+        if isinstance(launch, HipLaunch):
+            launch.run(args, outputs)
+        else:
+            run_ensemble(launch.driver, *args, *outputs)
         return tuple(outputs)
 
     result = jax.pure_callback(host, tuple(output_specs), *inputs)
@@ -561,7 +672,7 @@ def _cpu_call(
 
 
 def ffi_abi_call(
-    launch: CudaLaunch | CpuLaunch,
+    launch: CudaLaunch | CpuLaunch | HipLaunch,
     inputs: Sequence[ArrayLike],
     output_specs: Sequence[jax.ShapeDtypeStruct],
     *,
@@ -587,7 +698,7 @@ def ffi_abi_call(
         One array per entry of ``output_specs``.
     """
 
-    if isinstance(launch, CpuLaunch):
+    if isinstance(launch, (CpuLaunch, HipLaunch)):
         return _cpu_call(
             launch,
             inputs,

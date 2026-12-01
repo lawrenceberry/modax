@@ -12,6 +12,7 @@ license-files = ["LICENSE", "modax/_vendor/ast_transforms/LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA",
+    "Environment :: GPU",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -79,6 +80,17 @@ cuda12 = [
 # extra installs nothing and only `cuda12` gives a GPU-enabled JAX.
 cuda13 = [
     "jax[cuda13]>=0.9.1; python_version >= '3.11'",
+]
+# AMD GPUs: numba.hip, the Numba backend of ROCm's hip-python (the HIP target
+# of modax/_target.py). Its ROCm bindings follow a ROCm release, which must be
+# the one installed: from the system, or from AMD's index with
+# `pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ rocm`.
+# Enzyme's LLVM 15 tools read the IR of numba 0.61 / llvmlite 0.44 only, and
+# numba-hip itself stops at numba 0.63.
+amd = [
+    "numba-hip>=0.2.1; sys_platform == 'linux'",
+    "numba>=0.61,<0.62; sys_platform == 'linux'",
+    "llvmlite>=0.44,<0.45; sys_platform == 'linux'",
 ]
 
 [dependency-groups]

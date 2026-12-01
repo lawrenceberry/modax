@@ -15,9 +15,10 @@ CPU target, so one source serves both:
         scratch = cuda.local.array(8, types.float64)
         ...
 
-``target`` is ``"cuda"`` or ``"cpu"``, decided when modax is imported:
-``"cpu"`` where numba-cuda-mlir or numba-enzyme is not installed, or with
-``MODAX_TARGET=cpu``. :func:`available` says whether a solve can run here,
+``target`` is ``"cuda"``, ``"hip"`` or ``"cpu"``, decided when modax is
+imported: ``"cpu"`` where numba-cuda-mlir or numba-enzyme is not installed,
+or with ``MODAX_TARGET=cpu``, and ``"hip"`` (AMD GPUs, where the names are
+``numba.hip``'s) with ``MODAX_TARGET=hip``. :func:`available` says whether a solve can run here,
 and :func:`real_type` gives the numba type of a real in the precision in
 force (:func:`modax.set_precision`).
 """

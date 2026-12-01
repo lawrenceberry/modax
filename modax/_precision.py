@@ -41,13 +41,13 @@ def set_precision(precision: str) -> None:
     (:mod:`modax._enzyme_cpu`), an operation on integers only stays double
     (``i / n``, ``math.sqrt(i)``), and a division is IEEE's. Finite
     differences are too coarse in float32, so single precision needs Enzyme
-    there.
+    there. The HIP target is double precision only.
 
     Raises:
         ValueError: ``precision`` is neither name.
         RuntimeError: A kernel was already built in the other precision.
         NotImplementedError: Single precision on the CPU target with finite
-            differences for derivatives.
+            differences for derivatives, or on the HIP target.
     """
     global _single
     if precision not in ("double", "single"):
@@ -55,6 +55,11 @@ def set_precision(precision: str) -> None:
     want = precision == "single"
     if want == _single:
         return
+    if want and TARGET == "hip":
+        raise NotImplementedError(
+            "single precision is not implemented on the HIP target: its "
+            "sweeps and kernels are float64"
+        )
     if want and TARGET == "cpu" and CPU_DERIVATIVES != "enzyme":
         raise NotImplementedError(
             "single precision on the CPU target needs Enzyme's derivatives: a "

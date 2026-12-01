@@ -2163,6 +2163,10 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
     if TARGET == "cpu":
         lines = kernel_lines(params, [("y0.shape[0]", call)])
         return exec_source("kernel", lines, {"run": run, **kernel_names()})
+    if TARGET == "hip":
+        # the launch sizes its blocks itself, so a lane is its global index
+        lines = [f"def kernel({params}):", "    i = cuda.grid(1)", f"    {call}"]
+        return exec_source("kernel", lines, {"run": run, "cuda": cuda})
     lines = [
         f"def kernel({params}):",
         f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
@@ -2196,6 +2200,10 @@ def _build(system: System, n_params: int, options):
 def _jit_kernel(kernel, options):
     if TARGET == "cpu":
         return jit_kernel(kernel)
+    if TARGET == "hip":
+        # numba.hip takes no register cap, and its own cache keys on the
+        # closure numba pickles, which never matches twice (modax._kernel_cache)
+        return cuda.jit(kernel)
     from modax._kernel_cache import enable_content_cache
 
     jit_options: dict[str, Any] = (
@@ -2240,6 +2248,11 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
     block's outputs. The last block's options
     supply the register cap. The kernel reads its block size from the launch,
     so one kernel serves every size.
+
+    The CPU and HIP targets run the blocks one after another instead, each
+    after those it reads: the CPU kernel loops over them, and the HIP kernel
+    takes a leading ``stage`` and runs that block's lanes, one launch a
+    block.
     """
     runs: dict[str, Any] = {"cuda": cuda}
     header = ["dt0", "rtol", "atol", "max_steps", "zeros"]
@@ -2294,6 +2307,15 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         first, *loop_lines = kernel_lines(", ".join(header + outputs), loops)
         lines = [first, *table_rows, *loop_lines]
         runs.update(kernel_names())
+    elif TARGET == "hip":
+        # one launch per block, ``stage`` naming the block whose lanes run
+        lines = [
+            f"def kernel({', '.join(['stage'] + header + outputs)}):",
+            "    i = cuda.grid(1)",
+            *table_rows,
+        ]
+        for k, (_, call) in enumerate(loops):
+            lines += [f"    if stage == {k}:", f"        {call}"]
     else:
         lines = [f"def kernel({', '.join(header + outputs)}):", *bounds, *branches]
     kernel = exec_source("kernel", lines, runs)

@@ -987,6 +987,20 @@ wheels = [
 ]
 
 [[package]]
+name = "hip-python-interop"
+version = "10.0.0.0.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "rocm-bindings-hip" },
+    { name = "rocm-bindings-systems" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a5/6b/73b676635c4101a62d7b30d7404baf8b9702354302f4413bd5bd3577b5a4/hip_python_interop-10.0.0.0.1.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9cec9441e310f7ce27effb364b779025265e8fc30d31aec3a5e65853beaab861", size = 3273205, upload-time = "2026-09-24T21:57:41.597Z" },
+    { url = "https://files.pythonhosted.org/packages/db/7a/4e95e7b1821b4d0020b3220708499c85f5816f9b40446017de2ca3afeff7/hip_python_interop-10.0.0.0.1.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5fa54616689588489e44c47e94f31090b7fa208d9b531db1f7a1865ac443ae33", size = 3295026, upload-time = "2026-09-24T21:57:43.168Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/30/6ff9261c093586a4c85297e1a21d9c57f1530f0647dda36f0b8ff87ae940/hip_python_interop-10.0.0.0.1.2-cp312-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:32f5bc88cdba6a3a05a5a00fe83356d20c6e1d96b1b60170c3e80cdb588c6846", size = 3033472, upload-time = "2026-09-24T21:57:45.003Z" },
+]
+
+[[package]]
 name = "httpcore2"
 version = "2.13.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1982,6 +1996,11 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+amd = [
+    { name = "llvmlite", marker = "sys_platform == 'linux'" },
+    { name = "numba", marker = "sys_platform == 'linux'" },
+    { name = "numba-hip", marker = "sys_platform == 'linux'" },
+]
 cuda12 = [
     { name = "jax", version = "0.6.2", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version < '3.11'" },
     { name = "jax", version = "0.9.1", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version >= '3.11'" },
@@ -2032,15 +2051,18 @@ requires-dist = [
     { name = "jax", specifier = ">=0.6.2" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = ">=0.6.2" },
     { name = "jax", extras = ["cuda13"], marker = "python_full_version >= '3.11' and extra == 'cuda13'", specifier = ">=0.9.1" },
+    { name = "llvmlite", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.44,<0.45" },
     { name = "networkx", specifier = ">=3.4" },
     { name = "numba", specifier = ">=0.61" },
+    { name = "numba", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.61,<0.62" },
     { name = "numba-cuda-mlir", extras = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1" },
     { name = "numba-cuda-mlir", extras = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1" },
     { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.3.0" },
+    { name = "numba-hip", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.2.1" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "scipy", specifier = ">=1.15.3" },
 ]
-provides-extras = ["sparse", "cuda12", "cuda13"]
+provides-extras = ["sparse", "cuda12", "cuda13", "amd"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2264,6 +2286,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/4a/48/1e4c963d1cf5920eede8ac475d95bc160a8a326cfc15700517f995822b2c/numba_enzyme_cuda-0.3.0.tar.gz", hash = "sha256:518ef42b3bcd513c71d2d834d5b889c5a43bb64e8f23b9783a41615dfd18d04c", size = 158567, upload-time = "2026-11-05T10:59:46.68Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4e/df/187be7593ff14425af965a28220bc19bcde7377fdf4435861bcb2424744a/numba_enzyme_cuda-0.3.0-py3-none-manylinux_2_38_x86_64.whl", hash = "sha256:53ef4d1b8447b52b548f12f47c31fb176f63b2fa0c43d39b15f5852034188808", size = 75873594, upload-time = "2026-11-05T10:59:43.97Z" },
+]
+
+[[package]]
+name = "numba-hip"
+version = "0.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "hip-python-interop" },
+    { name = "numba" },
+    { name = "rocm-bindings-compiler" },
+    { name = "rocm-bindings-hip" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/29/77/9b9b192304cdf0e1fab30a9bf0868ce0f451636704e8a1f536e004589d77/numba_hip-0.2.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:70896f244380e2c37f3b91dca9f4e0f03fb10a315ead8da64e18e58cf36bf537", size = 241702, upload-time = "2026-09-23T17:59:43.979Z" },
 ]
 
 [[package]]
@@ -3360,6 +3396,56 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179abd6d00ebd70bff6273f37fb3e0cc209f48b39d00cbf/requests-2.34.2.tar.gz", hash = "sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed", size = 142856, upload-time = "2026-05-14T19:25:27.735Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl", hash = "sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0", size = 73075, upload-time = "2026-05-14T19:25:26.443Z" },
+]
+
+[[package]]
+name = "rocm-bindings-compiler"
+version = "10.0.0.0.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "rocm-bindings-core" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/36/b8/3e647ed4e5c9d1416555a14f9c0787bb2b191ffe5866825b3a2639e2d6ca/rocm_bindings_compiler-10.0.0.0.1.2-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8663fcb5402b240290c52ecb22dd0dc36ff193481b08952fba08f50a25f86f8f", size = 48832115, upload-time = "2026-09-24T21:57:48.682Z" },
+    { url = "https://files.pythonhosted.org/packages/44/c9/347a3e582ed3670143a37c52eb79c6ea59f9a162550dc1570b876f28710c/rocm_bindings_compiler-10.0.0.0.1.2-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f5cdc392fd65602a94ed2ae896280f39068769a47b122a5de00e5900a096a7a8", size = 48824297, upload-time = "2026-09-24T21:57:52.748Z" },
+    { url = "https://files.pythonhosted.org/packages/70/6f/834b1bfac1c9783ba6ed96bf17c452b22bd1711fac353c7a6e12b69f0883/rocm_bindings_compiler-10.0.0.0.1.2-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:62de4d99b017789c5c88e2fc34dca0ff69948beb6ae8265ca66da62751e87926", size = 48756813, upload-time = "2026-09-24T21:57:56.858Z" },
+]
+
+[[package]]
+name = "rocm-bindings-core"
+version = "10.0.0.0.1.2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/a6/ca9268c817a1226fa357f2a7eac4ad76a1e68024e42b4472ab947d34230e/rocm_bindings_core-10.0.0.0.1.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2296f7154bf569fdfe5819f9c41e26510dfe24eb7bfe957f9432bf7faa72d66f", size = 292863, upload-time = "2026-09-24T21:57:59.476Z" },
+    { url = "https://files.pythonhosted.org/packages/23/b2/3609a9df00e85afd9ce9ea232656876d1fc3a8f1bbb01468915c68283a1c/rocm_bindings_core-10.0.0.0.1.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:943da68c125cbc7f9ecdc8106241881ae29b36fd6b20e62ac0a7bc2782a41041", size = 295192, upload-time = "2026-09-24T21:58:01.036Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/fb/ef47a2c7bbe2baf4356bc9f58f5e3ffba262694b8e396ddb67bd1055fab1/rocm_bindings_core-10.0.0.0.1.2-cp312-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:5f6111926679b4d64b79dd547a737d38814b77cb39b1db95d790c55958009d90", size = 266006, upload-time = "2026-09-24T21:58:02.173Z" },
+]
+
+[[package]]
+name = "rocm-bindings-hip"
+version = "10.0.0.0.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "rocm-bindings-core" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a6/8c/bd4da2d4f99f05fd0b1b710c088178517c54df9f371e7b24e2cb60eca5cd/rocm_bindings_hip-10.0.0.0.1.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:89b3f6018e49b817d94e531aa455d672ce89852a4472434a0c2ee00a07d18241", size = 3160713, upload-time = "2026-09-24T21:58:03.739Z" },
+    { url = "https://files.pythonhosted.org/packages/91/a5/80e6977a9d3b0e9ce8042e4395dd9c33b8815cb29e14f3f2cdca41c1639a/rocm_bindings_hip-10.0.0.0.1.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b288d26fac3ab77d2f25f4b832397abb1d01157871f23226f9dd389e92b22ee4", size = 3151728, upload-time = "2026-09-24T21:58:05.792Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/f3/1fc1608cf31d4397686a1e161f84b861d8fc662161d8393a0bf541534090/rocm_bindings_hip-10.0.0.0.1.2-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9d31be6c1a4c19d4ded2f2222da3f4bce14d81c58680bd119bffce983e466039", size = 3151180, upload-time = "2026-09-24T21:58:07.711Z" },
+]
+
+[[package]]
+name = "rocm-bindings-systems"
+version = "10.0.0.0.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "rocm-bindings-core" },
+    { name = "rocm-bindings-hip" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/68/64/dfd0feec9c1f12266c3a9ba45087d4c205351339f5e3257d9def69800f25/rocm_bindings_systems-10.0.0.0.1.2-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d5eecb2de89cf9d156617ef3c33d8bbed30b89ea42dddd870d40e624addddf0f", size = 2639273, upload-time = "2026-09-24T21:58:15.378Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/73/84b1cd1affc49d4cf2265227e891b2745b65b768c82fa237bcce48ab9394/rocm_bindings_systems-10.0.0.0.1.2-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6e49433cceaf8a5bcb6991b7319042a5db66998fd605cf51bbefa0109ab8df84", size = 2630257, upload-time = "2026-09-24T21:58:17.154Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/45/c74f7a717be703cfdd74cf3e16d68dad04cbb479130deaa547035fb38d27/rocm_bindings_systems-10.0.0.0.1.2-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5a73bbe25009608f1a72f1bb85230ddf8543c333c6fe8b16f6e7e6bbc1e0fabb", size = 2652737, upload-time = "2026-09-24T21:58:18.867Z" },
 ]
 
 [[package]]
