@@ -396,6 +396,8 @@ def test_a_difference_step_over_a_guard_is_taken_the_other_way():
 def test_an_incomplete_cuda_stack_is_the_cpu_target(monkeypatch, missing):
     """numba-CUDA without Enzyme imports, and then fails inside the first implicit solve."""
     monkeypatch.setattr(_target, "_missing_cuda_packages", lambda: missing)
+    # and no numba.hip, which would be the target before the CPU
+    monkeypatch.setattr(_target, "_hip_unavailable", lambda: "not installed")
     monkeypatch.delenv("MODAX_TARGET", raising=False)
     assert _target._choose() == "cpu"
     monkeypatch.setenv("MODAX_TARGET", "cuda")
@@ -405,6 +407,7 @@ def test_an_incomplete_cuda_stack_is_the_cpu_target(monkeypatch, missing):
 
 def test_the_cpu_target_can_be_forced_beside_a_complete_cuda_stack(monkeypatch):
     monkeypatch.setattr(_target, "_missing_cuda_packages", list)
+    monkeypatch.setattr(_target, "_hip_unavailable", lambda: "not installed")
     monkeypatch.delenv("MODAX_TARGET", raising=False)
     assert _target._choose() == "cuda"
     monkeypatch.setenv("MODAX_TARGET", "cpu")
