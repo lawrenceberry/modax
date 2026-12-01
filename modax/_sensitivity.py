@@ -65,14 +65,17 @@ from jax._src.interpreters.batching import BatchTracer
 from jax._src.interpreters.partial_eval import JaxprTracer
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
-from numba_cuda_mlir import types
-from numba_cuda_mlir.numba_cuda.typing.templates import Signature
-from numba_enzyme import jvp
 
 from modax import _precision
 from modax._jax_numba_custom_call import compile_target
 from modax._numba_common import OdeFn, SolverStats, as_cuda_device
 from modax._params import combine_params
+from modax._target import TARGET, Signature, device_return_type, types
+
+if TARGET == "cuda":
+    from numba_enzyme import jvp
+else:
+    from modax import _enzyme_cpu
 
 Tangent = Callable[..., None]
 """An Enzyme forward sweep: ``(out, *args, *directions)``, writing ``out``."""
@@ -177,7 +180,7 @@ def quantity_count(
         types.UniTuple(_precision.REAL_T, n_params),
         *((types.UniTuple(_precision.REAL_T, n_inputs),) if n_inputs else ()),
     )
-    returned = as_cuda_device(quantities).compile_device(args).signature.return_type
+    returned = device_return_type(as_cuda_device(quantities), args)
     if not (
         isinstance(returned, types.BaseTuple)
         and len(returned) > 0
@@ -199,6 +202,8 @@ def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tange
     ``J_y s_b + J_p dp_b`` is the sweep seeded with ``(s_b, 0, dp_b)``.
     Building it from unit columns would cost ``n_vars + 1`` sweeps.
     """
+    if TARGET == "cpu":
+        return _enzyme_cpu.make_tangent(fn, n_outputs, n_vars, n_params)
     # For the kernel's own target (compile_target), so the two link on Blackwell.
     return jvp(
         as_cuda_device(fn),
@@ -221,6 +226,8 @@ def make_second_tangent(
     direction ``w`` is the inner direction's own variation. A caller passing
     zero for it gets the plain bilinear form.
     """
+    if TARGET == "cpu":
+        return _enzyme_cpu.make_second_tangent(fn, n_outputs, n_vars, n_params)
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()
     return jvp(
@@ -237,6 +244,8 @@ def clear_caches() -> None:
     make_tangent.cache_clear()
     make_second_tangent.cache_clear()
     quantity_count.cache_clear()
+    if TARGET == "cpu":
+        _enzyme_cpu.clear_caches()
 
 
 def augmented_error_weights(

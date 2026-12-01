@@ -33,18 +33,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
-from numba_cuda_mlir import cuda, types
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
 
-from modax import (
-    _cuda_extras,  # noqa: F401  (cuda.threadfence)
-    _precision,
-)
+from modax import _precision
 from modax import _rodas5P as R
 from modax import _tsit5 as T
 from modax._codegen import exec_source, tuple_store
-from modax._kernel_cache import enable_content_cache
 from modax._methods import (
     TSIT5_STABILITY_SIZE,
     Auto,
@@ -61,6 +54,19 @@ from modax._sensitivity import (
 )
 from modax._sparse_direct import sparse_direct_solver_for
 from modax._sparsity import Pattern, dense_jacobian
+from modax._target import (
+    TARGET,
+    consteval,
+    cuda,
+    jit_kernel,
+    kernel_lines,
+    kernel_names,
+    types,
+)
+from modax._target import DeviceFunction as MLIRDispatcher
+
+if TARGET == "cuda":
+    from modax import _cuda_extras  # noqa: F401  (cuda.threadfence)
 
 # --- the user's description -----------------------------------------------------------
 
@@ -2112,11 +2118,17 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
     table = "table, rows" if reads else ""
     published = "nodes, node_count" if publishes else ""
     params = ", ".join(x for x in (_INPUTS, table, _OUTPUTS, published) if x)
+    call = (
+        f"run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
+        f"{published or 'hist, accepted_out'}, accepted_out, times_all)"
+    )
+    if TARGET == "cpu":
+        lines = kernel_lines(params, [("y0.shape[0]", call)])
+        return exec_source("kernel", lines, {"run": run, **kernel_names()})
     lines = [
         f"def kernel({params}):",
         f"    i = cuda.blockIdx.x * {int(tpb)} + cuda.threadIdx.x",
-        f"    run(i, {_INPUTS}, {table or 'hist, accepted_out'}, {_OUTPUTS}, "
-        f"{published or 'hist, accepted_out'}, accepted_out, times_all)",
+        f"    {call}",
     ]
     kernel = exec_source("kernel", lines, {"run": run, "cuda": cuda})
     return kernel
@@ -2144,6 +2156,10 @@ def _build(system: System, n_params: int, options):
 
 
 def _jit_kernel(kernel, options):
+    if TARGET == "cpu":
+        return jit_kernel(kernel)
+    from modax._kernel_cache import enable_content_cache
+
     jit_options: dict[str, Any] = (
         {}
         if options.max_registers is None
@@ -2200,6 +2216,9 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
         "    row_0 = 0",
     ]
     branches: list[str] = []
+    # the CPU's form: each block's row of the table, then a loop over its lanes
+    table_rows = ["    row_0 = 0"]
+    loops: list[tuple[str, str]] = []
     for k, (system, n, opts) in enumerate(zip(systems, n_params, options)):
         plan, meth, fn = _build(system, n, opts)
         reads, publishes = plan.m > 0, system.outputs is not None
@@ -2222,15 +2241,23 @@ def make_graph_kernel(systems: tuple, n_params: tuple, options: tuple):
             f"nodes[row_{k}:], count[row_{k}:]" if publishes else f"hist_{k}, acc_{k}"
         )
         progress = "count" if reads else f"acc_{k}"
+        arguments = (
+            f"y0_{k}, t_{k}, p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, "
+            f"{table}, {', '.join(outs)}, {written}, {progress}, "
+            f"{f'g_{k}' if system.dense_nodes else f't_{k}'}"
+        )
         branches += [
             f"    if b >= start_{k} and b < start_{k + 1}:",
-            f"        run_{k}((b - start_{k}) * tpb + cuda.threadIdx.x, y0_{k}, t_{k},",
-            f"              p_{k}, dt0, rtol, atol, max_steps, trows_{k}, w_{k}, {table},",
-            f"              {', '.join(outs)}, {written}, {progress}, "
-            f"{f'g_{k}' if system.dense_nodes else f't_{k}'})",
+            f"        run_{k}((b - start_{k}) * tpb + cuda.threadIdx.x, {arguments})",
         ]
-    body = bounds + branches
-    lines = [f"def kernel({', '.join(header + outputs)}):", *body]
+        table_rows.append(bounds[-1])
+        loops.append((f"y0_{k}.shape[0]", f"run_{k}(i, {arguments})"))
+    if TARGET == "cpu":
+        first, *loop_lines = kernel_lines(", ".join(header + outputs), loops)
+        lines = [first, *table_rows, *loop_lines]
+        runs.update(kernel_names())
+    else:
+        lines = [f"def kernel({', '.join(header + outputs)}):", *bounds, *branches]
     kernel = exec_source("kernel", lines, runs)
     return _jit_kernel(kernel, options[-1])
 

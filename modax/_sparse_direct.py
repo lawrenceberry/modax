@@ -58,9 +58,6 @@ from typing import ClassVar, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
-from numba_cuda_mlir import cuda
-from numba_cuda_mlir.cuda.experimental import consteval
-from numba_cuda_mlir.descriptor import MLIRDispatcher
 
 from modax._methods import Ordering
 from modax._sparsity import (
@@ -70,6 +67,8 @@ from modax._sparsity import (
     colour_sparsity,
     normalize_sparsity,
 )
+from modax._target import DeviceFunction as MLIRDispatcher
+from modax._target import consteval, cuda
 
 IndexTable: TypeAlias = npt.NDArray[np.int32]
 """A table of slots or offsets, ``int32`` because that is what the device reads."""

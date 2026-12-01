@@ -27,7 +27,7 @@ from modax._jax_common import (
     make_directional_solver,
     prepare_inputs,
 )
-from modax._jax_numba_custom_call import CudaLaunch, make_launch
+from modax._jax_numba_custom_call import CpuLaunch, CudaLaunch, make_launch
 from modax._methods import Auto, Method, Rodas5P, Tsit5
 from modax._numba_common import (
     HookedOutput,
@@ -50,6 +50,7 @@ from modax._sensitivity import (
 from modax._sensitivity import clear_caches as clear_sensitivity_caches
 from modax._sparse_direct import sparse_direct_solver_for
 from modax._sparsity import Pattern, normalize_sparsity
+from modax._target import TARGET
 
 if TYPE_CHECKING:
     from modax._sparsity import Sparsity
@@ -468,9 +469,11 @@ def _make_jax_launch(
     n_params: int,
     options: KernelOptions,
     reads: bool,
-) -> CudaLaunch:
+) -> CudaLaunch | CpuLaunch:
     """Compile, load and size the kernel behind one ensemble launch."""
     kernel, tpb = make_generated_kernel(system, n_params, options)
+    if TARGET == "cpu":
+        return CpuLaunch(kernel)
     return make_launch(
         kernel,
         solver_argtypes(reads, system.outputs is not None),
