@@ -10,13 +10,13 @@ forms modax, DISCO-EB and DISCO-CMB write:
 * ``consteval(expr)`` becomes the value of ``expr``, evaluated in the
   function's globals and closure: a literal when the value is a number, a
   string, ``None`` or a tuple of those, and otherwise a name bound to the
-  object in the rewritten function's globals;
+  object in the rewritten function's globals.
 * ``name = consteval(expr)`` also makes ``name`` known to the expressions
-  after it;
+  after it.
 * ``for target in consteval(iterable):`` copies the body once per item with
   the target's names replaced by the item's values, and ``target`` may be a
-  nested tuple;
-* an ``if`` whose test is then a literal keeps the branch it selects.
+  nested tuple.
+* An ``if`` whose test is then a literal keeps the branch it selects.
 
 ``with consteval():`` blocks and ``current_target_options()`` are not
 supported, and neither is ``break`` or ``continue`` in an unrolled loop.

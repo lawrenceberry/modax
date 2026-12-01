@@ -52,7 +52,9 @@ pip install "modax-solvers[cuda13]"   # or [cuda12]; Python 3.10 needs cuda12
 ```
 
 There is no system library to install first: every dependency ships wheels,
-the AMD ordering included. A GPU is needed to run a solve. The Enzyme-derived
+the AMD ordering included. A solve runs on an NVIDIA GPU, or without one on
+the CPU, one trajectory per core (see "Running on the CPU" in the
+documentation). The Enzyme-derived
 Jacobians come from
 [numba-enzyme-cuda](https://pypi.org/project/numba-enzyme-cuda/), the
 CUDA-enabled fork of numba-enzyme, which carries its own LLVM 15 and Enzyme

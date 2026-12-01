@@ -12,11 +12,11 @@
 :end-before: <!-- end:install -->
 ```
 
-The CPU install is enough to build these docs and to run the host-side part
-of the test suite, which is small: most tests need a device, and
-`tests/test_examples.py` compiles the examples' callbacks with
-`cuda.compile_ptx`, which initialises the CUDA driver and so skips without
-one.
+Without a GPU a solve runs on the CPU, one trajectory per core
+([Running on the CPU](usage/cpu.md)). That is enough to build these docs
+and to run the test suite, except the tests that drive numba-CUDA itself,
+such as `tests/test_examples.py`, which compiles the examples' callbacks
+with `cuda.compile_ptx`.
 
 ## Your first solve
 
@@ -83,6 +83,7 @@ usage/running
 usage/sparse
 usage/switching-methods
 usage/gradients
+usage/cpu
 ```
 
 ```{toctree}

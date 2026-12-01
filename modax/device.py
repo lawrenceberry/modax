@@ -6,14 +6,14 @@ A package that compiles device functions of its own beside modax's kernels
 are numba-cuda-mlir's own on the CUDA target and plain-numba stand-ins on the
 CPU target, so one source serves both:
 
-```python
-from modax.device import cuda, types
+.. code-block:: python
 
-@cuda.jit(device=True)
-def helper(y, out):
-    scratch = cuda.local.array(8, types.float64)
-    ...
-```
+    from modax.device import cuda, types
+
+    @cuda.jit(device=True)
+    def helper(y, out):
+        scratch = cuda.local.array(8, types.float64)
+        ...
 
 ``target`` is ``"cuda"`` or ``"cpu"``, decided when modax is imported:
 ``"cpu"`` where numba-cuda-mlir or numba-enzyme is not installed, or with
