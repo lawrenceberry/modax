@@ -584,8 +584,62 @@ stiff sensitivity system; this is what to know before touching the code.
   cost is `jacfwd`'s: no adjoint is solved. Under `jit` the tangents are
   `DynamicJaxprTracer`s for `jit(jvp(f))` and `grad(jit(f))` alike, so
   the second goes directional and fails at transposition with JAX's
-  "Linearization failed" error; `jit(grad(f))` works. Second order through
-  the solve fails in either mode, the launch having no derivative rule.
+  "Linearization failed" error; `jit(grad(f))` works.
+- **Second order: the directional launch has a JVP rule of its own**
+  (2026-12-12; `second_rule` in `_jax_common.make_directional_solver` and
+  `_blocks._directional`, outside `custom_vmap` as the solve's rule is). Its
+  derivative along one more direction `v` is a launch with
+  `SensitivitySpec.pairs`: the inner directions' columns, `v`'s column,
+  and for each pair `(a, b)` the column `h' = J_y h + D2 f [u_a, u_b] +
+  J_p ddp`, `u_a = (s_a, 0, dp_a)`. `n_sens` counts every column, so the
+  kernel's layout (`size`, the hook's rows, the table's blocks, `hseed`)
+  is unchanged; `_Plan.n1`, `n2` and `pairs` tell the orders apart, and
+  only `_joint_with_pairs`, `_stage_solve_with_pairs`, `_hook_with_pairs`
+  and `_publisher_with_pairs` read them. A pair's window of the parameter
+  row and its `dy0` hold the second-order seeds: the tangent of `dp_a` and
+  `dy0_a` along `b`, zero unless the solve's inputs are nonlinear in what
+  is differentiated. The rate of `h` is `jvp(jvp(f))` with `w = (h, 0,
+  ddp)` fourth; its row of the joint Jacobian applied to the stage
+  increments of the state and of the two columns, and its `dF/dt`, are
+  `make_third_tangent`, `jvp(jvp(jvp(f)))`, called `(out, x, u, v, w, a,
+  b, c, d)` for `D3 f[u, v, a] + D2 f[b, v] + D2 f[u, c] + D2 f[w, a] + D
+  f[d]`. Third order needs numba-enzyme's fix of the nested levels'
+  parameter list (a level takes a direction per argument of the level
+  below, 8 groups at depth 3; it built 6). A reader's seed for `h` is the
+  Hermite block of its inputs' second-order tangents, which the upstream
+  publishes with slopes from one third-order sweep. `second(n_in,
+  n_out)` is a `custom_vmap`: a `vmap` over the inner directions alone or
+  the outer directions alone folds into more columns (`fold_pairs`,
+  `unfold_outer`), anything else ensembles. `max_directions_per_thread =
+  k` gives a thread one outer direction and `w` inner ones with their
+  pairs, `2 w + 1 <= k` columns and `w = 1` at least
+  (`second_order_width`, `_along_second`, `_blocks._second_along`). `jax.hessian`,
+  `jacfwd(jacfwd)`, a JVP of `jacfwd`, `by_forward_mode` under either, and
+  `vmap` of them work; reverse mode outermost raises
+  `REVERSE_OVER_DERIVATIVE`, and third order fails at the FFI call.
+  The third-order sweep is exact, with no option to approximate it
+  (2026-12-13, the user's decision: a Hessian is exact and free of finite
+  differences, or absent). Central differences of second-order sweeps and
+  leaving `D3 f[u, v, a]` out were both written and removed. They were
+  tried because DISCO-EB's float32 Hessian was NaN throughout: Enzyme's
+  quotient rule `(da b - a db) / (b b)` nested three times divides by
+  `b^8`, zero in float32 for `1 / a` at the start scale factor 2e-7, so
+  the sweep was NaN even along zero directions. numba-enzyme now spells
+  every division by a value as a product with `pow(b, -1)` before a
+  third-level Enzyme pass (`_divisions_as_powers`), whose rule forms
+  `pow(b, -4)` at most, and turns the powers back into reciprocals after
+  it. A division by a constant becomes a product with its reciprocal:
+  the quotient rule folds the constant's eighth power, a literal zero
+  for 6e-10. A divisor whose fourth power leaves float32 still fails,
+  the same bound the quotient rule sets at second order. With one
+  rescaling in RECFAST, DISCO-EB's float32 Hessian is then 5e-5 of its
+  largest entry from the float64 one.
+  The pairs are `n_in x n_out`, with no use of a Hessian's symmetry: the
+  rule cannot see that the two sets of directions are the same. A kernel
+  with every pair in one thread unrolls `advance` over `n (1 + 2 d + d^2)`
+  components and compiles slowly (two blocks of one state, `d = 4`: 180
+  s; one direction a thread: under 1 s). `tests/test_second_order.py`
+  pins it against closed forms.
 - **`jacfwd` adds columns** (`_jax_common.make_directional_solver`).
   `jacfwd` maps the tangents with the primals fixed and demands an unmapped
   primal output. The solver's vmap rule folds the mapped axis into the

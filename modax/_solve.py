@@ -271,8 +271,9 @@ def solve(
     def directional(n_columns: int | None) -> DirectionalSolver:
         # The kernel integrates a column per direction, seeded with that
         # direction's window of the parameter row.
-        def run_for(n_dirs: int, copies: int = 1):
+        def run_for(n_dirs: int, copies: int = 1, pairs=()):
             # ``copies`` repeats every trajectory, and so its error weights.
+            # ``pairs`` adds second-order columns, for a derivative of the launch.
             weights = settings.error_weights
             if copies > 1 and weights is not None and np.ndim(weights) == 2:
                 weights = np.repeat(np.asarray(weights), copies, axis=0)
@@ -282,7 +283,11 @@ def solve(
                 options=replace(
                     options,
                     spec=SensitivitySpec(
-                        n_vars, n_params, n_dirs, error_control=sens_error_control
+                        n_vars,
+                        n_params,
+                        n_dirs,
+                        error_control=sens_error_control,
+                        pairs=pairs,
                     ),
                 ),
                 settings=replace(settings, error_weights=weights),

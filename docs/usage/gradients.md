@@ -25,7 +25,8 @@ Derivatives are computed only when a differentiation transform requests
 them, so an undifferentiated `solve(...)` runs the same kernel as before at
 no additional cost. Reverse mode (`jax.grad`, `jax.value_and_grad`,
 `jax.vjp`, `jax.jacrev`, `jax.linearize`) works too, at forward mode's
-cost, as the Reverse mode section below explains.
+cost, as the Reverse mode section below explains. Second derivatives also
+work, e.g. `jax.hessian` and `jax.jacfwd(jax.jacfwd(loss))`.
 
 Sensitivity analysis is implemented in `modax/_sensitivity.py`.
 
@@ -179,6 +180,33 @@ the state before the directions gives the exact solution of the joint linear
 system rather than an approximation to it. Nothing is stored between steps:
 $s$ needs $y$ at the step's own stage points, and the joint step has them in
 hand.
+
+### Second derivatives
+
+```python
+hessian = jax.hessian(loss)(params)                # forward over reverse
+hessian = jax.jacfwd(jax.jacfwd(loss))(params)     # forward over forward
+```
+
+Let $s_a$ be the sensitivity along a direction $a$ and $h_{ab}$ its
+derivative along a second direction $b$. Differentiating the equation of
+$s_a$ gives
+
+$$h_{ab}' = J_y\,h_{ab} + D^2 f\,[u_a, u_b] + J_p\,\ddot p_{ab}, \qquad u_a = (s_a, 0, \dot p_a),$$
+
+where $\ddot p_{ab}$ is the derivative of $\dot p_a$ along $b$, zero unless
+the inputs of the solve depend nonlinearly on what you differentiate. The
+equation is linear in $h_{ab}$ with the Jacobian of the state, so modax
+integrates each $h_{ab}$ in the same launch as $s_a$ and $s_b$ and reuses
+the factorisation of the state. Nested Enzyme `jvp` sweeps of `ode_fn`
+compute the higher-order terms exactly, with no finite differences.
+
+A Hessian in $d$ inputs integrates $n_\text{vars}(1 + 2d + d^2)$ components
+per trajectory. `max_directions_per_thread` spreads them over several
+threads, as described in the next section.
+
+Reverse mode outermost, as in `jax.jacrev(jax.jacfwd(loss))`, raises an
+error. modax does not implement third derivatives.
 
 ### Implementation
 

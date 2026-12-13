@@ -88,36 +88,52 @@ class SensitivitySpec:
     and then each direction's ``dy0``, and its parameter row the parameters
     and then each direction's ``dp`` (:attr:`row_width` entries).
 
+    ``pairs`` adds second-order columns. Pair ``(a, b)`` is the column
+    ``h = D2 y [d_a, d_b]``, the derivative of direction ``a``'s column along
+    direction ``b``. It follows the directions' columns, in the state and in
+    the parameter row, where its window holds the second-order seed: the
+    variation of ``dp_a`` along ``d_b``, as its ``dy0`` holds that of
+    ``dy0_a``.
+
     Raises:
-        ValueError: The spec carries no direction.
+        ValueError: The spec carries no direction, or a pair names a
+            direction it does not have.
     """
 
     n_vars: int
     n_params: int
     n_dirs: int
     error_control: bool = True
+    pairs: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if self.n_dirs < 1:
             raise ValueError("a sensitivity spec must carry at least one direction")
+        for a, b in self.pairs:
+            if not (0 <= a < self.n_dirs and 0 <= b < self.n_dirs):
+                raise ValueError(
+                    f"the pair ({a}, {b}) names a direction outside the spec's "
+                    f"{self.n_dirs}"
+                )
 
     @property
     def n_sens(self) -> int:
-        return self.n_dirs
+        """The columns beside the state: the directions', then the pairs'."""
+        return self.n_dirs + len(self.pairs)
 
     @property
     def row_width(self) -> int:
-        """The parameter row's length: the parameters, then a ``dp`` per direction."""
-        return self.n_params * (1 + self.n_dirs)
+        """The parameter row's length: the parameters, then a window per column."""
+        return self.n_params * (1 + self.n_sens)
 
     def direction_offset(self, b: int) -> int:
-        """Where direction ``b``'s ``dp`` starts in the parameter row."""
+        """Where column ``b``'s window starts in the parameter row."""
         return self.n_params * (1 + b)
 
     @property
     def n_aug(self) -> int:
-        """Size of the joint ``[y, s_0, ...]`` system the kernel integrates."""
-        return self.n_vars * (1 + self.n_dirs)
+        """Size of the joint ``[y, s_0, ..., h_0, ...]`` system the kernel integrates."""
+        return self.n_vars * (1 + self.n_sens)
 
     @property
     def n_error(self) -> int:
@@ -141,7 +157,7 @@ def own_params(n_params: int, spec: SensitivitySpec | None) -> int:
     if n_params != spec.row_width:
         raise ValueError(
             f"a joint launch's parameter row has {spec.row_width} entries "
-            f"({spec.n_params} parameters and {spec.n_dirs} directions), "
+            f"({spec.n_params} parameters and {spec.n_sens} columns), "
             f"got {n_params}"
         )
     return spec.n_params
@@ -228,6 +244,36 @@ def make_second_tangent(
     )
 
 
+@functools.cache
+def make_third_tangent(
+    fn: OdeFn, n_outputs: int, n_vars: int, n_params: int
+) -> Tangent:
+    """The derivative of :func:`make_second_tangent`'s sweep, forward over forward over forward.
+
+    Called as ``(out, x, u, v, w, a, b, c, d)``, each a ``(y, t, p)``, it
+    returns
+
+        D3 f[u, v, a] + D2 f[b, v] + D2 f[u, c] + D2 f[w, a] + D f[d].
+
+    A second-order column ``h`` has the rate ``D2 f[u, v] + D f[w]`` with
+    ``u`` and ``v`` its two directions' columns and seeds and ``w = (h, 0,
+    ddp)``. With ``a``, ``b`` and ``c`` the stage increments of the state
+    and of the two columns this is the joint Jacobian's row of ``h`` applied
+    to them, and with ``a = (0, 1, 0)`` that row's ``dF/dt``.
+    """
+    signature = _quantity_signature(n_outputs, n_vars, n_params)
+    cc = compile_target()
+    return jvp(
+        jvp(
+            jvp(as_cuda_device(fn), signature=signature, cc=cc),
+            signature=signature,
+            cc=cc,
+        ),
+        signature=signature,
+        cc=cc,
+    )
+
+
 def clear_caches() -> None:
     """Drop the cached Enzyme derivatives and hook widths.
 
@@ -236,6 +282,7 @@ def clear_caches() -> None:
     """
     make_tangent.cache_clear()
     make_second_tangent.cache_clear()
+    make_third_tangent.cache_clear()
     quantity_count.cache_clear()
 
 

@@ -57,6 +57,7 @@ from modax._sensitivity import (
     SensitivitySpec,
     make_second_tangent,
     make_tangent,
+    make_third_tangent,
     own_params,
 )
 from modax._sparse_direct import sparse_direct_solver_for
@@ -120,9 +121,10 @@ class _Plan:
     system: System
     n_params: int
     p_local: int  # the local parameter row's length
-    n_sens: int
-    dir_param_col: tuple[int, ...]  # where each direction's dp starts in the row
+    n_sens: int  # the columns beside the state: the directions', then the pairs'
+    dir_param_col: tuple[int, ...]  # where each column's window starts in the row
     n_dp: int  # the parameters a direction moves, 0 without directions
+    pairs: tuple[tuple[int, int], ...] = ()  # each second-order column's directions
 
     @property
     def n(self) -> int:
@@ -131,6 +133,16 @@ class _Plan:
     @property
     def ns(self) -> int:
         return self.n_sens
+
+    @property
+    def n1(self) -> int:
+        """The directions: the first-order columns."""
+        return self.n_sens - len(self.pairs)
+
+    @property
+    def n2(self) -> int:
+        """The second-order columns, one per pair."""
+        return len(self.pairs)
 
     @property
     def size(self) -> int:
@@ -232,7 +244,8 @@ def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> 
     )
     n_dp = spec.n_params if spec is not None else 0
     p_local = n_params + (2 + 4 * system.n_inputs if system.n_inputs else 0)
-    return _Plan(system, n_params, p_local, n_sens, dir_param_col, n_dp)
+    pairs = spec.pairs if spec is not None else ()
+    return _Plan(system, n_params, p_local, n_sens, dir_param_col, n_dp, pairs)
 
 
 # --- generated wrappers: the upstream quantities as polynomials of t ------------------
@@ -445,6 +458,8 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
         return save_hook
 
     tangent_of = make_tangent(fn, n_out, n, P_LOCAL)
+    if plan.n2:
+        return _hook_with_pairs(fn, tangent_of, seed, plan, put)
 
     @cuda.jit(device=True)
     def save_hook_and_tangents(save_idx, y, t, p_local, acc, pbuf, hseed):
@@ -460,6 +475,69 @@ def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
                 acc[out + j] = tan[j]
 
     return save_hook_and_tangents
+
+
+def _pair_tables(plan: _Plan) -> tuple[np.ndarray, np.ndarray]:
+    """Each second-order column's two directions, as index tables."""
+    return _table([a for a, _ in plan.pairs]), _table([b for _, b in plan.pairs])
+
+
+def _hook_with_pairs(fn, tangent_of, seed, plan: _Plan, put) -> MLIRDispatcher:
+    """The save hook of a system with second-order columns.
+
+    After the values and each direction's tangent it stores, for the pair
+    ``(a, b)`` with column ``h``, ``D2 q [(s_a, 0, dp_a), (s_b, 0, dp_b)] +
+    D q [(h, 0, ddp)]``: one forward-over-forward sweep.
+    """
+    n, n1, n2, P_LOCAL = plan.n, plan.n1, plan.n2, plan.p_local
+    n_out = int(plan.system.n_hook)
+    width = n_out * (1 + plan.ns)
+    second_of = make_second_tangent(fn, n_out, n, P_LOCAL)
+    first_t, second_t = _pair_tables(plan)
+
+    @cuda.jit(device=True)
+    def save_hook_and_second(save_idx, y, t, p_local, acc, pbuf, hseed):
+        base = width * save_idx
+        put(fn(y[0:n], t, p_local), acc, base)
+        tan = cuda.local.array(n_out, _precision.REAL_T)
+        for kk in range(n1):
+            column = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            tangent_of(tan, y[0:n], t, p_local, y[column : column + n], 0.0, pbuf)
+            out = base + n_out * (1 + kk)
+            for j in range(n_out):
+                acc[out + j] = tan[j]
+        pa = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        pb = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        for jj in range(n2):
+            a = cuda.const.array_like(first_t)[jj]
+            b = cuda.const.array_like(second_t)[jj]
+            ca = n + a * n
+            cb = n + b * n
+            ch = n + (n1 + jj) * n
+            seed(a, p_local, pa, hseed)
+            seed(b, p_local, pb, hseed)
+            seed(n1 + jj, p_local, pbuf, hseed)
+            second_of(
+                tan,
+                y[0:n],
+                t,
+                p_local,
+                y[ca : ca + n],
+                0.0,
+                pa,
+                y[cb : cb + n],
+                0.0,
+                pb,
+                y[ch : ch + n],
+                0.0,
+                pbuf,
+            )
+            out = base + n_out * (1 + n1 + jj)
+            for j in range(n_out):
+                acc[out + j] = tan[j]
+
+    return save_hook_and_second
 
 
 def _make_publisher(
@@ -521,6 +599,8 @@ def _publisher_with_tangents(fn, tangent_of, seed, plan: _Plan, put) -> MLIRDisp
     n, ns, m, P_LOCAL = plan.n, plan.ns, int(plan.system.n_outputs), plan.p_local
     block = 1 + 2 * m
     second_of = make_second_tangent(fn, m, n, P_LOCAL)
+    if plan.n2:
+        return _publisher_with_pairs(fn, tangent_of, second_of, seed, plan, put)
 
     @cuda.jit(device=True)
     def publish_with_tangents(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
@@ -557,6 +637,123 @@ def _publisher_with_tangents(fn, tangent_of, seed, plan: _Plan, put) -> MLIRDisp
                 nodes[c, off + 1 + m + j] = tan[j]
 
     return publish_with_tangents
+
+
+def _publisher_with_pairs(
+    fn, tangent_of, second_of, seed, plan: _Plan, put
+) -> MLIRDispatcher:
+    """``publish_at`` of a system with second-order columns.
+
+    A pair's block holds ``d2q = D2 q [u_a, u_b] + D q [(h, 0, ddp)]``, with
+    ``u_a = (s_a, 0, dp_a)``, and its slope, the time derivative of that along
+    the joint flow: the third-order sweep with the rates of the state and of
+    the three columns as its last four directions.
+    """
+    n, n1, n2, m, P_LOCAL = (
+        plan.n,
+        plan.n1,
+        plan.n2,
+        int(plan.system.n_outputs),
+        plan.p_local,
+    )
+    block = 1 + 2 * m
+    first_t, second_t = _pair_tables(plan)
+    third_of = make_third_tangent(fn, m, n, P_LOCAL)
+
+    @cuda.jit(device=True)
+    def publish_with_pairs(c, y, t, p_local, nodes, pbuf, hseed, zero, fz):
+        nodes[c, 0] = t
+        put(fn(y[0:n], t, p_local), nodes[c], 1)
+        tan = cuda.local.array(m, _precision.REAL_T)
+        tangent_of(tan, y[0:n], t, p_local, fz[0:n], 1.0, zero[0:P_LOCAL])
+        for j in range(m):
+            nodes[c, 1 + m + j] = tan[j]
+        for kk in range(n1):
+            column = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            tangent_of(tan, y[0:n], t, p_local, y[column : column + n], 0.0, pbuf)
+            off = (1 + kk) * block
+            nodes[c, off] = 0.0
+            for j in range(m):
+                nodes[c, off + 1 + j] = tan[j]
+            second_of(
+                tan,
+                y[0:n],
+                t,
+                p_local,
+                y[column : column + n],
+                0.0,
+                pbuf,
+                fz[0:n],
+                1.0,
+                zero[0:P_LOCAL],
+                fz[column : column + n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for j in range(m):
+                nodes[c, off + 1 + m + j] = tan[j]
+        pa = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        pb = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        for jj in range(n2):
+            a = cuda.const.array_like(first_t)[jj]
+            b = cuda.const.array_like(second_t)[jj]
+            ca = n + a * n
+            cb = n + b * n
+            ch = n + (n1 + jj) * n
+            seed(a, p_local, pa, hseed)
+            seed(b, p_local, pb, hseed)
+            seed(n1 + jj, p_local, pbuf, hseed)
+            off = (1 + n1 + jj) * block
+            nodes[c, off] = 0.0
+            second_of(
+                tan,
+                y[0:n],
+                t,
+                p_local,
+                y[ca : ca + n],
+                0.0,
+                pa,
+                y[cb : cb + n],
+                0.0,
+                pb,
+                y[ch : ch + n],
+                0.0,
+                pbuf,
+            )
+            for j in range(m):
+                nodes[c, off + 1 + j] = tan[j]
+            third_of(
+                tan,
+                y[0:n],
+                t,
+                p_local,
+                y[ca : ca + n],
+                0.0,
+                pa,
+                y[cb : cb + n],
+                0.0,
+                pb,
+                y[ch : ch + n],
+                0.0,
+                pbuf,
+                fz[0:n],
+                1.0,
+                zero[0:P_LOCAL],
+                fz[ca : ca + n],
+                0.0,
+                zero[0:P_LOCAL],
+                fz[cb : cb + n],
+                0.0,
+                zero[0:P_LOCAL],
+                fz[ch : ch + n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for j in range(m):
+                nodes[c, off + 1 + m + j] = tan[j]
+
+    return publish_with_pairs
 
 
 @functools.cache
@@ -892,7 +1089,12 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # Without directions the sensitivity loops are left out rather than run
     # zero times: numba types a loop body it never enters, and typing the
     # tangent call builds a derivative of that arity.
-    if ns > 0:
+    third: Any = make_third_tangent(rhs, n, n, P_LOCAL) if plan.n2 else None
+    if plan.n2:
+        write, sens_dt = _joint_with_pairs(
+            plan, rhs, put_rates, tangent, second, third, seed
+        )
+    elif ns > 0:
 
         @cuda.jit(device=True)
         def write(z, t, p_local, out, pbuf, hseed, zero):
@@ -1077,6 +1279,11 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
                 solve_local(lu, ipiv, rhs_buf)
                 for j in range(n):
                     k_stages[s, base + j] = _precision.REAL_NP(rhs_buf[j])
+
+    if plan.n2:
+        stage_solve = _stage_solve_with_pairs(
+            plan, second, third, seed, solve_local, lu_dtype
+        )
 
     # The state rows go to the solver's buffer, the sensitivity rows stay in
     # ``work`` until their own solve -- as two loops, never as a branch
@@ -1452,6 +1659,220 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         "ipiv": ipiv_size,
         **explicit,
     }
+
+
+def _joint_with_pairs(plan: _Plan, rhs, put_rates, tangent, second, third, seed):
+    """``(write, sens_dt)`` of a system with second-order columns.
+
+    Pair ``(a, b)``'s column ``h`` has the rate ``D2 f [u_a, u_b] + D f [(h,
+    0, ddp)]``, ``u_a = (s_a, 0, dp_a)`` being direction ``a``'s column and
+    seed: the derivative of ``s_a``'s rate along direction ``b``. Its
+    ``dF/dt`` is the third-order sweep with the time direction fifth.
+    """
+    n, n1, n2, P_LOCAL = plan.n, plan.n1, plan.n2, plan.p_local
+    first_t, second_t = _pair_tables(plan)
+
+    @cuda.jit(device=True)
+    def write(z, t, p_local, out, pbuf, hseed, zero):
+        put_rates(rhs(z, t, p_local), out, 0)
+        tan = cuda.local.array(n, _precision.REAL_T)
+        for kk in range(n1):
+            base = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            tangent(tan, z, t, p_local, z[base : base + n], 0.0, pbuf)
+            for r in range(n):
+                out[base + r] = tan[r]
+        pa = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        pb = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        for jj in range(n2):
+            a = cuda.const.array_like(first_t)[jj]
+            b = cuda.const.array_like(second_t)[jj]
+            ca = n + a * n
+            cb = n + b * n
+            ch = n + (n1 + jj) * n
+            seed(a, p_local, pa, hseed)
+            seed(b, p_local, pb, hseed)
+            seed(n1 + jj, p_local, pbuf, hseed)
+            second(
+                tan,
+                z,
+                t,
+                p_local,
+                z[ca : ca + n],
+                0.0,
+                pa,
+                z[cb : cb + n],
+                0.0,
+                pb,
+                z[ch : ch + n],
+                0.0,
+                pbuf,
+            )
+            for r in range(n):
+                out[ch + r] = tan[r]
+
+    @cuda.jit(device=True)
+    def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
+        column = cuda.local.array(n, _precision.REAL_T)
+        for kk in range(n1):
+            base = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            second(
+                column,
+                z,
+                t,
+                p_local,
+                z[base : base + n],
+                0.0,
+                pbuf,
+                zero[0:n],
+                1.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for r in range(n):
+                dT[base + r] = column[r]
+        pa = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        pb = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        for jj in range(n2):
+            a = cuda.const.array_like(first_t)[jj]
+            b = cuda.const.array_like(second_t)[jj]
+            ca = n + a * n
+            cb = n + b * n
+            ch = n + (n1 + jj) * n
+            seed(a, p_local, pa, hseed)
+            seed(b, p_local, pb, hseed)
+            seed(n1 + jj, p_local, pbuf, hseed)
+            third(
+                column,
+                z,
+                t,
+                p_local,
+                z[ca : ca + n],
+                0.0,
+                pa,
+                z[cb : cb + n],
+                0.0,
+                pb,
+                z[ch : ch + n],
+                0.0,
+                pbuf,
+                zero[0:n],
+                1.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for r in range(n):
+                dT[ch + r] = column[r]
+
+    return write, sens_dt
+
+
+def _stage_solve_with_pairs(plan: _Plan, second, third, seed, solve_local, lu_dtype):
+    """``stage_solve`` of a system with second-order columns.
+
+    The joint iteration matrix stays block lower triangular with the state's
+    block on its diagonal: a pair's row couples to the state and to its two
+    directions' columns, which are solved before it. The coupling applied to
+    their stage increments is one third-order sweep.
+    """
+    n, n1, n2, P_LOCAL = plan.n, plan.n1, plan.n2, plan.p_local
+    first_t, second_t = _pair_tables(plan)
+
+    @cuda.jit(device=True)
+    def stage_solve(
+        lu, ipiv, rhs_buf, k_stages, s, work, y, p_local, t, pbuf, hseed, zero
+    ):
+        solve_local(lu, ipiv, rhs_buf)
+        for j in range(n):
+            k_stages[s, j] = _precision.REAL_NP(rhs_buf[j])
+        coupling = cuda.local.array(n, _precision.REAL_T)
+        k_state = cuda.local.array(n, _precision.REAL_T)
+        for j in range(n):
+            k_state[j] = _precision.REAL_NP(k_stages[s, j])
+        for kk in range(n1):
+            base = n + kk * n
+            seed(kk, p_local, pbuf, hseed)
+            second(
+                coupling,
+                y,
+                t,
+                p_local,
+                y[base : base + n],
+                0.0,
+                pbuf,
+                k_state,
+                0.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for j in range(n):
+                rhs_buf[j] = lu_dtype(work[base + j] + coupling[j])
+            solve_local(lu, ipiv, rhs_buf)
+            for j in range(n):
+                k_stages[s, base + j] = _precision.REAL_NP(rhs_buf[j])
+        pa = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        pb = cuda.local.array(P_LOCAL, _precision.REAL_T)
+        ka = cuda.local.array(n, _precision.REAL_T)
+        kb = cuda.local.array(n, _precision.REAL_T)
+        for jj in range(n2):
+            a = cuda.const.array_like(first_t)[jj]
+            b = cuda.const.array_like(second_t)[jj]
+            ca = n + a * n
+            cb = n + b * n
+            ch = n + (n1 + jj) * n
+            seed(a, p_local, pa, hseed)
+            seed(b, p_local, pb, hseed)
+            seed(n1 + jj, p_local, pbuf, hseed)
+            for j in range(n):
+                ka[j] = _precision.REAL_NP(k_stages[s, ca + j])
+                kb[j] = _precision.REAL_NP(k_stages[s, cb + j])
+            third(
+                coupling,
+                y,
+                t,
+                p_local,
+                y[ca : ca + n],
+                0.0,
+                pa,
+                y[cb : cb + n],
+                0.0,
+                pb,
+                y[ch : ch + n],
+                0.0,
+                pbuf,
+                k_state,
+                0.0,
+                zero[0:P_LOCAL],
+                ka,
+                0.0,
+                zero[0:P_LOCAL],
+                kb,
+                0.0,
+                zero[0:P_LOCAL],
+                zero[0:n],
+                0.0,
+                zero[0:P_LOCAL],
+            )
+            for j in range(n):
+                rhs_buf[j] = lu_dtype(work[ch + j] + coupling[j])
+            solve_local(lu, ipiv, rhs_buf)
+            for j in range(n):
+                k_stages[s, ch + j] = _precision.REAL_NP(rhs_buf[j])
+
+    return stage_solve
 
 
 def _hermite_writer(plan: _Plan) -> MLIRDispatcher:
@@ -1990,7 +2411,15 @@ def _make_run(
                                 write(yg, grid[gi], p_local, fz, pbuf, hseed, zero)
                         nc += 1
                         publish_at(
-                            nc, yg, grid[gi], p_local, nodes[i], pbuf, hseed, zero, fz
+                            nc,
+                            yg,
+                            grid[gi],
+                            p_local,
+                            nodes[i],
+                            pbuf,
+                            hseed,
+                            zero,
+                            fz,
                         )
                         gi += 1
                 if IMPLICIT:

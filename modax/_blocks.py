@@ -41,7 +41,18 @@ from jax.typing import ArrayLike
 from numba_cuda_mlir import types
 
 from modax import _precision
-from modax._jax_common import fold_directions, unfold_tangents
+from modax._jax_common import (
+    REVERSE_OVER_DERIVATIVE,
+    _batched_like,
+    _one_outer,
+    fold_directions,
+    fold_pairs,
+    second_order_pairs,
+    second_order_width,
+    split_second_order,
+    unfold_outer,
+    unfold_tangents,
+)
 from modax._methods import Auto, Method, Rodas5P, Tsit5
 from modax._numba_common import OdeFn, SaveHook, SolveSettings
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
@@ -637,6 +648,280 @@ def _directional(graph: _Graph):
                 jax.tree_util.tree_map(lambda _: False, primal),
                 jax.tree_util.tree_map(lambda _: True, tangent),
             )
+
+        # The launch takes its directions as data, so its own derivative is
+        # another launch: one more direction through every block, and every
+        # tangent's derivative along it. Outside custom_vmap, as the solve's rule.
+        @jax.custom_jvp
+        def differentiable(*flat):
+            return run(*flat)
+
+        @functools.partial(differentiable.defjvp, symbolic_zeros=True)
+        def second_rule(primals, tangents):
+            if not all(isinstance(tangents[3 * i + 1], SymbolicZero) for i in range(k)):
+                raise NotImplementedError(
+                    "differentiating a modax solve with respect to t_span is not supported"
+                )
+            moving = [t for t in tangents if not isinstance(t, SymbolicZero)]
+            if not moving:
+                out = run(*primals)
+                return out, jax.tree_util.tree_map(_zero_tangent, out)
+            if _reverse_mode(moving):
+                raise NotImplementedError(REVERSE_OVER_DERIVATIVE)
+            real = _precision.jnp_real()
+
+            def held(i):
+                like = jnp.asarray(primals[i])
+                if isinstance(tangents[i], SymbolicZero):
+                    return jnp.zeros(like.shape, real)[..., None, :]
+                return jnp.asarray(tangents[i], real)[..., None, :]
+
+            outer = [held(3 * i + j) for i in range(k) for j in (0, 2)]
+            seeds = [held(3 * k + j) for j in range(2 * k)]
+            (primal, tangent), (d_primal, d_tangent) = _second_order(graph)(n_dirs, 1)(
+                *primals, *outer, *seeds
+            )
+            both = [
+                _one_outer((p, None), dp, dt)
+                for p, dp, dt in zip(primal, d_primal, d_tangent)
+            ]
+            return (primal, tangent), ([b[0] for b in both], [b[1] for b in both])
+
+        return differentiable
+
+    return solver
+
+
+# --- second order: a derivative of the directional launch --------------------------------------
+
+
+def _second_along_one(
+    graph: _Graph, n_in: int, n_out: int, primals, directions, outer, seeds
+):
+    """Every node along ``n_in`` directions, ``n_out`` more and every pair of the two, in each trajectory's thread."""
+    pairs = second_order_pairs(n_in, n_out)
+    specs, arrays = [], []
+    for node, (y0, t, p), (dy0, dp), (oy0, op), (ddy0, ddp) in zip(
+        graph.nodes, primals, directions, outer, seeds
+    ):
+        specs.append(
+            SensitivitySpec(
+                node.n_vars,
+                graph.row_width,
+                n_in + n_out,
+                graph.error_control,
+                pairs,
+            )
+        )
+
+        def joint(x, d, o, dd, n=node.n):
+            parts = [x] + [
+                jnp.broadcast_to(a, (n,) + a.shape[-core:])
+                .astype(x.dtype)
+                .reshape(n, -1)
+                for a, core in ((d, 2), (o, 2), (dd, 3))
+            ]
+            return jnp.concatenate(parts, axis=-1)
+
+        arrays.append((joint(y0, dy0, oy0, ddy0), t, joint(p, dp, op, ddp)))
+    raw = _launch(graph, specs, arrays)
+    out = [
+        split_second_order(
+            hist.reshape(hist.shape[:-1] + (-1, node.n_vars)), q, stats, n_in, n_out
+        )
+        for node, (hist, q, stats) in zip(graph.nodes, raw)
+    ]
+    return (
+        ([o[0][0] for o in out], [o[0][1] for o in out]),
+        ([o[1][0] for o in out], [o[1][1] for o in out]),
+    )
+
+
+def _second_along(
+    graph: _Graph, n_in: int, n_out: int, primals, directions, outer, seeds
+):
+    """:func:`_second_along_one`, in threads of one outer direction and as many inner ones as ``max_directions_per_thread`` columns hold.
+
+    The whole graph then runs once per group of inner directions and outer
+    direction, side by side in one launch, copy ``g * n_out + j`` holding
+    group ``g`` and outer direction ``j``.
+    """
+    cap = graph.max_directions_per_thread
+    if cap is None:
+        return _second_along_one(graph, n_in, n_out, primals, directions, outer, seeds)
+    width = second_order_width(cap, n_in)
+    inner = -(-n_in // width)
+    copies = inner * n_out
+    if copies == 1:
+        return _second_along_one(graph, n_in, n_out, primals, directions, outer, seeds)
+    spare = inner * width - n_in
+    big = graph.copies(copies)
+
+    def inner_of(d, n):
+        d = jnp.broadcast_to(d, (n,) + d.shape[-2:])
+        d = jnp.pad(d, ((0, 0), (0, spare), (0, 0)))
+        d = jnp.moveaxis(d.reshape(n, inner, width, d.shape[-1]), 1, 0)
+        d = jnp.broadcast_to(d[:, None], (inner, n_out, n, width, d.shape[-1]))
+        return d.reshape(copies * n, width, d.shape[-1])
+
+    def outer_of(d, n):
+        d = jnp.moveaxis(jnp.broadcast_to(d, (n,) + d.shape[-2:]), 1, 0)
+        d = jnp.broadcast_to(d[None], (inner, n_out, n, d.shape[-1]))
+        return d.reshape(copies * n, 1, d.shape[-1])
+
+    def pairs_of(d, n):
+        d = jnp.broadcast_to(d, (n,) + d.shape[-3:])
+        d = jnp.pad(d, ((0, 0), (0, spare), (0, 0), (0, 0)))
+        d = d.reshape(n, inner, width, n_out, d.shape[-1])
+        d = jnp.transpose(d, (1, 3, 0, 2, 4))
+        return d.reshape(copies * n, width, 1, d.shape[-1])
+
+    tiled = [
+        tuple(_rows_of(a, False, copies, node.n, 1) for a in arrays)
+        for node, arrays in zip(graph.nodes, primals)
+    ]
+
+    def each(fn, pairs_):
+        return [
+            tuple(fn(d, node.n) for d in pair)
+            for node, pair in zip(graph.nodes, pairs_)
+        ]
+
+    (primal, tangent), (d_primal, d_tangent) = _second_along_one(
+        big,
+        width,
+        1,
+        tiled,
+        each(inner_of, directions),
+        each(outer_of, outer),
+        each(pairs_of, seeds),
+    )
+    tree_map = jax.tree_util.tree_map
+
+    def collect(node, p, t, dp, dt):
+        n = node.n
+
+        def grid(x):
+            return x.reshape((inner, n_out, n) + x.shape[1:])
+
+        def per_inner(x):
+            # (copies * n, n_save, width, k) to (n, n_save, n_in, k)
+            x = jnp.transpose(grid(x)[:, 0], (1, 2, 0, 3, 4))
+            return x.reshape(x.shape[:2] + (inner * width,) + x.shape[4:])[:, :, :n_in]
+
+        def per_outer(x):
+            # (copies * n, n_save, 1, k) to (n, n_save, n_out, k)
+            return jnp.transpose(grid(x)[0, :, :, :, 0], (1, 2, 0, 3))
+
+        def per_pair(x):
+            # (copies * n, n_save, width, 1, k) to (n, n_save, n_in, n_out, k)
+            x = jnp.transpose(grid(x)[:, :, :, :, :, 0], (2, 3, 0, 4, 1, 5))
+            return x.reshape(x.shape[:2] + (inner * width,) + x.shape[4:])[:, :, :n_in]
+
+        return (
+            tree_map(lambda x: x[:n], p),
+            tree_map(per_inner, t),
+            tree_map(per_outer, dp),
+            tree_map(per_pair, dt),
+        )
+
+    out = [
+        collect(node, p, t, dp, dt)
+        for node, p, t, dp, dt in zip(graph.nodes, primal, tangent, d_primal, d_tangent)
+    ]
+    return (
+        ([o[0] for o in out], [o[1] for o in out]),
+        ([o[2] for o in out], [o[3] for o in out]),
+    )
+
+
+def _second_order(graph: _Graph):
+    """``(primals, directions, outer directions, seeds)`` to the directional launch and its derivative along the outer ones.
+
+    Each node takes a ``(dy0, dp)`` of inner directions, ``(N, n_in, k)`` or
+    ``(n_in, k)``, one of outer directions, and one of second-order seeds,
+    ``(N, n_in, n_out, k)`` or shared: the derivative of each inner direction
+    along each outer one. ``vmap`` over the inner or the outer directions adds
+    columns, and over anything else ensembles.
+    """
+    k = len(graph.nodes)
+
+    def unpack(flat):
+        def pairs_from(start):
+            return [tuple(flat[start + 2 * i : start + 2 * i + 2]) for i in range(k)]
+
+        return (
+            _triples(flat, k),
+            pairs_from(3 * k),
+            pairs_from(5 * k),
+            pairs_from(7 * k),
+        )
+
+    @functools.cache
+    def solver(n_in: int, n_out: int):
+        @custom_vmap
+        def run(*flat):
+            return _second_along(graph, n_in, n_out, *unpack(flat))
+
+        @run.def_vmap
+        def run_vmap(axis_size, in_batched, *flat):
+            primals = any(in_batched[: 3 * k])
+            inner = any(in_batched[3 * k : 5 * k])
+            outer = any(in_batched[5 * k : 7 * k])
+            d, o, s = (
+                list(zip(flat[a:b], in_batched[a:b]))
+                for a, b in ((3 * k, 5 * k), (5 * k, 7 * k), (7 * k, 9 * k))
+            )
+            if not primals and inner and not outer:
+                out = solver(axis_size * n_in, n_out)(
+                    *flat[: 3 * k],
+                    *(fold_directions(a, b, axis_size) for a, b in d),
+                    *flat[5 * k : 7 * k],
+                    *(fold_pairs(a, b, axis_size, outer=False) for a, b in s),
+                )
+                (primal, tangent), (d_primal, d_tangent) = out
+                tangent = unfold_tangents(tangent, axis_size, n_in)
+                d_tangent = unfold_tangents(d_tangent, axis_size, n_in)
+                return ((primal, tangent), (d_primal, d_tangent)), _batched_like(
+                    ((primal, False), (tangent, True)),
+                    ((d_primal, False), (d_tangent, True)),
+                )
+            if not primals and outer and not inner:
+                out = solver(n_in, axis_size * n_out)(
+                    *flat[: 5 * k],
+                    *(fold_directions(a, b, axis_size) for a, b in o),
+                    *(fold_pairs(a, b, axis_size, outer=True) for a, b in s),
+                )
+                (primal, tangent), (d_primal, d_tangent) = out
+                d_primal = unfold_tangents(d_primal, axis_size, n_out)
+                d_tangent = unfold_outer(d_tangent, axis_size, n_out)
+                return ((primal, tangent), (d_primal, d_tangent)), _batched_like(
+                    ((primal, False), (tangent, False)),
+                    ((d_primal, True), (d_tangent, True)),
+                )
+            # other ensembles, each with its own directions, side by side in one launch
+            big = graph.copies(axis_size)
+
+            def node_and_core(i):
+                if i < 3 * k:
+                    return i // 3, 1
+                return ((i - 3 * k) // 2) % k, 2 if i < 7 * k else 3
+
+            args = [
+                _rows_of(
+                    a,
+                    b,
+                    axis_size,
+                    graph.nodes[node_and_core(i)[0]].n,
+                    node_and_core(i)[1],
+                )
+                for i, (a, b) in enumerate(zip(flat, in_batched))
+            ]
+            out = _second_order(big)(n_in, n_out)(*args)
+            out = jax.tree_util.tree_map(
+                lambda x: x.reshape((axis_size, -1) + x.shape[1:]), out
+            )
+            return out, jax.tree_util.tree_map(lambda _: True, out)
 
         return run
 
