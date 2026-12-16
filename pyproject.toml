@@ -35,8 +35,17 @@ dependencies = [
     # cuda13 extra): JAX loads its own libnvJitLink.so.12 first, and a CUDA 13
     # numba-cuda-mlir then links its NVVM output through that older library,
     # which refuses it ("may need newer version of nvJitLink library").
-    "numba-cuda-mlir[cu13]>=0.5.1; python_version >= '3.11'",
-    "numba-cuda-mlir[cu12]>=0.5.1; python_version < '3.11'",
+    # The releases the derivatives work with. 0.5.3 and 0.5.4 fail to lower
+    # a constant tuple of the kernels ("Invalid attribute value ...
+    # arith.constant"), and 0.6 dropped the `tools._cached_cc` numba-enzyme
+    # lowers through. numba-enzyme-cuda's own bound sits in its `cuda`
+    # extra, which this package does not ask for.
+    "numba-cuda-mlir[cu13]>=0.5.1,<0.5.3; python_version >= '3.11'",
+    "numba-cuda-mlir[cu12]>=0.5.1,<0.5.3; python_version < '3.11'",
+    # numba-cuda-mlir takes any CUDA 13 toolkit, but the NVVM of 13.4 and
+    # 13.5 rejects the data layout of these releases' IR ("Failed to
+    # compile"). 13.2 and 13.3 work.
+    "cuda-toolkit[nvvm]>=13.0,<13.4; python_version >= '3.11'",
     # Supplies the Enzyme-derived Jacobians used by the implicit solvers. The
     # CUDA-enabled fork of numba-enzyme, published under its own name because
     # upstream's release has no CUDA backend; it vendors the LLVM 15 + Enzyme
