@@ -5,6 +5,19 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.8.0 (2026-12-21)
+
+### Bug Fixes
+
+- **deps**: Bound numba-cuda-mlir and CUDA versions
+  ([`e3acf3a`](https://github.com/lawrenceberry/modax/commit/e3acf3a7284c70197463583a131673b12edd3434))
+
+### Features
+
+- **sensitivity**: Add second-order columns
+  ([`83465b2`](https://github.com/lawrenceberry/modax/commit/83465b2754d3bbee035820047c3485a91db5f551))
+
+
 ## v0.7.0 (2026-11-28)
 
 ### Chores
