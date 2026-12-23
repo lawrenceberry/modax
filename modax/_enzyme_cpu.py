@@ -68,6 +68,7 @@ its own.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 import re
@@ -139,7 +140,7 @@ def _tools_under(root: Path, origin: str) -> tuple[Tools | None, list[str]]:
         missing.append(
             f"the Enzyme plugin LLVMEnzyme-15 (not in {root}, {root}/enzyme or {root}/lib)"
         )
-    if missing:
+    if missing or plugin is None:
         return None, missing
     return (
         Tools(found["opt"], found["llvm-link"], found["llvm-extract"], plugin, origin),
@@ -264,8 +265,8 @@ def _check_tools(found: Tools) -> None:
 #
 # ``driver.synthesise`` would do, but it also emits the reverse-mode entry,
 # which costs Enzyme a reverse sweep nothing here calls. A numba-enzyme that
-# renames these fails :func:`unavailable` with the names it lacks, and the
-# CPU target fails at import saying so.
+# renames these fails :func:`unavailable` with the names it lacks, and a
+# kernel that needs a derivative then raises saying so.
 
 _DRIVER_NAMES = (
     "_SCALAR_IR_TYPE",
@@ -377,6 +378,21 @@ def unavailable() -> str | None:
     except ImportError as exc:
         return f"numba_enzyme does not import ({exc})"
     return None
+
+
+@functools.cache
+def _require() -> None:
+    """Raise :class:`EnzymeUnavailable` where Enzyme cannot run. Checked once a process.
+
+    The package imports and a kernel that needs no derivative compiles
+    without Enzyme, so this runs when the first derivative is built.
+    """
+    reason = unavailable()
+    if reason is not None:
+        raise EnzymeUnavailable(
+            "a stiff method or a derivative of a solve needs Enzyme on the CPU "
+            f"target, which cannot run here: {reason}. See modax/_enzyme_cpu.py."
+        )
 
 
 # --- stack arrays -------------------------------------------------------------------------
@@ -622,6 +638,7 @@ def build_first_order(py: Callable[..., Any], n_out: int) -> FirstOrder:
     """Lower ``py(y, t, p)`` and run Enzyme over it (steps 1 to 3 of the module docstring)."""
     import numba
 
+    _require()
     label = _label(py)
     record: dict[str, Any] = {"what": "first order", "function": label, "n_out": n_out}
     started = time.perf_counter()

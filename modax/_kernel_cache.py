@@ -22,6 +22,9 @@ import types
 from importlib.metadata import PackageNotFoundError, version
 
 import numpy as np
+
+# numba-cuda-mlir's cache, so this module is the CUDA target's: the CPU one
+# accepts ``cache=True`` and keeps nothing (:func:`modax._generated._jit_kernel`).
 from numba_cuda_mlir.caching import MLIRCache, MLIRCacheImpl
 from numba_cuda_mlir.numba_cuda.core.caching import CacheImpl, _CacheLocator
 

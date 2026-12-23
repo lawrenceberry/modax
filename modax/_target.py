@@ -53,10 +53,15 @@ function, are unrolled here by the same pass, a copy of numba-cuda-mlir
 0.5.1's ``ast_transforms`` under ``modax/_vendor`` with its imports changed
 and nothing else (Apache-2.0, its licence beside it): :func:`_unroll`.
 
-The derivatives are Enzyme's on both targets: the kernels take the same
-Jacobian writer and forward sweeps, built on the CPU by
-[`modax._enzyme_cpu`][] instead of ``numba_enzyme.jvp``. The CPU target has
-no other engine and fails at import where Enzyme cannot run.
+The derivatives are Enzyme's on every target: the kernels take the same
+Jacobian writer (``_make_literal_seed_jacobian`` in ``modax/_rodas5P.py``,
+one direction a sweep) and forward sweeps, built on the CPU by
+:mod:`modax._enzyme_cpu` instead of ``numba_enzyme.jvp``. The CPU target has
+no other engine. Where Enzyme cannot run (numba 0.61, ``numba-enzyme-cuda``
+and the LLVM 15 tools with the Enzyme plugin), the package still imports and
+Tsit5 without sensitivities still solves. A kernel that needs a derivative,
+for a stiff method, a sensitivity or a block's published slopes, raises
+:class:`modax._enzyme_cpu.EnzymeUnavailable` when it compiles.
 
 In single precision (``modax.set_precision("single")``) the CPU target makes
 the same changes to numba's typing as the device target makes to
@@ -71,6 +76,7 @@ import importlib.util
 import math
 import os
 import sys
+import threading
 import types as _pytypes
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
@@ -126,24 +132,6 @@ def _choose() -> Literal["cuda", "cpu"]:
 
 TARGET: Literal["cuda", "cpu"] = _choose()
 """The device the kernels are compiled for."""
-
-
-def _choose_derivatives(target: str) -> Literal["enzyme"]:
-    """Enzyme, on either target. The CPU target fails at import where it cannot run."""
-    if target == "cpu":
-        from modax._enzyme_cpu import unavailable
-
-        reason = unavailable()
-        if reason is not None:
-            raise ImportError(
-                f"modax's CPU target needs Enzyme, which cannot run here: {reason}. "
-                "See modax/_enzyme_cpu.py."
-            )
-    return "enzyme"
-
-
-CPU_DERIVATIVES: Literal["enzyme"] = _choose_derivatives(TARGET)
-"""How a user's function is differentiated: Enzyme on both targets."""
 
 
 def _unroll(function: Callable[..., Any]) -> Callable[..., Any]:
@@ -266,6 +254,8 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
         """
 
         def compiled(function: Any) -> Any:
+            if isinstance(function, CPUDispatcher):
+                return function
             unroll = options.get("experimental_ast_transforms")
             if unroll is None:
                 unroll = names_consteval(function)
@@ -276,16 +266,16 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
         return compiled
 
     name = f"{__name__}.cuda"
-    namespace = _pytypes.ModuleType(name)
-    local = _pytypes.ModuleType(f"{name}.local")
-    const = _pytypes.ModuleType(f"{name}.const")
+    namespace: Any = _pytypes.ModuleType(name)
+    local: Any = _pytypes.ModuleType(f"{name}.local")
+    const: Any = _pytypes.ModuleType(f"{name}.const")
     local.array = local_array  # type: ignore[attr-defined]
     const.array_like = array_like  # type: ignore[attr-defined]
     namespace.local = local  # type: ignore[attr-defined]
     namespace.const = const  # type: ignore[attr-defined]
     # modules, so that numba resolves ``cuda.blockIdx.x`` to the constant
     for index_name in ("blockIdx", "threadIdx", "blockDim", "shared"):
-        index = _pytypes.ModuleType(f"{name}.{index_name}")
+        index: Any = _pytypes.ModuleType(f"{name}.{index_name}")
         index.x = 0  # type: ignore[attr-defined]
         setattr(namespace, index_name, index)
         sys.modules[index.__name__] = index
@@ -297,7 +287,7 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
     namespace.ldcg = ldcg  # type: ignore[attr-defined]
     namespace.threadfence = threadfence  # type: ignore[attr-defined]
     namespace.nanosleep = nanosleep  # type: ignore[attr-defined]
-    atomic = _pytypes.ModuleType(f"{name}.atomic")
+    atomic: Any = _pytypes.ModuleType(f"{name}.atomic")
     atomic.add = atomic_add  # type: ignore[attr-defined]
     atomic.exch = atomic_exch  # type: ignore[attr-defined]
     namespace.atomic = atomic  # type: ignore[attr-defined]
@@ -330,7 +320,7 @@ else:
 
 def available() -> bool:
     """Whether a solve can run here: a CUDA device is present, or the target is the CPU."""
-    return bool(cuda.is_available())
+    return bool(cuda.is_available())  # ty: ignore[unresolved-attribute]
 
 
 def _claim_next() -> Any:
@@ -467,7 +457,7 @@ def install_single_typing() -> None:
     # templates say, so here they stay float64, and widen what they meet until
     # it is stored: a difference from the device in the last bits of such an
     # expression, where a kernel has one. ``float(i)`` does convert.
-    builtins = importlib.import_module("numba.core.typing.builtins")
+    builtins: Any = importlib.import_module("numba.core.typing.builtins")
     float_generic = builtins.Float.generic
 
     def generic(self, args, kws):
@@ -492,9 +482,15 @@ def install_single_typing() -> None:
     BaseContext.unify_pairs = unify_pairs
 
 
+# One launch at a time: numba's workqueue threading layer aborts the process
+# when two parallel regions start at once, and JAX may call back from two of
+# its own threads.
+_LAUNCH_LOCK = threading.Lock()
+
+
 def run_ensemble(driver: Callable[..., None], *args: Any) -> None:
     """Call a CPU kernel, one iteration of each of its loops to a thread."""
     import numba
 
-    with numba.parallel_chunksize(1):
+    with _LAUNCH_LOCK, numba.parallel_chunksize(1):
         driver(*args)

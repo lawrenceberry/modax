@@ -34,6 +34,13 @@ def set_precision(precision: str) -> None:
     too, a float32 division is within 2 ulp instead of exact, and denormals
     flush to zero.
 
+    On the CPU target (:mod:`modax._target`) the states, the steps and the
+    error control are float32 too, by the same changes to plain numba's
+    typing, with three differences from the device. Enzyme's sweeps
+    differentiate in double and round the result
+    (:mod:`modax._enzyme_cpu`), an operation on integers only stays double
+    (``i / n``, ``math.sqrt(i)``), and a division is IEEE's.
+
     Raises:
         ValueError: ``precision`` is neither name.
         RuntimeError: A kernel was already built in the other precision.
