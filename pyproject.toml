@@ -8,7 +8,7 @@ authors = [{ name = "Lawrence Berry", email = "lawrenceberry@outlook.com" }]
 # PEP 639: an SPDX expression and the files themselves, rather than the old
 # free-text field and License classifier. Needs the setuptools pinned below.
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "modax/_vendor/ast_transforms/LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA",
@@ -35,10 +35,8 @@ dependencies = [
     # cuda13 extra): JAX loads its own libnvJitLink.so.12 first, and a CUDA 13
     # numba-cuda-mlir then links its NVVM output through that older library,
     # which refuses it ("may need newer version of nvJitLink library").
-    # Neither this nor numba-enzyme-cuda below has a macOS build. Without
-    # numba-cuda-mlir the kernels compile for the CPU with plain numba
-    # (modax/_target.py), which still needs Enzyme: on macOS
-    # cpu_harness/build_enzyme_toolchain.sh builds it.
+    # Neither this nor numba-enzyme-cuda below has a macOS build. Without them
+    # the kernels compile for the CPU with plain numba (modax/_target.py).
     # The releases the derivatives work with. 0.5.3 and 0.5.4 fail to lower
     # a constant tuple of the kernels ("Invalid attribute value ...
     # arith.constant"), and 0.6 dropped the `tools._cached_cc` numba-enzyme
@@ -199,6 +197,16 @@ changelog_file = "CHANGELOG.md"
 include = ["modax*"]
 exclude = ["reference*", "tests*", "benchmarks*"]
 
+[tool.setuptools.package-data]
+# Apache-2.0 asks that the licence travel with the vendored files.
+"modax._vendor.ast_transforms" = ["LICENSE"]
+
+[tool.ruff]
+# numba-cuda-mlir's AST transforms, kept as NVIDIA wrote them but for their
+# import paths (modax/_vendor): not formatted, linted or type checked here.
+extend-exclude = ["modax/_vendor"]
+force-exclude = true
+
 [tool.ruff.lint]
 # On top of the default `select`, enable imports sorting
 extend-select = ["I"]
@@ -208,6 +216,8 @@ extend-select = ["I"]
 # are baselines and worked problems, not the thing under test.
 source = ["modax"]
 branch = true
+# Vendored, and run by the CPU target only.
+omit = ["modax/_vendor/*"]
 
 [tool.coverage.report]
 exclude_also = [
@@ -227,6 +237,7 @@ exclude_also = [
 # neither of which ships type information, so the diagnostics there are about
 # the type checker's view of other people's libraries rather than this code.
 include = ["modax"]
+exclude = ["modax/_vendor"]
 
 [tool.ty.rules]
 # numba-cuda-mlir assembles `cuda.local`, `cuda.const` and `cuda.shared` onto
