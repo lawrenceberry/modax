@@ -7,7 +7,7 @@ import textwrap
 import pytest
 
 import modax
-from modax._target import cuda  # noqa: E402
+from modax._target import cuda
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
 
