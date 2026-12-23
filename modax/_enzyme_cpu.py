@@ -772,6 +772,89 @@ def build_second_order(first: FirstOrder) -> tuple[str, str]:
     return text, entry
 
 
+def _third_order_ir(first: FirstOrder, second: str, sweep: str, entry: str) -> str:
+    """``second``'s IR plus ``entry``, Enzyme's forward sweep of the second-order sweep ``sweep``.
+
+    The second-order sweep takes the point ``x = (y, t, p)`` and the
+    directions ``v``, ``u`` and ``w``, and returns ``D2f[u, v] + Df[w]``.
+    Moving ``x`` along ``a``, ``u`` along ``b``, ``v`` along ``c`` and ``w``
+    along ``d`` gives ``D3f[u, v, a] + D2f[b, v] + D2f[u, c] + D2f[w, a] +
+    Df[d]``, the row of a second-order column in the joint Jacobian.
+
+    ``entry`` takes, for the states, the time and the parameters in turn,
+    each argument of the second-order sweep followed by its direction
+    (``y, a, v, c, u, b, w, d``), then ``n_y``, ``n_p`` and ``out``.
+    """
+    _, _, R, SIZE = _real()
+    out_type = R if first.scalar else f"[{first.n_out} x {R}]"
+    sweep_type = (
+        f"void ({', '.join([R + '*'] * 4)}, {', '.join([R] * 4)}, "
+        f"{', '.join([R + '*'] * 4)}, i64, i64, {out_type}*)*"
+    )
+    order = ("", "v", "u", "w")  # the second-order sweep's own order
+    moved = {"": "a", "v": "c", "u": "b", "w": "d"}
+
+    def group(suffix: str, kind: str) -> tuple[str, str]:
+        declared, passed = [], []
+        for name in order:
+            primal, shadow = f"%{name}{suffix}", f"%{moved[name]}{suffix}"
+            declared += [f"{kind} {primal}", f"{kind} {shadow}"]
+            passed.append(f"i32 %dup, {kind} {primal}, {kind} {shadow}")
+        return ", ".join(declared), ", ".join(passed)
+
+    declared_y, passed_y = group("y", f"{R}*")
+    declared_t, passed_t = group("t", R)
+    declared_p, passed_p = group("p", f"{R}*")
+    return f"""{second}
+define void @{entry}({declared_y},
+                     {declared_t},
+                     {declared_p},
+                     i64 %ny, i64 %np, {out_type}* %out) {{
+entry:
+  %dup = load i32, i32* @enzyme_dup, align 4
+  %con = load i32, i32* @enzyme_const, align 4
+  %tmp = alloca {out_type}, align {SIZE}
+  %dtmp = alloca {out_type}, align {SIZE}
+  store {out_type} zeroinitializer, {out_type}* %tmp, align {SIZE}
+  store {out_type} zeroinitializer, {out_type}* %dtmp, align {SIZE}
+  call void (i8*, ...) @__enzyme_fwddiff_third(i8* bitcast ({sweep_type} @{sweep} to i8*),
+      {passed_y},
+      {passed_t},
+      {passed_p},
+      i32 %con, i64 %ny, i32 %con, i64 %np,
+      i32 %dup, {out_type}* %tmp, {out_type}* %dtmp)
+  %r = load {out_type}, {out_type}* %dtmp, align {SIZE}
+  store {out_type} %r, {out_type}* %out, align {SIZE}
+  ret void
+}}
+declare void @__enzyme_fwddiff_third(i8*, ...)
+"""
+
+
+def build_third_order(first: FirstOrder) -> tuple[str, str]:
+    """Enzyme over :func:`_third_order_ir`: the IR text and the entry's symbol."""
+    second, sweep = build_second_order(first)
+    entry = "modax_third_order"
+    record: dict[str, Any] = {
+        "what": "third order",
+        "function": first.label,
+        "n_out": first.n_out,
+    }
+    started = time.perf_counter()
+    found = tools()
+    with _Work(first.label + ".third") as work:
+        (work / "third.ll").write_text(_third_order_ir(first, second, sweep, entry))
+        _run(
+            [str(found.opt), f"-load-pass-plugin={found.plugin}", "-passes=enzyme",
+             "-S", str(work / "third.ll"), "-o", str(work / "enzyme.ll")],
+            "enzyme", first.label, record,
+        )  # fmt: skip
+        text = (work / "enzyme.ll").read_text()
+    record["total_s"] = time.perf_counter() - started
+    BUILDS.append(record)
+    return text, entry
+
+
 # --- linking into numba -------------------------------------------------------------------
 
 
@@ -1100,3 +1183,104 @@ def make_second_tangent(
         sweep(out, y, t, p, u_y, u_t, u_p, v_y, v_t, v_p, w_y, w_t, w_p)
 
     return second
+
+
+_THIRD_GROUPS = ("", "u_", "v_", "w_", "a_", "b_", "c_", "d_")
+"""A third-order sweep's ``(y, t, p)`` arguments, in the order a kernel passes them."""
+
+_THIRD_ORDER = ("", "a_", "v_", "c_", "u_", "b_", "w_", "d_")
+"""The same, as :func:`_third_order_ir`'s entry takes them: each argument, then its direction."""
+
+
+def make_third_tangent(
+    fn: Any, n_out: int, n_vars: int = 0, n_params: int = 0
+) -> Callable[..., None]:
+    """``third(out, x, u, v, w, a, b, c, d)``, each a ``(y, t, p)``: ``D3f[u, v, a] + D2f[b, v] + D2f[u, c] + D2f[w, a] + Df[d]``.
+
+    The sweep of the second-order sweep, as ``jvp(jvp(jvp(f)))`` is on CUDA,
+    built on first use.
+    """
+    import numba
+    from llvmlite import ir
+    from numba.core import cgutils, types
+    from numba.extending import intrinsic
+
+    first = first_order(fn, n_out)
+    label = _label(_python_function(fn))
+
+    def link():
+        built = first.get()
+        text, entry = build_third_order(built)
+        started = time.perf_counter()
+        library, symbol = _library(text, entry)
+        BUILDS.append(
+            {
+                "what": "link third order",
+                "function": label,
+                "total_s": time.perf_counter() - started,
+            }
+        )
+        return built, library, symbol
+
+    linked = _Lazy(link)
+    real, f64, _, _ = _real()
+    i64 = ir.IntType(64)
+    p64 = f64.as_pointer()
+    names = ("out",) + tuple(
+        f"{group}{part}" for group in _THIRD_GROUPS for part in ("y", "t", "p")
+    )
+    index = {name: i for i, name in enumerate(names)}
+
+    def typing(given: tuple[Any, ...]) -> Any:
+        for typ, what in zip(given, names):
+            if what.endswith("t") and what != "out":
+                _check_scalar(typ, what, label)
+            else:
+                _check_array(typ, what, label)
+        built, library, symbol = linked.get()
+        out_ptr = p64 if built.scalar else ir.ArrayType(f64, built.n_out).as_pointer()
+        function_type = ir.FunctionType(
+            ir.VoidType(), [p64] * 8 + [f64] * 8 + [p64] * 8 + [i64, i64, out_ptr]
+        )
+
+        def codegen(context, builder, signature, args):
+            kinds = signature.args
+
+            def array(name):
+                i = index[name]
+                return context.make_array(kinds[i])(context, builder, args[i])
+
+            def value(name):
+                i = index[name]
+                return context.cast(builder, args[i], kinds[i], real)
+
+            callee = cgutils.get_or_insert_function(
+                builder.module, function_type, symbol
+            )
+            builder.call(
+                callee,
+                [array(f"{group}y").data for group in _THIRD_ORDER]
+                + [value(f"{group}t") for group in _THIRD_ORDER]
+                + [array(f"{group}p").data for group in _THIRD_ORDER]
+                + [array("y").nitems, array("p").nitems,
+                   builder.bitcast(array("out").data, out_ptr)],
+            )  # fmt: skip
+            context.active_code_library.add_linking_library(library)
+            return context.get_dummy_value()
+
+        return types.void(*given), codegen
+
+    arguments = ", ".join(names)
+    scope: dict[str, Any] = {"typing": typing}
+    exec(  # noqa: S102
+        f"def sweep(typingctx, {arguments}):\n    return typing(({arguments},))\n",
+        scope,
+    )
+    sweep = intrinsic(scope["sweep"])
+
+    if _single():
+        return _widening(sweep, names, n_out, n_vars, n_params)
+
+    scope = {"sweep": sweep}
+    exec(f"def third({arguments}):\n    sweep({arguments})\n", scope)  # noqa: S102
+    return numba.njit(inline="always")(scope["third"])

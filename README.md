@@ -117,7 +117,7 @@ uv run pre-commit install   # the checks above, and a commit-message check
 Without the CUDA packages the kernels compile for the CPU with plain numba
 (`modax/_target.py`). macOS gets that from `uv sync`, since neither package
 has a macOS build. On Linux they are dependencies, and `numba-enzyme-cuda`
-needs glibc 2.38. To leave numba-CUDA out, on a machine without a usable GPU
+needs glibc 2.34. To leave numba-CUDA out, on a machine without a usable GPU
 or with an older glibc:
 
 ```bash

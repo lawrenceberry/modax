@@ -268,6 +268,8 @@ def make_third_tangent(
     and of the two columns this is the joint Jacobian's row of ``h`` applied
     to them, and with ``a = (0, 1, 0)`` that row's ``dF/dt``.
     """
+    if TARGET == "cpu":
+        return _enzyme_cpu.make_third_tangent(fn, n_outputs, n_vars, n_params)
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()
     return jvp(

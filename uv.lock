@@ -2038,7 +2038,7 @@ requires-dist = [
     { name = "numba", specifier = ">=0.61" },
     { name = "numba-cuda-mlir", extras = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
     { name = "numba-cuda-mlir", extras = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
-    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.3.0" },
+    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.4.0" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "scipy", specifier = ">=1.15.3" },
 ]
@@ -2257,15 +2257,15 @@ cu13 = [
 
 [[package]]
 name = "numba-enzyme-cuda"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "llvmlite" },
     { name = "numba" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4a/48/1e4c963d1cf5920eede8ac475d95bc160a8a326cfc15700517f995822b2c/numba_enzyme_cuda-0.3.0.tar.gz", hash = "sha256:518ef42b3bcd513c71d2d834d5b889c5a43bb64e8f23b9783a41615dfd18d04c", size = 158567, upload-time = "2026-11-05T10:59:46.68Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/4e/e8499020c80392f6aabc64e834e06df5dbf1eccc07a0ea98e7ea60d78a7a/numba_enzyme_cuda-0.4.0.tar.gz", hash = "sha256:1757f32214263aa79c64f7bc374348c597782479e4f412de12c55133ac929a0d", size = 160793, upload-time = "2026-12-21T18:18:33.27Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/df/187be7593ff14425af965a28220bc19bcde7377fdf4435861bcb2424744a/numba_enzyme_cuda-0.3.0-py3-none-manylinux_2_38_x86_64.whl", hash = "sha256:53ef4d1b8447b52b548f12f47c31fb176f63b2fa0c43d39b15f5852034188808", size = 75873594, upload-time = "2026-11-05T10:59:43.97Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/e9/639c04ba003921bd1f64d420ec0e7fc5b2dc667325a6faab4459ee40b95e/numba_enzyme_cuda-0.4.0-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:0a0a7e6444ac78064e63390887b117f314fc51d615ead3a3aeda425fd67ff38f", size = 56079618, upload-time = "2026-12-21T18:18:30.797Z" },
 ]
 
 [[package]]

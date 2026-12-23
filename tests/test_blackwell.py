@@ -84,8 +84,9 @@ def test_an_explicit_target_overrides_the_device(device, monkeypatch):
 
 
 def test_an_explicit_target_is_validated_as_numba_enzyme_does(device, monkeypatch):
-    monkeypatch.setenv("NUMBA_ENZYME_CUDA_CC", "6.1")
-    with pytest.raises(CUDAEnzymeError, match=r"7\.0\+"):
+    # numba-enzyme 0.4.0 takes 6.x, where 0.3 began at 7.0
+    monkeypatch.setenv("NUMBA_ENZYME_CUDA_CC", "5.0")
+    with pytest.raises(CUDAEnzymeError, match=r"6\.0\+"):
         bridge.compile_target()
 
 

@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from numba_cuda_mlir import cuda
 
 import modax
 from modax import Block, Rodas5P, Tsit5, solve
@@ -23,10 +22,13 @@ from modax._jax_common import (
     unfold_outer,
 )
 from modax._sensitivity import SensitivitySpec
+from modax._target import cuda
 
 jax.config.update("jax_enable_x64", True)
 
-requires_cuda = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(
+    not cuda.is_available(), reason="needs a device or the CPU target"
+)
 
 T_SPAN = jnp.linspace(0.0, 2.0, 5)
 TOL = dict(rtol=1e-10, atol=1e-10)

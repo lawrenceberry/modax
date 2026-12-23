@@ -979,6 +979,11 @@ weights of issue 2 and the CPU target's own tests.
   an Apple Silicon Mac. Sam's records of the CPU target against a GPU and
   the report behind issue 2 are on the `cpu-target-*` branches of
   `sh2099/modax`.
+- **Second order** (v0.8.0's columns for pairs of directions) needs the
+  third-order sweep, `_enzyme_cpu.make_third_tangent`: Enzyme forward over
+  the second-order entry, as `jvp(jvp(jvp(f)))` is on CUDA
+  (`_third_order_ir`, each argument of the second-order sweep followed by
+  its direction). `tests/test_second_order.py` passes on the CPU target.
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 
