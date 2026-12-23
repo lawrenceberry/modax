@@ -264,7 +264,9 @@ def _check_tools(found: Tools) -> None:
 #   _Primal, _synthesise_jvp
 #
 # ``driver.synthesise`` would do, but it also emits the reverse-mode entry,
-# which costs Enzyme a reverse sweep nothing here calls. A numba-enzyme that
+# which costs Enzyme a reverse sweep nothing here calls. A numba-enzyme with
+# ``driver.synthesise_forward`` (its ``cpu-amd`` branch, after 0.4.0) builds
+# the forward-only driver itself, and none of the private names is then used. A numba-enzyme that
 # renames these fails :func:`unavailable` with the names it lacks, and a
 # kernel that needs a derivative then raises saying so.
 
@@ -281,7 +283,11 @@ _DRIVER_NAMES = (
 def _check_private_api() -> None:
     from numba_enzyme import driver, lowering
 
-    lacking = [name for name in _DRIVER_NAMES if not hasattr(driver, name)]
+    lacking = (
+        []
+        if hasattr(driver, "synthesise_forward")
+        else [name for name in _DRIVER_NAMES if not hasattr(driver, name)]
+    )
     lacking += [
         name for name in ("lower", "LoweringError") if not hasattr(lowering, name)
     ]
@@ -316,6 +322,10 @@ def _forward_driver(kernel: Any) -> tuple[str, str]:
     from llvmlite import ir
     from numba_enzyme import driver
 
+    if hasattr(driver, "synthesise_forward"):
+        # numba-enzyme's own forward-only driver, where it has one
+        synthesised = driver.synthesise_forward(kernel)
+        return synthesised.ir, synthesised.jvp_symbol
     _, _, *flat = kernel.arg_types
     scalar = driver._SCALAR_IR_TYPE[kernel.return_type]
     storage = (
