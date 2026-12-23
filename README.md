@@ -52,7 +52,9 @@ pip install "modax-solvers[cuda13]"   # or [cuda12]; Python 3.10 needs cuda12
 ```
 
 There is no system library to install first: every dependency ships wheels,
-the AMD ordering included. A GPU is needed to run a solve. The Enzyme-derived
+the AMD ordering included. A solve runs on an NVIDIA GPU or on
+the CPU, one trajectory per core (see "Running on the CPU" in the
+documentation). The Enzyme-derived
 Jacobians come from
 [numba-enzyme-cuda](https://pypi.org/project/numba-enzyme-cuda/), the
 CUDA-enabled fork of numba-enzyme, which carries its own LLVM 15 and Enzyme
@@ -111,6 +113,38 @@ uv run ruff format && uv run ruff check --fix
 uv run ty check
 uv run pre-commit install   # the checks above, and a commit-message check
 ```
+
+Without the CUDA packages the kernels compile for the CPU with plain numba
+(`modax/_target.py`). macOS gets that from `uv sync`, since neither package
+has a macOS build. On Linux they are dependencies, and `numba-enzyme-cuda`
+needs glibc 2.38. To leave numba-CUDA out, on a machine without a usable GPU
+or with an older glibc:
+
+```bash
+uv sync --no-install-package numba-cuda-mlir
+```
+
+With the CUDA stack installed, `MODAX_TARGET=cpu` selects the CPU target.
+
+The CPU target differentiates with Enzyme, as CUDA does
+(`modax/_enzyme_cpu.py`). Enzyme on the CPU needs:
+
+- numba 0.61 and llvmlite 0.44, which numba-enzyme's lowering is written
+  for (`uv.lock` has them)
+- `numba-enzyme-cuda`
+- LLVM 15's `opt`, `llvm-link` and `llvm-extract` with the Enzyme plugin.
+  On Linux the `numba-enzyme-cuda` wheel brings them. On macOS
+  `cpu_harness/build_enzyme_toolchain.sh` builds them and an environment
+  with the pins, and `MODAX_ENZYME_TOOLS` points modax at them.
+
+Without them the package still imports and Tsit5 solves. A stiff method or
+a derivative of a solve raises an error that names what is missing.
+
+The CPU target runs a trajectory per core and keeps no kernel cache. In
+single precision its Enzyme sweeps still differentiate in double. A package
+that compiles device code of its own takes `cuda`, `types` and `consteval`
+from `modax.device`, which are numba-cuda-mlir's on a GPU and plain-numba
+stand-ins on the CPU, and `modax.target` says which.
 
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:

@@ -28,6 +28,9 @@ uv run pytest tests --cov --cov-report=term-missing
 uv run pytest tests/test_solvers.py
 uv run pytest tests/test_examples.py -v
 
+# The same suite on the CPU target (plain numba, no GPU needed)
+MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests
+
 # Format and lint
 uv run ruff format
 uv run ruff check --fix
@@ -860,6 +863,122 @@ stiff sensitivity system; this is what to know before touching the code.
   `_precision.REAL_T` and `_precision.REAL_NP` at build time. Single
   precision installs a patch of numba-cuda-mlir's typing (float literals
   and integer conversions to float32).
+
+### The CPU target (`modax/_target.py`, `modax/_vendor/`, `modax/_enzyme_cpu.py`)
+
+Without `numba_cuda_mlir` and `numba_enzyme` (macOS has neither), or with
+`MODAX_TARGET=cpu`, the kernels compile with plain numba. `_target.py` decides
+at import and exports `cuda`, `types`, `consteval` and the dispatcher class
+every other module imports from it. On CUDA they are numba-cuda-mlir's own.
+`modax.device` re-exports them for packages that compile device code beside
+modax's, and `modax.target` names the target. Sam Hewson wrote the
+target on v0.5.0's hand-generated kernels (branch `cpu-target-0.5` of
+`sh2099/modax`, merged here), and this is its port to the one generated
+kernel. His own port to v0.7.0, `cpu-target-0.7`, is merged too, and where
+the two ports did the same thing the code is his: `_target.py`, the CPU
+entry points in `_generated.py`, single precision, the vendored `consteval`
+pass and `cpu_harness/build_enzyme_toolchain.sh`. This port adds the
+launch lock, the solve without Enzyme, `modax.device`, the batched error
+weights of issue 2 and the CPU target's own tests.
+
+- **A lane's `run` is the same text on both targets**
+  (`_generated._make_run`). Only the entry point differs, the two
+  functions that are generated source. On CUDA `kernel` finds the
+  lane from the thread's index. On the CPU it takes the same arguments and
+  is a parallel loop that calls `run(i, ...)` for every lane
+  (`_target.kernel_lines`, `jit_kernel`). A warp is one lane there:
+  `cuda.ballot_sync` is the lane's own predicate and `cuda.any_sync`
+  returns it, so `Auto` switches per trajectory and the step sequences
+  differ from a GPU's. Keep `run` free of CPU branches: a change there
+  that needs one cannot be checked where it matters.
+- **A graph runs its blocks one after another** (the CPU branch of
+  `_generated.make_graph_kernel`), each a parallel loop, in the
+  upstream-first order `solve_blocks` already gives them. The runs are the
+  device's, built with the same `writes` and `waits`. A reader finds its
+  upstreams' rows of the table complete, so every wait returns at once, and
+  `cuda.atomic.add`, `cuda.atomic.exch`, `cuda.ldcg`, `cuda.threadfence`
+  and `cuda.nanosleep` are plain stand-ins. `_cuda_extras.py`, the
+  inline-PTX fence, is imported on CUDA only.
+- **Threads claim trajectories** from an atomic counter, since trajectories
+  differ widely in cost and numba's default layer splits a loop statically.
+  One launch runs at a time (`_target._LAUNCH_LOCK`): numba's workqueue
+  layer aborts when two parallel regions start at once, and JAX may call
+  back from two threads.
+- **The launch is `jax.pure_callback`** (`_jax_numba_custom_call._cpu_call`)
+  in place of the XLA custom call: the same arguments in the same order,
+  the outputs allocated zeroed on the host. It copies the inputs to
+  contiguous arrays, since XLA hands out read-only views that numba types
+  differently.
+- **`consteval` is unrolled by numba-cuda-mlir's own pass**, a copy of
+  version 0.5.1's `ast_transforms` package under `modax/_vendor/` (NVIDIA,
+  Apache-2.0, its `LICENSE` beside it and in the wheel) with only its import
+  paths changed. numba-cuda-mlir has no macOS build, so
+  the CPU target cannot import it. Do not edit, format or lint those files:
+  ruff, ty and coverage exclude them. The CPU `cuda.jit` runs the pass
+  (`_target._unroll`) when it is given `experimental_ast_transforms=True`
+  or, left unsaid, when the function's globals or closure hold `consteval`,
+  which is numba-cuda-mlir's rule. It runs when the function is decorated,
+  not at the first compile, so such a function sees its closure as it is
+  then. Bump the copy with numba-cuda-mlir: a form the newer pass accepts
+  would otherwise compile on CUDA and fail on the CPU.
+- **Single precision patches plain numba** (`_target.install_single_typing`,
+  called by `_precision._install_single_typing`): a Python float and a
+  float64 scalar type as float32 and an integer meeting a float32 converts
+  to it, as on the device. Three things differ. Enzyme's sweeps
+  differentiate in double (`_enzyme_cpu._widened`, `_widening`: the
+  float32 arguments go into float64 stack arrays and the result is
+  rounded), because a derivative's intermediates span more decades than
+  its function's: one stiff system's time derivative, about $10^{-17}$ at
+  its start, is NaN in float32 and no step is accepted. An operation on
+  integers only (`i / n`, `math.sqrt(i)`) stays double, since numba's
+  lowering returns a double whatever its template says. Division is
+  IEEE's, the device's link options having no counterpart. A package that
+  wants single precision on a GPU only reads `modax.target` first.
+- **`cache=True` keeps nothing**: the on-disk cache is numba-cuda-mlir's.
+- **The derivatives are Enzyme's** (`_enzyme_cpu.py`). The
+  kernel takes CUDA's own Jacobian writer
+  (`_make_literal_seed_jacobian` with `SEED_BATCH = 1`, one direction a
+  sweep) and forward sweeps, so the derivatives are CUDA's to rounding. A
+  sweep is built when numba types its first call: numba-enzyme's
+  `lowering.lower`, a forward-only driver from its private `driver` API
+  (all of that use is in one section of `_enzyme_cpu.py`), `llvm-extract`,
+  `llvm-link`, `opt -passes=enzyme`, then the IR is renamed apart and
+  linked into the calling kernel through a numba code library. Second
+  order is Enzyme over the first-order entry. Builds are keyed on the
+  Python function object and run under numba's compiler lock.
+  `cuda.local.array` is a zeroed `alloca`, since Enzyme cannot see through
+  NRT allocation. A size numba cannot see as a constant falls back to
+  `np.zeros`, and a derivative reaching one (or any `np.zeros`) refuses to
+  build with `EnzymeBuildError`. Needs numba 0.61 / llvmlite 0.44
+  (numba-enzyme reads typed-pointer IR), `numba-enzyme-cuda`, and LLVM 15
+  tools with the Enzyme plugin: the wheel's own on Linux,
+  `MODAX_ENZYME_TOOLS` on macOS (`cpu_harness/build_enzyme_toolchain.sh`).
+  `MODAX_ENZYME_KEEP=dir` keeps every build's IR files. Not done: an
+  on-disk cache and several directions a sweep.
+- **Without Enzyme the package imports and Tsit5 solves.** A kernel that
+  needs no derivative never types a sweep, since `run` prunes those calls
+  on constant flags. The first derivative a kernel builds checks
+  `_enzyme_cpu.unavailable()` once a process (`_require`) and raises
+  `EnzymeUnavailable` with what is missing, so a stiff method, a
+  sensitivity or a publishing block fails when its kernel compiles. The
+  error reaches the caller inside JAX's callback error.
+- `MODAX_SERIAL=1 NUMBA_BOUNDSCHECK=1` is the debug mode. An exception or an
+  out-of-bounds index inside the parallel loop is silent. `MODAX_POISON=1`
+  starts every local array as NaN.
+- `tests/test_cpu_target.py` checks the launch loop, a graph of two
+  blocks, the choice of target and, in a subprocess with an empty
+  `MODAX_ENZYME_TOOLS`, what runs without Enzyme.
+  `tests/test_enzyme_cpu.py` checks the Enzyme sweeps to rounding and skips
+  without Enzyme. The rest of the suite runs on either target
+  (`MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests`), except what
+  drives numba-CUDA itself (`test_blackwell.py`, `test_kernel_cache.py`,
+  `test_enzyme_jacobian.py`, the PTX checks of `test_examples.py`), which
+  skips on the CPU target.
+- `cpu_harness/build_enzyme_toolchain.sh` (not imported) builds the LLVM 15
+  tools, the Enzyme plugin and an environment with the numba 0.61 pins on
+  an Apple Silicon Mac. Sam's records of the CPU target against a GPU and
+  the report behind issue 2 are on the `cpu-target-*` branches of
+  `sh2099/modax`.
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 
