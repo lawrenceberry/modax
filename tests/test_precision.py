@@ -7,6 +7,7 @@ import textwrap
 import pytest
 
 import modax
+from modax import _target
 from modax._target import cuda
 
 pytestmark = pytest.mark.skipif(not cuda.is_available(), reason="CUDA required")
@@ -67,6 +68,7 @@ SINGLE = textwrap.dedent(
 )
 
 
+@pytest.mark.skipif(_target.TARGET == "hip", reason="the HIP target is double only")
 def test_single_precision_in_a_process_of_its_own():
     done = subprocess.run(
         [sys.executable, "-c", SINGLE], capture_output=True, text=True, timeout=900
