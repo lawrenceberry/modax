@@ -48,3 +48,16 @@ taking the outputs of input blocks as a fourth argument. See
    The precision in force, ``"double"`` or ``"single"``. It reads the
    setting each time, so it follows :func:`modax.set_precision`.
 ```
+
+## Target
+
+```{eval-rst}
+.. py:data:: modax.target
+   :type: str
+
+   The device the kernels compile for, ``"cuda"`` or ``"cpu"``, decided when
+   modax is imported. See :doc:`../usage/cpu`.
+
+.. automodule:: modax.device
+   :members: real_type
+```
