@@ -32,7 +32,8 @@ MODAX_TARGET=cpu JAX_PLATFORMS=cpu python my_solve.py
 ```
 
 `JAX_PLATFORMS=cpu` keeps JAX's own arrays on the CPU. `modax.target` names the
-target in use: `"cuda"` or `"cpu"`.
+target in use: `"cuda"`, `"cpu"` or `"hip"`
+([AMD GPUs](amd.md)).
 
 ## Differences from CUDA
 

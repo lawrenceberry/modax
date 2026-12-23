@@ -146,6 +146,26 @@ that compiles device code of its own takes `cuda`, `types` and `consteval`
 from `modax.device`, which are numba-cuda-mlir's on a GPU and plain-numba
 stand-ins on the CPU, and `modax.target` says which.
 
+AMD GPUs run the same kernels through `numba.hip`, the Numba backend of
+ROCm's [hip-python](https://github.com/ROCm/hip-python) (the `hip` target):
+
+```bash
+pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,device-gfx1100]==10.0.*"
+pip install "modax-solvers[amd]"
+pip uninstall cuda-bindings
+pip install --force-reinstall --no-deps hip-python-interop
+MODAX_TARGET=hip python my_solve.py
+```
+
+NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
+`cuda.bindings` module, so an environment serves one vendor's GPUs.
+
+The ROCm release must match `numba-hip`'s bindings. The target is double
+precision only, differentiates with Enzyme as the others do
+(`modax/_enzyme_hip.py`), and launches through the host. No AMD device has
+run it yet: ROCm's compiler builds its kernels, and nothing has executed
+them (`docs/usage/amd.md`).
+
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:
 
