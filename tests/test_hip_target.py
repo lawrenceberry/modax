@@ -134,6 +134,20 @@ def test_two_spellings_of_a_function_become_one_declaration():
     assert out.count("declare") == 1 and "llvm.sin" not in out
 
 
+def test_the_differentiated_function_returns_into_real_storage():
+    """numba returns through its first argument, and a function returning ``None`` stores a null there.
+
+    The driver once passed a null pointer for it. That store was then a write
+    to address zero, the device's compiler took the code for unreachable, and
+    the first sweeps on an MI300X hung or rejected every step.
+    """
+    driver = _enzyme_hip._first_driver("f", "entry")
+    call = driver[driver.index("@__enzyme_fwddiff(i8* bitcast") :]
+    first = call.split("\n")[1].strip()
+    assert first == "i32 %con, i8* %slot,"
+    assert "%returned = alloca i8*" in driver
+
+
 def _reads_typed_pointers() -> bool:
     import llvmlite
 

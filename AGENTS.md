@@ -1029,6 +1029,14 @@ page.
   serialise as LLVM 15 bitcode, which ROCm's LLVM upgrades as it reads.
   The intrinsic that calls a sweep adds the bitcode to its code library
   (`add_linking_dependency`).
+- **First runs on a device** (MI300X, `gfx942`, CSD3's `ukaea-mi300x`,
+  2026-12-23, ROCm 10.0 wheels on the nodes' driver 7.1.9). Tsit5 was right
+  at once. Every kernel that called a sweep hung or rejected every step:
+  the driver passed a null pointer for numba's return slot, the
+  differentiated function stores a null there even when it returns
+  `None`, and a store to address zero is unreachable code to the device's
+  compiler. A check that only compiles cannot see this. The driver now gives
+  the slot storage (`_first_driver`).
 - **Linking traps.** numba.hip links its inputs last to first, so a
   `linkonce_odr` sweep arrives before its caller and LLVM drops it: the
   sweeps are `weak_odr`. `sin` and `llvm.sin.f64` can both be declared in

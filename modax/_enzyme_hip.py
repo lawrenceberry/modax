@@ -249,7 +249,12 @@ def _first_driver(symbol: str, entry: str) -> str:
     """``entry(out, y, dy, ny, t, dt, p, dp, np, primal, nout)``: ``Df[(dy, dt, dp)]`` into ``out``.
 
     ``primal`` is scratch of ``nout`` values, where the function's own
-    result goes.
+    result goes. numba's calling convention returns through the first
+    argument, and a function that returns ``None`` still stores a null there,
+    so the driver gives it a slot of its own. Passing a null pointer made
+    that store a write to address zero, which the device's compiler is free
+    to treat as unreachable: the first kernels to call a sweep on an MI300X
+    hung or rejected every step.
     """
     kind = f"i32 (i8*, {_ARRAY}, {_ARRAY}, double, {_ARRAY})"
     return f"""{_MARKERS}
@@ -260,8 +265,10 @@ define void @{entry}({_FIRST_ARGUMENTS}) {{
 entry:
   %dup = load i32, i32* @enzyme_dup, align 4
   %con = load i32, i32* @enzyme_const, align 4
+  %returned = alloca i8*, align 8
+  %slot = bitcast i8** %returned to i8*
   call void (i8*, ...) @__enzyme_fwddiff(i8* bitcast ({kind}* @"{symbol}" to i8*),
-      i32 %con, i8* null,
+      i32 %con, i8* %slot,
       {_array_arguments("%primal", "%out", "%nout")},
       {_array_arguments("%y", "%dy", "%ny")},
       i32 %dup, double %t, double %dt,
