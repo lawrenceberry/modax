@@ -38,7 +38,7 @@ def set_precision(precision: str) -> None:
     error control are float32 too, by the same changes to plain numba's
     typing, with three differences from the device. Enzyme's sweeps
     differentiate in double and round the result
-    (:mod:`modax._enzyme_cpu`), an operation on integers only stays double
+    (``modax/_sensitivity.py``), an operation on integers only stays double
     (``i / n``, ``math.sqrt(i)``), and a division is IEEE's. The HIP target
     is double precision only.
 

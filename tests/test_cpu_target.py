@@ -149,14 +149,6 @@ def test_a_cpu_stand_in_is_not_numba_cuda(monkeypatch):
 # --- without Enzyme ----------------------------------------------------------------------
 
 
-def test_a_configured_tool_directory_must_hold_the_tools(monkeypatch, tmp_path):
-    from modax import _enzyme_cpu
-
-    monkeypatch.setenv("MODAX_ENZYME_TOOLS", str(tmp_path))
-    with pytest.raises(_enzyme_cpu.EnzymeUnavailable, match="lacks opt.*Enzyme plugin"):
-        _enzyme_cpu.find_tools()
-
-
 _WITHOUT_ENZYME = """
 import jax
 import numpy as np
@@ -164,7 +156,8 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 import modax
-from modax import _enzyme_cpu, _target
+from modax import _target
+from numba_enzyme import inkernel
 
 
 def decay(y, t, p):
@@ -172,7 +165,7 @@ def decay(y, t, p):
 
 
 y0, times, rate = np.array([1.0, 0.0]), np.array([0.0, 1.0]), np.array([2.0])
-assert _target.TARGET == "cpu" and _enzyme_cpu.unavailable() is not None
+assert _target.TARGET == "cpu" and inkernel.unavailable() is not None
 explicit = modax.solve(
     decay, y0, times, rate, method=modax.Tsit5(), rtol=1e-8, atol=1e-10
 )
@@ -180,7 +173,7 @@ assert abs(float(np.asarray(explicit)[0, -1, 0]) - np.exp(-2.0)) < 1e-7
 try:
     modax.solve(decay, y0, times, rate)
 except Exception as error:
-    assert "needs Enzyme on the CPU target" in str(error), error
+    assert "needs Enzyme, which cannot run here" in str(error), error
     assert "lacks opt" in str(error), error
 else:
     raise AssertionError("a stiff solve ran without Enzyme")
@@ -192,7 +185,7 @@ def test_without_enzyme_an_explicit_solve_runs_and_a_stiff_one_says_why(tmp_path
     env = dict(
         os.environ,
         MODAX_TARGET="cpu",
-        MODAX_ENZYME_TOOLS=str(tmp_path),
+        NUMBA_ENZYME_TOOLS=str(tmp_path),
         JAX_PLATFORMS="cpu",
     )
     done = subprocess.run(

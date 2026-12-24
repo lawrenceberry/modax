@@ -19,8 +19,7 @@ and exports the names every other module uses:
     ``MODAX_TARGET=hip``, or chosen where ``numba.hip`` imports and NVIDIA's
     driver library does not load. Its names are numba.hip's own, with the
     CPU's meanings for what numba.hip lacks (:func:`_hip_namespace`), its
-    derivatives are :mod:`modax._enzyme_hip`, and nothing has run it on a
-    device yet.
+    derivatives are numba-enzyme's sweeps for ``numba.hip``.
 
 ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``
     On CUDA, numba-cuda-mlir's own: the CUDA path differs from one that
@@ -62,18 +61,18 @@ and nothing else (Apache-2.0, its licence beside it): :func:`_unroll`.
 
 The derivatives are Enzyme's on every target: the kernels take the same
 Jacobian writer (``_make_literal_seed_jacobian`` in ``modax/_rodas5P.py``,
-one direction a sweep) and forward sweeps, built on the CPU by
-:mod:`modax._enzyme_cpu` instead of ``numba_enzyme.jvp``. The CPU target has
-no other engine. Where Enzyme cannot run (numba 0.61, ``numba-enzyme-cuda``
-and the LLVM 15 tools with the Enzyme plugin), the package still imports and
-Tsit5 without sensitivities still solves. A kernel that needs a derivative,
-for a stiff method, a sensitivity or a block's published slopes, raises
-:class:`modax._enzyme_cpu.EnzymeUnavailable` when it compiles.
+one direction a sweep) and forward sweeps, which are ``numba_enzyme.jvp``
+whatever the target (``modax/_sensitivity.py``). The CPU target has no other
+engine. Where Enzyme cannot run (numba 0.61, ``numba-enzyme-cuda`` and the
+LLVM 15 tools with the Enzyme plugin), the package still imports and Tsit5
+without sensitivities still solves. A kernel that needs a derivative, for a
+stiff method, a sensitivity or a block's published slopes, raises
+``numba_enzyme.inkernel.EnzymeUnavailable`` when it compiles.
 
 In single precision (``modax.set_precision("single")``) the CPU target makes
 the same changes to numba's typing as the device target makes to
 numba-cuda-mlir's (:func:`install_single_typing`), with the differences that
-function and [`modax._enzyme_cpu`][] record: the sweeps differentiate in
+function and ``modax/_sensitivity.py`` record: the sweeps differentiate in
 double, operations on integers alone stay double, and division is IEEE's.
 """
 
@@ -260,10 +259,28 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
     # On the stack, as on the device, and so outside numba's allocator, which
     # Enzyme cannot differentiate through. Zeroed; NaN under MODAX_POISON, for
     # finding a read of a local array before it is written.
-    from modax._enzyme_cpu import make_stack_array
-
     poison = bool(os.environ.get(_POISON_ENV_VAR))
-    local_array = make_stack_array(math.nan if poison else 0.0)
+    try:
+        from numba_enzyme.njit import make_stack_array
+    except ImportError:
+        # Without numba-enzyme no derivative is built, and a heap array
+        # serves what is left: explicit solves.
+        if poison:
+
+            @device
+            def local_array(shape, dtype):
+                array = np.empty(shape, dtype)
+                array.reshape(-1)[:] = np.nan
+                return array
+
+        else:
+
+            @device
+            def local_array(shape, dtype):
+                return np.zeros(shape, dtype)
+
+    else:
+        local_array = make_stack_array(math.nan if poison else 0.0)
 
     @device
     def array_like(array):
@@ -492,10 +509,12 @@ def hip_arch() -> str:
     device, which is enough to compile a kernel and inspect what comes out,
     and never to run it.
     """
-    forced = os.environ.get(_HIP_ARCH_ENV_VAR, "").strip()
-    if forced:
-        return forced
-    return str(hip_module().get_current_device().amdgpu_arch)
+    return forced_hip_arch() or str(hip_module().get_current_device().amdgpu_arch)
+
+
+def forced_hip_arch() -> str | None:
+    """The architecture ``MODAX_HIP_ARCH`` names, or ``None`` for the current device's."""
+    return os.environ.get(_HIP_ARCH_ENV_VAR, "").strip() or None
 
 
 def _compile_without_device(arch: str) -> None:
@@ -669,7 +688,7 @@ def install_single_typing() -> None:
     ):  # fmt: skip
         default_type_manager.set_safe_convert(integer, nb.float32)
         # Not also made an unsafe conversion to float64, as on the device: a
-        # sweep differentiates in float64 (modax._enzyme_cpu), so an integer
+        # sweep differentiates in float64 (modax/_sensitivity.py), so an integer
         # does meet one here, and must still become one. Against a float32
         # the float32 signature wins without it, needing no promotion.
 

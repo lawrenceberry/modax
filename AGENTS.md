@@ -865,7 +865,7 @@ stiff sensitivity system; this is what to know before touching the code.
   precision installs a patch of numba-cuda-mlir's typing (float literals
   and integer conversions to float32).
 
-### The CPU target (`modax/_target.py`, `modax/_vendor/`, `modax/_enzyme_cpu.py`)
+### The CPU target (`modax/_target.py`, `modax/_vendor/`)
 
 Without `numba_cuda_mlir` and `numba_enzyme` (macOS has neither), or with
 `MODAX_TARGET=cpu`, the kernels compile with plain numba. `_target.py` decides
@@ -926,7 +926,7 @@ weights of issue 2 and the CPU target's own tests.
   called by `_precision._install_single_typing`): a Python float and a
   float64 scalar type as float32 and an integer meeting a float32 converts
   to it, as on the device. Three things differ. Enzyme's sweeps
-  differentiate in double (`_enzyme_cpu._widened`, `_widening`: the
+  differentiate in double (`_sensitivity._in_double`, `_widening`: the
   float32 arguments go into float64 stack arrays and the result is
   rounded), because a derivative's intermediates span more decades than
   its function's: one stiff system's time derivative, about $10^{-17}$ at
@@ -936,41 +936,47 @@ weights of issue 2 and the CPU target's own tests.
   IEEE's, the device's link options having no counterpart. A package that
   wants single precision on a GPU only reads `modax.target` first.
 - **`cache=True` keeps nothing**: the on-disk cache is numba-cuda-mlir's.
-- **The derivatives are Enzyme's** (`_enzyme_cpu.py`). The
-  kernel takes CUDA's own Jacobian writer
+- **The derivatives are numba-enzyme's on every target.**
+  `_sensitivity.make_tangent` and its two higher orders are
+  `numba_enzyme.jvp`, composed with itself. On CUDA it takes a device
+  function and a signature of tuples. On the CPU and HIP targets
+  (`_host_lowered_sweep`) it takes a signature of float64 arrays and
+  returns a function that compiled code calls as `(out, y, t, p, dy, dt,
+  dp)`, built when numba types its first call. Those are numba-enzyme's
+  `njit` and `hip` backends, and its README and module docstrings say how
+  they work. The kernel takes CUDA's own Jacobian writer
   (`_make_literal_seed_jacobian` with `SEED_BATCH = 1`, one direction a
-  sweep) and forward sweeps, so the derivatives are CUDA's to rounding. A
-  sweep is built when numba types its first call: numba-enzyme's
-  `lowering.lower`, a forward-only driver from its private `driver` API
-  (all of that use is in one section of `_enzyme_cpu.py`), `llvm-extract`,
-  `llvm-link`, `opt -passes=enzyme`, then the IR is renamed apart and
-  linked into the calling kernel through a numba code library. Second
-  order is Enzyme over the first-order entry. Builds are keyed on the
-  Python function object and run under numba's compiler lock.
-  `cuda.local.array` is a zeroed `alloca`, since Enzyme cannot see through
-  NRT allocation. A size numba cannot see as a constant falls back to
-  `np.zeros`, and a derivative reaching one (or any `np.zeros`) refuses to
-  build with `EnzymeBuildError`. Needs numba 0.61 / llvmlite 0.44
-  (numba-enzyme reads typed-pointer IR), `numba-enzyme-cuda`, and LLVM 15
-  tools with the Enzyme plugin: the wheel's own on Linux,
-  `MODAX_ENZYME_TOOLS` on macOS (`cpu_harness/build_enzyme_toolchain.sh`).
-  `MODAX_ENZYME_KEEP=dir` keeps every build's IR files. Not done: an
-  on-disk cache and several directions a sweep.
+  sweep), so the derivatives are CUDA's to rounding. `cuda.local.array` is
+  numba-enzyme's stack array (`numba_enzyme.njit.make_stack_array`), a
+  zeroed `alloca`, since Enzyme cannot see through NRT allocation. A size
+  numba cannot see as a constant falls back to `np.zeros`, and a
+  derivative reaching one (or any `np.zeros`) refuses to build. Needs
+  numba 0.61 / llvmlite 0.44 (the LLVM 15 tools read typed-pointer IR),
+  numba-enzyme-cuda with those backends (its `cpu-amd` branch until a
+  release after 0.4.0 carries them), and LLVM 15 tools with the Enzyme
+  plugin: the wheel's own on Linux, `NUMBA_ENZYME_TOOLS` on macOS
+  (`cpu_harness/build_enzyme_toolchain.sh`). `NUMBA_ENZYME_KEEP=dir` keeps
+  every build's IR files. Not done: an on-disk cache and several
+  directions a sweep.
 - **Without Enzyme the package imports and Tsit5 solves.** A kernel that
   needs no derivative never types a sweep, since `run` prunes those calls
-  on constant flags. The first derivative a kernel builds checks
-  `_enzyme_cpu.unavailable()` once a process (`_require`) and raises
+  on constant flags. The first sweep a kernel builds checks
+  `numba_enzyme.inkernel.unavailable()` once a process and raises
   `EnzymeUnavailable` with what is missing, so a stiff method, a
   sensitivity or a publishing block fails when its kernel compiles. The
-  error reaches the caller inside JAX's callback error.
+  error reaches the caller inside JAX's callback error. Where numba-enzyme
+  does not import at all (macOS before the toolchain script has run),
+  `_sensitivity._refusing` raises at the same point and `cuda.local.array`
+  is a heap array.
 - `MODAX_SERIAL=1 NUMBA_BOUNDSCHECK=1` is the debug mode. An exception or an
   out-of-bounds index inside the parallel loop is silent. `MODAX_POISON=1`
   starts every local array as NaN.
 - `tests/test_cpu_target.py` checks the launch loop, a graph of two
   blocks, the choice of target and, in a subprocess with an empty
-  `MODAX_ENZYME_TOOLS`, what runs without Enzyme.
-  `tests/test_enzyme_cpu.py` checks the Enzyme sweeps to rounding and skips
-  without Enzyme. The rest of the suite runs on either target
+  `NUMBA_ENZYME_TOOLS`, what runs without Enzyme.
+  `tests/test_enzyme_cpu.py` checks the sweeps as modax calls them, to
+  rounding, and skips without Enzyme. numba-enzyme's own tests cover the
+  backends. The rest of the suite runs on either target
   (`MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests`), except what
   drives numba-CUDA itself (`test_blackwell.py`, `test_kernel_cache.py`,
   `test_enzyme_jacobian.py`, the PTX checks of `test_examples.py`), which
@@ -981,17 +987,16 @@ weights of issue 2 and the CPU target's own tests.
   the report behind issue 2 are on the `cpu-target-*` branches of
   `sh2099/modax`.
 - **Second order** (v0.8.0's columns for pairs of directions) needs the
-  third-order sweep, `_enzyme_cpu.make_third_tangent`: Enzyme forward over
-  the second-order entry, as `jvp(jvp(jvp(f)))` is on CUDA
-  (`_third_order_ir`, each argument of the second-order sweep followed by
-  its direction). `tests/test_second_order.py` passes on the CPU target.
+  third-order sweep, which is `jvp` composed three times on every target:
+  numba-enzyme runs Enzyme once more over the order below.
+  `tests/test_second_order.py` passes on the CPU target.
 
-### The HIP target (`modax/_target.py`, `modax/_enzyme_hip.py`)
+### The HIP target (`modax/_target.py`)
 
 AMD GPUs, through `numba.hip` (the `numba-hip` package of ROCm's hip-python
-monorepo, not the archived `ROCm/numba-hip` repository). No AMD device has
-run it, though ROCm's compiler builds every kernel of the test suite for
-`gfx1100`. `docs/usage/amd.md` is the user's
+monorepo, not the archived `ROCm/numba-hip` repository). The test suite
+passes on an MI300X (below). Without a device, ROCm's compiler still builds
+every kernel of the suite for `gfx1100`. `docs/usage/amd.md` is the user's
 page.
 
 - **Choice.** `MODAX_TARGET=hip` (or `amd`), or automatically where
@@ -1016,19 +1021,11 @@ page.
   `jax.pure_callback`, as the CPU target: `hip.to_device` the host arrays,
   launch, copy the outputs back. A zero-size array goes as one element a
   dimension. No XLA custom call, so JAX may be a CPU build.
-- **Derivatives** (`_enzyme_hip.py`). numba.hip lowers with llvmlite before
-  ROCm's LLVM sees anything, so the module differentiates the device's own
-  IR with the LLVM 15 tools of `_enzyme_cpu`. The steps: lower
-  `entry(out, y, t, p)` for arrays and link its callees' raw modules; rename
-  the device library's maths (`NUMBA_HIP__ZL3sind`) to libm names and drop
-  `-A5` from the data layout; run Enzyme under a driver that marks the data
-  pointers and `t` as moving; rename maths back, `llvm.cos.f64` and its
-  like included, since AMD's backend selects no instruction for them in
-  double; move every alloca to address space 5 behind an `addrspacecast`;
-  restore the layout and add the architecture's function attributes;
-  serialise as LLVM 15 bitcode, which ROCm's LLVM upgrades as it reads.
-  The intrinsic that calls a sweep adds the bitcode to its code library
-  (`add_linking_dependency`).
+- **Derivatives** are numba-enzyme's `hip` backend, reached through
+  `numba_enzyme.jvp` as on the CPU. numba.hip lowers with llvmlite before
+  ROCm's LLVM sees anything, so that backend differentiates the device's
+  own IR with the LLVM 15 tools and hands the sweep back as bitcode, which
+  the calling device function links. Its module docstring has the steps.
 - **First runs on a device** (MI300X, `gfx942`, CSD3's `ukaea-mi300x`,
   2026-12-23, ROCm 10.0 wheels on the nodes' driver 7.1.9). Tsit5 was right
   at once. Every kernel that called a sweep hung or rejected every step:
@@ -1036,7 +1033,7 @@ page.
   differentiated function stores a null there even when it returns
   `None`, and a store to address zero is unreachable code to the device's
   compiler. A check that only compiles cannot see this. The driver now gives
-  the slot storage (`_first_driver`).
+  the slot storage (numba-enzyme's `hip._first_driver`).
 - **Linking traps.** numba.hip links its inputs last to first, so a
   `linkonce_odr` sweep arrives before its caller and LLVM drops it: the
   sweeps are `weak_odr`. `sin` and `llvm.sin.f64` can both be declared in
@@ -1045,7 +1042,7 @@ page.
   (`NUMBA_HIP__ZL3sind.1`, undefined at load). Enzyme's dead loads of
   `@enzyme_dup` reach the device linker as undefined symbols without
   `function(dce),globaldce` after the `enzyme` pass.
-- **`O3` before Enzyme** (`_enzyme_hip.PREPASSES`, numba-enzyme's own
+- **`O3` before Enzyme** (`numba_enzyme.hip.PREPASSES`, numba-enzyme's own
   pipeline on CUDA). As numba lowers it, a function keeps tuples in memory
   and Enzyme's type analysis loses the integers that index them: one
   callback failed with "cannot handle unknown binary operator" on an
@@ -1056,11 +1053,11 @@ page.
   `HipLaunch.code_object` builds a launch's kernel.
   `tests/test_hip_target.py` does so in a child process, since the target
   is chosen at import.
-- **Second order.** `_enzyme_hip.make_third_tangent` is Enzyme forward
-  over the second-order entry (`_third_driver`), with seven scratch arrays
-  of `n_out` in the caller: the second-order result and that sweep's own
-  three, each with its direction. A Hessian's kernel compiles for
-  `gfx1100` with no symbol undefined.
+- **Second order.** Each order's sweep takes scratch arrays of `n_out`
+  from the device function that calls it: one at first order, three at
+  second and seven at third, the lower sweep's result and scratch each
+  with its direction. A Hessian's kernel compiles for `gfx1100` with no
+  symbol undefined.
 - **One vendor an environment.** `hip-python-interop` and NVIDIA's
   `cuda-bindings` both install the module `cuda.bindings`. After `uv sync
   --extra amd` numba.hip fails to import (`cuda.bindings.runtime has no

@@ -4,10 +4,9 @@ modax compiles its kernels for AMD GPUs through
 [`numba.hip`](https://rocm.github.io/hip-python/user_guide/4_numba_hip.html),
 the Numba backend of ROCm's hip-python.
 
-:::{warning}
-No AMD device has run this target yet. ROCm's compiler builds every kernel of
-the test suite for `gfx1100`, but expect the first runs on hardware to find
-faults.
+:::{note}
+The test suite passes on an MI300X (`gfx942`) with ROCm 10.0. For `gfx1100` it
+has only been compiled. Other architectures are untested.
 :::
 
 ## Installing
@@ -32,6 +31,9 @@ pip install --force-reinstall --no-deps hip-python-interop
 NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves AMD or NVIDIA GPUs but not
 both. With uv, run `uv sync --extra amd --no-install-package cuda-bindings`.
+
+Until a release after 0.4.0, `numba-enzyme-cuda` must come from its
+[`cpu-amd` branch](https://github.com/lawrenceberry/numba-enzyme/tree/cpu-amd).
 
 ## Choosing the target
 

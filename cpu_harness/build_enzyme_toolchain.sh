@@ -12,9 +12,9 @@
 #   PREFIX/venv/                                     Python 3.12, numba 0.61.2, llvmlite 0.44.0,
 #                                                    numba-enzyme-cuda 0.3.1 and what modax
 #                                                    and its tests import
-#   PREFIX/env.sh                                    MODAX_ENZYME_TOOLS for a shell
+#   PREFIX/env.sh                                    NUMBA_ENZYME_TOOLS for a shell
 #
-# MODAX_ENZYME_TOOLS=PREFIX is what modax reads (modax/_enzyme_cpu.py), and
+# NUMBA_ENZYME_TOOLS=PREFIX is what numba-enzyme reads for modax's sweeps, and
 # PREFIX/env.sh exports it.
 #
 # Why each piece:
@@ -123,16 +123,18 @@ uv pip install -q --python "$venv/bin/python" \
     "pytest==9.1.1" "pytest-benchmark==5.2.3" "pytest-cov==7.1.0" \
     "pytest-regressions==2.11.0" "pytest-datadir==1.8.0" "coverage==7.17.2" \
     "mpmath" "ipython"
+# modax's sweeps on the CPU are numba-enzyme's own, in releases after 0.4.0.
+# NUMBA_ENZYME_SPEC names another version, or the path of a source checkout.
 NUMBA_ENZYME_VENDOR_FROM_PYPI=0 uv pip install -q --python "$venv/bin/python" \
-    --no-binary numba-enzyme-cuda "numba-enzyme-cuda==0.3.1"
+    --no-binary numba-enzyme-cuda "${NUMBA_ENZYME_SPEC:-numba-enzyme-cuda==0.3.1}"
 
 cat >"$prefix/env.sh" <<EOF
 # source this: Enzyme on modax's CPU target from this toolchain
-export MODAX_ENZYME_TOOLS="$prefix"
+export NUMBA_ENZYME_TOOLS="$prefix"
 EOF
 
-MODAX_ENZYME_TOOLS="$prefix" "$venv/bin/python" - <<'EOF'
+NUMBA_ENZYME_TOOLS="$prefix" "$venv/bin/python" - <<'EOF'
 import numba, llvmlite, numba_enzyme
 print(f"[toolchain] numba {numba.__version__}, llvmlite {llvmlite.__version__}, numba-enzyme-cuda {numba_enzyme.__version__}")
 EOF
-say "done: $prefix (MODAX_ENZYME_TOOLS=$prefix, python $venv/bin/python)"
+say "done: $prefix (NUMBA_ENZYME_TOOLS=$prefix, python $venv/bin/python)"

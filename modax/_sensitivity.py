@@ -70,14 +70,10 @@ from modax import _precision
 from modax._jax_numba_custom_call import compile_target
 from modax._numba_common import OdeFn, SolverStats, as_cuda_device
 from modax._params import combine_params
-from modax._target import TARGET, Signature, device_return_type, types
+from modax._target import TARGET, Signature, cuda, device_return_type, types
 
 if TARGET == "cuda":
     from numba_enzyme import jvp
-elif TARGET == "hip":
-    from modax import _enzyme_hip
-else:
-    from modax import _enzyme_cpu
 
 Tangent = Callable[..., None]
 """An Enzyme forward sweep: ``(out, *args, *directions)``, writing ``out``."""
@@ -211,6 +207,151 @@ def quantity_count(
     return len(returned)
 
 
+_GROUPS = ("", "u_", "v_", "w_", "a_", "b_", "c_", "d_")
+"""The ``(y, t, p)`` groups of a sweep, in the order a kernel passes them: the point, then its directions."""
+
+
+def _sweep_names(order: int) -> tuple[str, ...]:
+    """The arguments of the sweep of one order: ``out``, then ``y``, ``t`` and ``p`` of each group."""
+    groups = ("", "d") if order == 1 else _GROUPS[: 2**order]
+    return ("out", *(f"{group}{part}" for group in groups for part in "ytp"))
+
+
+def _refusing(order: int, reason: str) -> Tangent:
+    """A sweep that cannot be built: compiling a call of it raises ``ImportError(reason)``.
+
+    A kernel that needs no derivative never types the call, since ``run``
+    prunes it on a constant flag, so an explicit solve compiles all the same.
+    """
+    from numba.extending import intrinsic
+
+    arguments = ", ".join(_sweep_names(order))
+
+    def typing(given: tuple[Any, ...]) -> Any:
+        raise ImportError(reason)
+
+    scope: dict[str, Any] = {"typing": typing}
+    exec(  # noqa: S102
+        f"def sweep(typingctx, {arguments}):\n    return typing(({arguments},))\n",
+        scope,
+    )
+    scope["sweep"] = intrinsic(scope["sweep"])
+    exec(f"def refused({arguments}):\n    sweep({arguments})\n", scope)  # noqa: S102
+    return cuda.jit(device=True)(scope["refused"])
+
+
+def _in_double(fn: OdeFn, n_outputs: int) -> Callable[..., Any]:
+    """``fn(y, t, p)`` returning float64 from a single-precision build: one value bare, else a tuple.
+
+    numba types the function's own reals as float32 there, and the sweep is
+    taken in double (:func:`_host_lowered_sweep`).
+    """
+    import numba
+
+    inner = numba.njit(error_model="numpy")(getattr(fn, "py_func", fn))
+    values = ", ".join(f"f8(r[{j}])" for j in range(n_outputs))
+    source = (
+        "def in_double(y, t, p):\n"
+        "    r = inner(y, t, p)\n"
+        f"    return {values if n_outputs == 1 else '(' + values + ')'}\n"
+    )
+    scope: dict[str, Any] = {"inner": inner, "f8": types.float64}
+    exec(source, scope)  # noqa: S102
+    return scope["in_double"]
+
+
+def _widening(
+    sweep: Tangent, order: int, n_outputs: int, n_vars: int, n_params: int
+) -> Tangent:
+    """``sweep`` for float32 callers: its arguments widened to float64, its ``out`` rounded.
+
+    The copies are local arrays of the function's own sizes, ``n_vars`` and
+    ``n_params``: a caller's ``y`` or ``p`` may be longer than what the
+    function reads, and only that much is copied. Not inlined, so the copies
+    are the callee's and go when it returns.
+    """
+    names = _sweep_names(order)
+
+    def size(name: str) -> int:
+        if name == "out":
+            return n_outputs
+        return n_vars if name.endswith("y") else n_params
+
+    lines = [f"def widened({', '.join(names)}):"]
+    passed = []
+    for name in names:
+        if name.endswith("t") and name != "out":
+            passed.append(f"f8({name})")
+            continue
+        lines.append(f"    {name}_8 = cuda.local.array({size(name)}, f8)")
+        if name != "out":
+            lines += [
+                f"    for j in range(min({size(name)}, {name}.shape[0])):",
+                f"        {name}_8[j] = {name}[j]",
+            ]
+        passed.append(f"{name}_8")
+    lines += [
+        f"    sweep({', '.join(passed)})",
+        f"    for j in range({n_outputs}):",
+        "        out[j] = out_8[j]",
+    ]
+    scope: dict[str, Any] = {"sweep": sweep, "cuda": cuda, "f8": types.float64}
+    exec("\n".join(lines) + "\n", scope)  # noqa: S102
+    return cuda.jit(device=True)(scope["widened"])
+
+
+def _host_lowered_sweep(
+    fn: OdeFn, order: int, n_outputs: int, n_vars: int, n_params: int
+) -> Tangent:
+    """The sweep of ``fn`` of one order on the CPU and HIP targets: ``numba_enzyme.jvp``, composed.
+
+    Both targets lower with llvmlite, and numba-enzyme differentiates that IR
+    for float64 scalars and 1-D float64 arrays: ``jvp(fn, signature=...)`` is
+    called ``(out, y, t, p, dy, dt, dp)`` from compiled code, and
+    ``jvp(jvp(...))`` takes the next order's groups after those. Nothing is
+    built until a kernel that calls the sweep compiles.
+
+    In single precision the sweeps still differentiate in double: the
+    kernel's float32 arguments are widened into local arrays, the derivative
+    is taken of the function called with float64 arguments, and the result
+    is rounded (:func:`_widening`). A derivative's intermediates span more
+    decades than its function's, and which of them leave float32's range
+    depends on the order of the operations, which is the compiler's: one
+    stiff system's time derivative, about 1e-17 at its start, is NaN when
+    numba's IR is differentiated in float32.
+
+    Where numba-enzyme does not import, the sweep raises when a kernel that
+    calls it compiles (:func:`_refusing`).
+    """
+    try:
+        from numba_enzyme import inkernel, jvp  # noqa: F401
+    except ImportError as exc:
+        return _refusing(
+            order,
+            "a stiff method or a derivative of a solve needs numba-enzyme-cuda "
+            f"with its sweeps for compiled callers (after 0.4.0): {exc}",
+        )
+    single = _precision.is_single()
+    array = types.Array(types.float64, 1, "C")
+    result: Any = types.UniTuple(types.float64, n_outputs)
+    options: dict[str, Any] = {}
+    primal: Any = fn
+    if TARGET == "hip":
+        from modax._target import forced_hip_arch
+
+        primal, options["cc"] = as_cuda_device(fn), forced_hip_arch()
+    elif single:
+        primal = _in_double(fn, n_outputs)
+        if n_outputs == 1:
+            result = types.float64
+    sweep = jvp(primal, signature=result(array, types.float64, array), **options)
+    for _ in range(order - 1):
+        sweep = jvp(sweep)
+    if single:
+        return _widening(sweep, order, n_outputs, n_vars, n_params)
+    return sweep
+
+
 @functools.cache
 def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tangent:
     """``D f(y, t, p)[u]`` in one forward sweep, for any direction.
@@ -220,10 +361,8 @@ def make_tangent(fn: OdeFn, n_outputs: int, n_vars: int, n_params: int) -> Tange
     ``J_y s_b + J_p dp_b`` is the sweep seeded with ``(s_b, 0, dp_b)``.
     Building it from unit columns would cost ``n_vars + 1`` sweeps.
     """
-    if TARGET == "hip":
-        return _enzyme_hip.make_tangent(fn, n_outputs)
-    if TARGET == "cpu":
-        return _enzyme_cpu.make_tangent(fn, n_outputs, n_vars, n_params)
+    if TARGET != "cuda":
+        return _host_lowered_sweep(fn, 1, n_outputs, n_vars, n_params)
     # For the kernel's own target (compile_target), so the two link on Blackwell.
     return jvp(
         as_cuda_device(fn),
@@ -246,10 +385,8 @@ def make_second_tangent(
     direction ``w`` is the inner direction's own variation. A caller passing
     zero for it gets the plain bilinear form.
     """
-    if TARGET == "hip":
-        return _enzyme_hip.make_second_tangent(fn, n_outputs)
-    if TARGET == "cpu":
-        return _enzyme_cpu.make_second_tangent(fn, n_outputs, n_vars, n_params)
+    if TARGET != "cuda":
+        return _host_lowered_sweep(fn, 2, n_outputs, n_vars, n_params)
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()
     return jvp(
@@ -274,10 +411,8 @@ def make_third_tangent(
     and of the two columns this is the joint Jacobian's row of ``h`` applied
     to them, and with ``a = (0, 1, 0)`` that row's ``dF/dt``.
     """
-    if TARGET == "hip":
-        return _enzyme_hip.make_third_tangent(fn, n_outputs)
-    if TARGET == "cpu":
-        return _enzyme_cpu.make_third_tangent(fn, n_outputs, n_vars, n_params)
+    if TARGET != "cuda":
+        return _host_lowered_sweep(fn, 3, n_outputs, n_vars, n_params)
     signature = _quantity_signature(n_outputs, n_vars, n_params)
     cc = compile_target()
     return jvp(
@@ -301,10 +436,12 @@ def clear_caches() -> None:
     make_second_tangent.cache_clear()
     make_third_tangent.cache_clear()
     quantity_count.cache_clear()
-    if TARGET == "hip":
-        _enzyme_hip.clear_caches()
-    if TARGET == "cpu":
-        _enzyme_cpu.clear_caches()
+    if TARGET != "cuda":
+        try:
+            from numba_enzyme import hip, njit
+        except ImportError:
+            return
+        (hip if TARGET == "hip" else njit).clear_caches()
 
 
 def augmented_error_weights(

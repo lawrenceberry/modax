@@ -15,10 +15,12 @@ that names what is missing.
 
 On Linux the `numba-enzyme-cuda` wheel brings Enzyme and its LLVM 15
 tools. On macOS, build them with `cpu_harness/build_enzyme_toolchain.sh` and
-point `MODAX_ENZYME_TOOLS` at their directory.
+point `NUMBA_ENZYME_TOOLS` at their directory. Until a release after 0.4.0,
+`numba-enzyme-cuda` must come from its
+[`cpu-amd` branch](https://github.com/lawrenceberry/numba-enzyme/tree/cpu-amd).
 
 ```bash
-python -c "from modax import _enzyme_cpu; print(_enzyme_cpu.unavailable())"  # None when Enzyme can run
+python -c "from numba_enzyme import inkernel; print(inkernel.unavailable())"  # None when Enzyme can run
 ```
 
 ## Choosing the target

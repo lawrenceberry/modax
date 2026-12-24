@@ -1,7 +1,7 @@
 """Enzyme on the CPU target: its sweeps, its Jacobian and its stack arrays.
 
 What is checked here is what only the CPU target's Enzyme path does: the
-forward sweeps modax._enzyme_cpu builds against JAX autodiff, to rounding,
+forward sweeps numba-enzyme builds for modax against JAX autodiff, to rounding,
 the CUDA branch's Jacobian writer fed with them, the conditions a function
 must meet and the error when it does not, and that a derivative is built
 once per function object. Everything here skips without Enzyme.
@@ -24,9 +24,12 @@ from modax._sparsity import dense_jacobian, normalize_sparsity
 jax.config.update("jax_enable_x64", True)
 
 if _target.TARGET == "cpu":
-    from modax import _enzyme_cpu
-
-    ENZYME = _enzyme_cpu.unavailable() is None
+    try:
+        from numba_enzyme import inkernel
+    except ImportError:
+        ENZYME = False
+    else:
+        ENZYME = inkernel.unavailable() is None
 else:
     ENZYME = False
 
@@ -202,19 +205,27 @@ def test_a_derivative_is_built_once_however_many_threads_ask():
     def raced(y, t, p):
         return (y[0] * p[0], y[0] - t)
 
-    first = _enzyme_cpu.first_order(raced, 2)
-    before = len(_enzyme_cpu.BUILDS)
-    built = []
+    tangent = make_tangent(raced, 2, 1, 1)
+
+    def caller():
+        @njit
+        def call(out, y, p):
+            tangent(out, y, 0.0, p, y, 0.0, p)
+
+        return call
+
+    before = len(inkernel.BUILDS)
     threads = [
-        threading.Thread(target=lambda: built.append(first.get())) for _ in range(6)
+        threading.Thread(target=lambda: caller()(np.zeros(2), np.ones(1), np.ones(1)))
+        for _ in range(6)
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert len({id(b) for b in built}) == 1
-    assert len(_enzyme_cpu.BUILDS) == before + 1
-    assert _enzyme_cpu.first_order(raced, 2) is first
+    built = [record["what"] for record in inkernel.BUILDS[before:]]
+    assert built == ["first order"]
+    assert make_tangent(raced, 2, 1, 1) is tangent
 
 
 def test_a_sweep_takes_contiguous_arrays():
@@ -276,11 +287,14 @@ def allocates_in_a_callee(y, t, p):
 
 @pytest.mark.parametrize("fn", [allocates, allocates_in_a_callee])
 def test_an_allocation_is_refused_not_differentiated(fn):
-    first = _enzyme_cpu.first_order(fn, 2)
-    with pytest.raises(
-        _enzyme_cpu.EnzymeBuildError, match="allocates from numba's heap"
-    ):
-        first.get()
+    tangent = make_tangent(fn, 2, 1, 2)
+
+    @njit
+    def call(out, y, p):
+        tangent(out, y, 0.0, p, y, 0.0, p)
+
+    with pytest.raises(Exception, match="allocates from numba's heap"):
+        call(np.zeros(2), np.ones(1), np.array([1.0, 2.0]))
 
 
 def test_a_stack_array_starts_as_zeros_and_is_its_own():

@@ -126,16 +126,17 @@ uv sync --no-install-package numba-cuda-mlir
 
 With the CUDA stack installed, `MODAX_TARGET=cpu` selects the CPU target.
 
-The CPU target differentiates with Enzyme, as CUDA does
-(`modax/_enzyme_cpu.py`). Enzyme on the CPU needs:
+The CPU target differentiates with Enzyme, as CUDA does, through
+numba-enzyme's sweeps for plain-Numba code. Enzyme on the CPU needs:
 
 - numba 0.61 and llvmlite 0.44, which numba-enzyme's lowering is written
   for (`uv.lock` has them)
-- `numba-enzyme-cuda`
+- `numba-enzyme-cuda`, from its `cpu-amd` branch until a release after
+  0.4.0 carries those sweeps
 - LLVM 15's `opt`, `llvm-link` and `llvm-extract` with the Enzyme plugin.
   On Linux the `numba-enzyme-cuda` wheel brings them. On macOS
   `cpu_harness/build_enzyme_toolchain.sh` builds them and an environment
-  with the pins, and `MODAX_ENZYME_TOOLS` points modax at them.
+  with the pins, and `NUMBA_ENZYME_TOOLS` points numba-enzyme at them.
 
 Without them the package still imports and Tsit5 solves. A stiff method or
 a derivative of a solve raises an error that names what is missing.
@@ -161,10 +162,9 @@ NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves one vendor's GPUs.
 
 The ROCm release must match `numba-hip`'s bindings. The target is double
-precision only, differentiates with Enzyme as the others do
-(`modax/_enzyme_hip.py`), and launches through the host. No AMD device has
-run it yet: ROCm's compiler builds its kernels, and nothing has executed
-them (`docs/usage/amd.md`).
+precision only, differentiates with Enzyme as the others do through
+numba-enzyme's sweeps for `numba.hip`, and launches through the host. The
+test suite passes on an MI300X (`docs/usage/amd.md`).
 
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:

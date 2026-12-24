@@ -1,10 +1,10 @@
 """The HIP target (AMD GPUs through ``numba.hip``): its choice, its sweeps and its kernels.
 
-Three kinds of check. The choice of target and the renaming rules of
-:mod:`modax._enzyme_hip` are plain Python and run anywhere. The compilation
-checks need ROCm's compiler and no device: a child process names an
-architecture with ``MODAX_HIP_ARCH`` and takes real solves' kernels to code
-objects. The last check runs a solve, and needs an AMD GPU.
+Three kinds of check. The choice of target is plain Python and runs
+anywhere. The compilation checks need ROCm's compiler and no device: a child
+process names an architecture with ``MODAX_HIP_ARCH`` and takes real solves'
+kernels to code objects. The last checks run solves, and need an AMD GPU.
+numba-enzyme's own tests cover the sweeps' renaming rules.
 """
 
 from __future__ import annotations
@@ -13,13 +13,12 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 
 import numpy as np
 import pytest
 
 import modax
-from modax import _enzyme_hip, _target
+from modax import _target
 
 ARCH = "gfx1100"
 
@@ -83,104 +82,6 @@ def test_an_unknown_target_is_refused(machine):
 # --- the device library's names -----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("symbol", "name"),
-    [
-        ("NUMBA_HIP__ZL3sind", "sin"),
-        ("NUMBA_HIP__ZL3powdd", "pow"),
-        ("NUMBA_HIP__ZL5atan2dd", "atan2"),
-        ("NUMBA_HIP__ZL3sinf", None),  # the float32 overload
-        ("NUMBA_HIP__ZL5ldexpdi", None),  # an integer argument
-        ("NUMBA_HIP__Z25NUMBA_HIP_GET_global_id_xv", None),
-        ("sin", None),
-    ],
-)
-def test_device_library_maths_gets_its_libm_name(symbol, name):
-    assert _enzyme_hip._libm_name(symbol) == name
-
-
-@pytest.mark.parametrize(
-    ("symbol", "arguments", "name"),
-    [
-        ("cos", 1, "NUMBA_HIP__ZL3cosd"),
-        ("pow", 2, "NUMBA_HIP__ZL3powdd"),
-        ("llvm.cos.f64", 1, "NUMBA_HIP__ZL3cosd"),
-        ("llvm.pow.f64", 2, "NUMBA_HIP__ZL3powdd"),
-        ("llvm.fabs.f64", 1, None),  # an instruction on the device
-        ("llvm.sqrt.f64", 1, None),
-        ("llvm.memset.p0i8.i64", 4, None),
-        ("__enzyme_fwddiff", 1, None),
-    ],
-)
-def test_a_sweep_calls_the_device_library(symbol, arguments, name):
-    assert _enzyme_hip._device_name(symbol, arguments) == name
-
-
-def test_two_spellings_of_a_function_become_one_declaration():
-    text = textwrap.dedent(
-        """\
-        define double @f(double %x) {
-          %a = call double @sin(double %x)
-          %b = call double @llvm.sin.f64(double %a)
-          ret double %b
-        }
-        declare double @sin(double)
-        declare double @llvm.sin.f64(double) #0
-        """
-    )
-    name = "NUMBA_HIP__ZL3sind"
-    out = _enzyme_hip._to_device_library(text, {"sin": name, "llvm.sin.f64": name})
-    assert out.count(f"call double @{name}(") == 2
-    assert out.count("declare") == 1 and "llvm.sin" not in out
-
-
-def test_the_differentiated_function_returns_into_real_storage():
-    """numba returns through its first argument, and a function returning ``None`` stores a null there.
-
-    The driver once passed a null pointer for it. That store was then a write
-    to address zero, the device's compiler took the code for unreachable, and
-    the first sweeps on an MI300X hung or rejected every step.
-    """
-    driver = _enzyme_hip._first_driver("f", "entry")
-    call = driver[driver.index("@__enzyme_fwddiff(i8* bitcast") :]
-    first = call.split("\n")[1].strip()
-    assert first == "i32 %con, i8* %slot,"
-    assert "%returned = alloca i8*" in driver
-
-
-def _reads_typed_pointers() -> bool:
-    import llvmlite
-
-    return llvmlite.__version__.startswith("0.44.")
-
-
-@pytest.mark.skipif(
-    not _reads_typed_pointers(), reason="needs llvmlite 0.44, as the sweeps do"
-)
-def test_allocas_move_to_the_stack_address_space():
-    text = textwrap.dedent(
-        """\
-        define double @f(double %x) {
-        entry:
-          %a = alloca [2 x double], align 8
-          %0 = alloca double, align 8
-          %"b'ipa" = alloca double, align 8
-          store double %x, double* %0, align 8
-          %y = load double, double* %0, align 8
-          ret double %y
-        }
-        """
-    )
-    out = _enzyme_hip._stack_allocas(text)
-    assert out.count("addrspace(5)\n") == 3
-    assert '%0 = addrspacecast double addrspace(5)* %"modax.stack.0" to double*' in out
-    assert '%"modax.stack.b\'ipa" = alloca double, align 8, addrspace(5)' in out
-    import llvmlite.binding as llvm
-
-    # the casts stand where the allocas did, so the numbering still holds
-    llvm.parse_assembly(out).verify()
-
-
 # --- compiling for a device that is not there -----------------------------------------------
 
 _CASES = r"""
@@ -193,7 +94,9 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 import modax
-from modax import Block, _enzyme_hip
+from numba_enzyme import inkernel
+
+from modax import Block
 from modax import _jax_numba_custom_call as launches
 
 built = []
@@ -275,7 +178,7 @@ for name, case in cases.items():
     built.clear()
     case()
     out["kernels"][name] = list(built)
-out["builds"] = sorted({record["what"] for record in _enzyme_hip.BUILDS})
+out["builds"] = sorted({record["what"] for record in inkernel.BUILDS})
 print("RESULT " + json.dumps(out))
 """
 
@@ -302,7 +205,8 @@ def _child(source: str, **environment: str) -> subprocess.CompletedProcess:
 def compiler():
     """Skip where ``numba.hip`` or Enzyme's tools cannot compile for the HIP target."""
     probe = _child(
-        "from modax import _enzyme_hip; print('REASON', _enzyme_hip.unavailable())"
+        "import modax; from numba_enzyme import inkernel; "
+        "print('REASON', inkernel.unavailable())"
     )
     if probe.returncode != 0:
         pytest.skip("the HIP target does not import here (numba-hip and ROCm)")
@@ -340,10 +244,10 @@ def test_a_graph_is_one_kernel_launched_a_block_at_a_time(compiled):
 def test_the_sweeps_are_enzymes(compiled):
     """An implicit solve builds first-order sweeps, a differentiated one second-order sweeps too."""
     assert "first order (hip)" in compiled["builds"]
-    assert "second order (hip)" in compiled["builds"]
-    assert "retarget first order (hip)" in compiled["builds"]
+    assert "order 2 (hip)" in compiled["builds"]
+    assert "retarget order 1 (hip)" in compiled["builds"]
     # a Hessian's columns take the third derivative
-    assert "third order (hip)" in compiled["builds"]
+    assert "order 3 (hip)" in compiled["builds"]
 
 
 def test_single_precision_is_refused(compiler):
