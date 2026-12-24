@@ -54,7 +54,7 @@ MODAX_TARGET=hip python my_solve.py
   CPU or a ROCm build.
 - Blocks launch one after another, each after the blocks it reads.
 - `Auto` picks a method per trajectory, where CUDA picks one per warp.
-- Only double precision works. `modax.set_precision("single")` raises.
+- In single precision, Enzyme differentiates in double and rounds the result.
 - Enzyme cannot differentiate a callback that links C++ or LLVM files.
 - `cache` and `max_registers` have no effect.
 

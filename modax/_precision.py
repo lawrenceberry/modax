@@ -40,12 +40,11 @@ def set_precision(precision: str) -> None:
     differentiate in double and round the result
     (``modax/_sensitivity.py``), an operation on integers only stays double
     (``i / n``, ``math.sqrt(i)``), and a division is IEEE's. The HIP target
-    is double precision only.
+    compiles with numba's own typing too, so the same holds there.
 
     Raises:
         ValueError: ``precision`` is neither name.
         RuntimeError: A kernel was already built in the other precision.
-        NotImplementedError: Single precision on the HIP target.
     """
     global _single
     if precision not in ("double", "single"):
@@ -53,11 +52,6 @@ def set_precision(precision: str) -> None:
     want = precision == "single"
     if want == _single:
         return
-    if want and TARGET == "hip":
-        raise NotImplementedError(
-            "single precision is not implemented on the HIP target: its "
-            "sweeps and kernels are float64"
-        )
     if _built:
         raise RuntimeError(
             "the precision cannot change after a kernel has been built in this process"
@@ -115,7 +109,8 @@ def _install_single_typing() -> None:
     an integer meeting a float32 converts to float32 instead of promoting
     both to float64.
     """
-    if TARGET == "cpu":
+    if TARGET != "cuda":
+        # numba.hip types with numba's own contexts, as plain numba does
         install_single_typing()
         return
     from numba_cuda_mlir.numba_cuda import types

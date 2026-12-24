@@ -161,10 +161,10 @@ MODAX_TARGET=hip python my_solve.py
 NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves one vendor's GPUs.
 
-The ROCm release must match `numba-hip`'s bindings. The target is double
-precision only, differentiates with Enzyme as the others do through
-numba-enzyme's sweeps for `numba.hip`, and launches through the host. The
-test suite passes on an MI300X (`docs/usage/amd.md`).
+The ROCm release must match `numba-hip`'s bindings. The target
+differentiates with Enzyme as the others do, through numba-enzyme's sweeps
+for `numba.hip`, and launches through the host. The test suite passes on an
+MI300X (`docs/usage/amd.md`).
 
 The documentation (Sphinx with MyST and autodoc) builds in an environment of
 its own, the package's CPU install plus the docs group:

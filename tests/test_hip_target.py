@@ -3,8 +3,9 @@
 Three kinds of check. The choice of target is plain Python and runs
 anywhere. The compilation checks need ROCm's compiler and no device: a child
 process names an architecture with ``MODAX_HIP_ARCH`` and takes real solves'
-kernels to code objects. The last checks run solves, and need an AMD GPU.
-numba-enzyme's own tests cover the sweeps' renaming rules.
+kernels to code objects, in double and in single precision. The last checks
+run solves, and need an AMD GPU. numba-enzyme's own tests cover the sweeps'
+renaming rules.
 """
 
 from __future__ import annotations
@@ -93,7 +94,13 @@ import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
+import os
+
 import modax
+
+if os.environ.get("MODAX_TEST_PRECISION") == "single":
+    modax.set_precision("single")
+
 from numba_enzyme import inkernel
 
 from modax import Block
@@ -173,7 +180,7 @@ cases = {
         jnp.array([[0.5, 2.0], [1.0, 2.0], [2.0, 2.0]]),
     ),
 }
-out = {"target": modax.target, "kernels": {}}
+out = {"target": modax.target, "precision": modax.precision, "kernels": {}}
 for name, case in cases.items():
     built.clear()
     case()
@@ -214,12 +221,14 @@ def compiler():
         pytest.skip(f"Enzyme cannot run for the HIP target: {probe.stdout.strip()}")
 
 
-@pytest.fixture(scope="module")
-def compiled(compiler):
-    done = _child(_CASES)
+@pytest.fixture(scope="module", params=["double", "single"])
+def compiled(compiler, request):
+    done = _child(_CASES, MODAX_TEST_PRECISION=request.param)
     assert done.returncode == 0, done.stderr[-4000:]
     line = next(x for x in done.stdout.splitlines() if x.startswith("RESULT "))
-    return json.loads(line[len("RESULT ") :])
+    result = json.loads(line[len("RESULT ") :])
+    assert result["precision"] == request.param
+    return result
 
 
 @pytest.mark.parametrize(
@@ -248,12 +257,6 @@ def test_the_sweeps_are_enzymes(compiled):
     assert "retarget order 1 (hip)" in compiled["builds"]
     # a Hessian's columns take the third derivative
     assert "order 3 (hip)" in compiled["builds"]
-
-
-def test_single_precision_is_refused(compiler):
-    done = _child("import modax; modax.set_precision('single')")
-    assert done.returncode != 0
-    assert "single precision is not implemented on the HIP target" in done.stderr
 
 
 # --- on a device ----------------------------------------------------------------------------
@@ -301,3 +304,62 @@ def test_a_derivative_matches_the_exact_one():
 
     rate = jnp.array([1.5])
     np.testing.assert_allclose(jax.jacfwd(final)(rate), [-np.exp(-1.5)], rtol=1e-6)
+
+
+_SINGLE = r"""
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+jax.config.update("jax_enable_x64", True)
+
+import modax
+
+modax.set_precision("single")
+
+
+def decay(y, t, p):
+    return (-p[0] * y[0], p[1] * (y[0] - y[1]))
+
+
+rates = jnp.array([[0.5, 2.0], [1.0, 3.0], [2.0, 0.5]])
+ts = jnp.linspace(0.0, 2.0, 6)
+a, b = np.asarray(rates[:, :1]), np.asarray(rates[:, 1:])
+t = np.asarray(ts)[None, :]
+exact = b / (b - a) * (np.exp(-a * t) - np.exp(-b * t))
+for method in (modax.Tsit5(), modax.Rodas5P(), modax.Auto()):
+    y = modax.solve(
+        decay, jnp.array([1.0, 0.0]), ts, rates, method=method, rtol=1e-5, atol=1e-7
+    )
+    assert np.asarray(y).dtype == np.float32, np.asarray(y).dtype
+    np.testing.assert_allclose(y[:, :, 0], np.exp(-a * t), rtol=1e-3)
+    np.testing.assert_allclose(y[:, :, 1], exact, rtol=1e-3, atol=1e-5)
+
+
+def final(rate):
+    y = modax.solve(decay, jnp.array([1.0, 0.0]), ts, rate, rtol=1e-5, atol=1e-7)
+    return y[0, -1, 0]
+
+
+rate = jnp.array([1.5, 2.0])
+np.testing.assert_allclose(
+    jax.jacfwd(final)(rate), [-2.0 * np.exp(-3.0), 0.0], rtol=1e-3, atol=1e-6
+)
+np.testing.assert_allclose(
+    jax.hessian(final)(rate)[0, 0], 4.0 * np.exp(-3.0), rtol=1e-2
+)
+print("single precision ok")
+"""
+
+
+@on_device
+def test_single_precision_solves_and_differentiates_on_the_device():
+    """In a process of its own, since the precision is set once."""
+    done = subprocess.run(
+        [sys.executable, "-c", _SINGLE],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "MODAX_TARGET": "hip", "JAX_PLATFORMS": "cpu"},
+        timeout=1800,
+    )
+    assert done.returncode == 0, done.stderr[-4000:]

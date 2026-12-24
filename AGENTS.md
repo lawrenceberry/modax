@@ -1034,6 +1034,17 @@ page.
   `None`, and a store to address zero is unreachable code to the device's
   compiler. A check that only compiles cannot see this. The driver now gives
   the slot storage (numba-enzyme's `hip._first_driver`).
+- **Single precision on the device** (the same node, 2026-12-24). Small
+  systems were right at once. A 50-state stiff system's second derivatives
+  were not numbers, and one third-order sweep failed to build in Enzyme's
+  type analysis. Both fixes are numba-enzyme's: its `hip` backend spells
+  float32 divisions as powers before Enzyme from the second order and
+  every division from the third (`hip.POWER_KINDS`), as its CUDA backend
+  does from the third, and it runs `sroa` after each Enzyme pass. The
+  sweep differentiates in double, but the function keeps float32
+  values wherever a
+  callback stores one in a float32 local array, and two orders of the
+  quotient rule divide by a divisor's fourth power.
 - **Linking traps.** numba.hip links its inputs last to first, so a
   `linkonce_odr` sweep arrives before its caller and LLVM drops it: the
   sweeps are `weak_odr`. `sin` and `llvm.sin.f64` can both be declared in
@@ -1058,15 +1069,18 @@ page.
   second and seven at third, the lower sweep's result and scratch each
   with its direction. A Hessian's kernel compiles for `gfx1100` with no
   symbol undefined.
+- **Single precision** is the CPU target's: numba.hip types with numba's
+  own contexts, so `install_single_typing` makes its kernels float32, and
+  the sweeps differentiate in double behind `_sensitivity._widening`.
 - **One vendor an environment.** `hip-python-interop` and NVIDIA's
   `cuda-bindings` both install the module `cuda.bindings`. After `uv sync
   --extra amd` numba.hip fails to import (`cuda.bindings.runtime has no
   attribute CUjitInputType`). `uv sync --extra amd --no-install-package
   cuda-bindings`, or uninstall `cuda-bindings` and reinstall
   `hip-python-interop`. `_hip_unavailable` says so.
-- **Not done.** Single precision (`set_precision` raises). A kernel cache.
-  A zero-copy launch from a ROCm build of JAX. Several directions a sweep
-  (`SEED_BATCH` is 1, as on the CPU). Any measurement.
+- **Not done.** A kernel cache. A zero-copy launch from a ROCm build of
+  JAX. Several directions a sweep (`SEED_BATCH` is 1, as on the CPU). Any
+  measurement.
 
 ### Kernel cache (`modax/_kernel_cache.py`)
 
