@@ -11,7 +11,7 @@ on the GPU.
 pip install "modax-solvers[cuda13]"   # or [cuda12]; Python 3.10 needs cuda12
 ```
 
-You need an NVIDIA driver and a GPU of compute capability 7.0 or later. The
+You need an NVIDIA driver and a GPU of compute capability 6.0 or later. The
 wheels bring the rest of the CUDA stack, Enzyme included. Do not install
 upstream `numba-enzyme` beside `numba-enzyme-cuda`, since both provide the
 `numba_enzyme` module.
@@ -43,6 +43,26 @@ MODAX_TARGET=cuda python my_solve.py
 
 [Single precision](running.md#precision) also speeds up most consumer GPUs, which
 have far fewer FP64 cores than FP32 ones.
+
+## Pascal and Volta
+
+CUDA 13 dropped the architectures before Turing, and its linker accepts
+`sm_75` and later. A GPU of compute capability 6.x (P100, GTX 10 series) or
+7.0 (V100) needs the CUDA 12 stack, which modax installs on Python 3.10:
+
+```bash
+uv venv --python 3.10
+uv pip install "modax-solvers[cuda12]"
+```
+
+On Python 3.11 and later the dependencies bring CUDA 13, whichever extra you
+name. Keep CUDA 13 packages out of the environment: beside CUDA 12's linker,
+`cuda.bindings` loads the newer one, which refuses these GPUs.
+
+PTX has no `nanosleep` below compute capability 7.0. In a launch of several
+[blocks](sparse.md#composing-solves), a reader that waits for its upstream sleeps 500 ns
+between two reads of the upstream's progress. On Pascal it reads again at
+once. The results are the same.
 
 ## Blackwell
 
