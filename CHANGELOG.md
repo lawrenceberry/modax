@@ -5,6 +5,86 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.9.0 (2026-12-26)
+
+### Bug Fixes
+
+- Repeat 2-D error weights under vmap
+  ([`8796fdb`](https://github.com/lawrenceberry/modax/commit/8796fdbc1e4018669915584768d99a309ebc7874))
+
+- **hip**: Give the differentiated function a return slot
+  ([`ebd7ea6`](https://github.com/lawrenceberry/modax/commit/ebd7ea6fda663c7742bd61fc1c39ea340fec8926))
+
+### Build System
+
+- Leave the vendored files to their authors
+  ([`82f865e`](https://github.com/lawrenceberry/modax/commit/82f865e492f8abc7b7391efd530d7b018cdc5a1c))
+
+- Script for the Enzyme toolchain on macOS
+  ([`c0c5b3f`](https://github.com/lawrenceberry/modax/commit/c0c5b3feed9a8567056c5ddae7b467d8b7471820))
+
+- **deps**: Require numba-enzyme-cuda 0.5.0
+  ([`f9db554`](https://github.com/lawrenceberry/modax/commit/f9db5543c272b6dac753406da8aab5ae6a724c7c))
+
+### Chores
+
+- Vendor numba-cuda-mlir's AST transforms for the CPU target
+  ([`4b18e7f`](https://github.com/lawrenceberry/modax/commit/4b18e7f78e0a16097f555035e71d1b4ea99de8e3))
+
+### Documentation
+
+- Describe the CPU target
+  ([`7fdcb0e`](https://github.com/lawrenceberry/modax/commit/7fdcb0e9e3bb9b2d02dbef1cd8f2696581140322))
+
+- Describe the CUDA target
+  ([`94bac30`](https://github.com/lawrenceberry/modax/commit/94bac30713439b881df121d7c5c72d6bbe1cecda))
+
+- Describe the HIP target
+  ([`642b540`](https://github.com/lawrenceberry/modax/commit/642b5406554424810f60bd266d26275b500a13d3))
+
+### Features
+
+- Add cpu and hip extras
+  ([`98f07b6`](https://github.com/lawrenceberry/modax/commit/98f07b61a1f615e69ed838d04f155539b060c1de))
+
+- Compile and launch on AMD GPUs
+  ([`ac52183`](https://github.com/lawrenceberry/modax/commit/ac521836302feb201961e650eb4cb553c4897366))
+
+- CPU target for modax 0.7.0
+  ([`3566d0b`](https://github.com/lawrenceberry/modax/commit/3566d0bf676f3f5dbb7c83235e4e1c4b247b2b40))
+
+- Export the device names as modax.device
+  ([`ad53367`](https://github.com/lawrenceberry/modax/commit/ad53367fb05c298942b2f15c3267190afa572a9f))
+
+- **cpu**: Import and run Tsit5 without Enzyme
+  ([`609760c`](https://github.com/lawrenceberry/modax/commit/609760cfa065267b5714c915a6ddf5a6f01bcbff))
+
+- **hip**: Single precision on AMD GPUs
+  ([`428ada1`](https://github.com/lawrenceberry/modax/commit/428ada102897d3a61982631ff4a77383fb3a1741))
+
+- **sensitivity**: Second order on the CPU target
+  ([`21cdb59`](https://github.com/lawrenceberry/modax/commit/21cdb59b2ddcb9b4695bfff00a971d600861de7d))
+
+### Refactoring
+
+- Take all sweeps from numba-enzyme
+  ([`15d72a6`](https://github.com/lawrenceberry/modax/commit/15d72a6cc3d48f7f4df73339a3d777fbb09b01c0))
+
+- Take numba-enzyme's forward-only driver
+  ([`65d1aff`](https://github.com/lawrenceberry/modax/commit/65d1affc568bb5c848d5886b71943dea7bc4f7e4))
+
+### Testing
+
+- Build the HIP target's kernels
+  ([`49c8d56`](https://github.com/lawrenceberry/modax/commit/49c8d56f7007cee329ec0de4e99f92b64efbdc9b))
+
+- Check the CPU target and its Enzyme sweeps
+  ([`433671c`](https://github.com/lawrenceberry/modax/commit/433671c9b32b00eb064cb683b147ac574652650f))
+
+- Run the suite on the CPU target
+  ([`54da9ff`](https://github.com/lawrenceberry/modax/commit/54da9ff7ad2c2d550166bddd0b848fdbf25f59b6))
+
+
 ## v0.8.0 (2026-12-21)
 
 ### Bug Fixes

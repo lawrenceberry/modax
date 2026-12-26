@@ -1977,7 +1977,7 @@ wheels = [
 
 [[package]]
 name = "modax-solvers"
-version = "0.8.0"
+version = "0.9.0"
 source = { editable = "." }
 dependencies = [
     { name = "cuda-toolkit", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, extra = ["nvvm"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'" },
