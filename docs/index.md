@@ -83,6 +83,7 @@ usage/running
 usage/sparse
 usage/switching-methods
 usage/gradients
+usage/cuda
 usage/cpu
 usage/amd
 ```

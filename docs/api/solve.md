@@ -56,8 +56,8 @@ taking the outputs of input blocks as a fourth argument. See
    :type: str
 
    The device the kernels compile for, ``"cuda"``, ``"cpu"`` or ``"hip"``,
-   decided when modax is imported. See :doc:`../usage/cpu` and
-   :doc:`../usage/amd`.
+   decided when modax is imported. See :doc:`../usage/cuda`,
+   :doc:`../usage/cpu` and :doc:`../usage/amd`.
 
 .. automodule:: modax.device
    :members: real_type
