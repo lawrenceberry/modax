@@ -496,6 +496,7 @@ _CU_FUNC_LOCAL_SIZE_BYTES = 3
 _CU_FUNC_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
 _CU_DEVICE_MULTIPROCESSOR_COUNT = 16
 _CU_DEVICE_L2_CACHE_SIZE = 38
+_CU_DEVICE_COMPUTE_CAPABILITY_MAJOR = 75
 _CU_DEVICE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81
 _CU_DEVICE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111
 _CARVEOUT_BYTES = 8192  # the smallest shared memory carveout above zero
@@ -551,7 +552,10 @@ def l2_resident_shared_memory(
     for exactly that many, at most seven in the 8 KB carveout. It returns 0,
     and leaves ``function`` as it was, when the stacks fit, when fewer than
     three blocks would, or when a grid of ``blocks`` fits on the GPU at once:
-    its lanes then run in one wave, and a cap would only queue them.
+    its lanes then run in one wave, and a cap would only queue them. It also
+    returns 0 on Pascal, whose shared memory is a pool of its own beside L1:
+    there is no carveout to shrink, and a cap through the whole pool made an
+    8-variable Rodas5P solve 29 percent slower on a P100.
 
     On a large stiff system whose lanes keep 7.2 KB each, three blocks of 32
     instead of eight solve ensembles of 32 to 128 parameter sets 6 to 17
@@ -565,6 +569,8 @@ def l2_resident_shared_memory(
     def attribute(name: int) -> int:
         return _driver_int(libcuda.cuDeviceGetAttribute, name, device)
 
+    if attribute(_CU_DEVICE_COMPUTE_CAPABILITY_MAJOR) < 7:
+        return 0
     sms = attribute(_CU_DEVICE_MULTIPROCESSOR_COUNT)
     stacks = sms * block_size * local_bytes(function)
     l2 = attribute(_CU_DEVICE_L2_CACHE_SIZE)

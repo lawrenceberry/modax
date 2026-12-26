@@ -73,7 +73,8 @@ def _stack_kernel(words: int):
 def test_a_launch_keeps_the_resident_stacks_in_l2():
     """Lanes whose stacks would overflow L2 run in fewer blocks per SM, and the blocks that remain fit.
 
-    A grid that fits on the GPU at once keeps every block it can hold.
+    A grid that fits on the GPU at once keeps every block it can hold. Pascal
+    has no shared memory carveout to shrink, and runs without the cap.
     """
     from numba_cuda_mlir import types
 
@@ -91,8 +92,11 @@ def test_a_launch_keeps_the_resident_stacks_in_l2():
     assert allowed * stacks > l2 and 3 <= fit < allowed
     assert J.l2_resident_shared_memory(deep, 32, allowed * sms) == 0
     shared = J.l2_resident_shared_memory(deep, 32, allowed * sms + 1)
-    assert shared > 0
-    assert J.resident_blocks(deep, 32, shared) == fit
+    if device.compute_capability < (7, 0):
+        assert shared == 0
+    else:
+        assert shared > 0
+        assert J.resident_blocks(deep, 32, shared) == fit
 
     shallow = J.compile_kernel(_stack_kernel(64), argtypes)
     assert J.l2_resident_shared_memory(shallow, 32) == 0

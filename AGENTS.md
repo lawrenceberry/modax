@@ -1126,6 +1126,9 @@ page.
   more overflow L2, a cap on stacks that already fit loses (W0WACDM's 3 KB
   lanes at 7 blocks instead of 8: 3 percent slower), and so does a cap on a
   grid of one wave (their P(k) of 128 cosmologies: 1-2 percent).
+  Below sm_70 there is no cap: Pascal's shared memory is a fixed pool, so
+  the driver takes the carveout and ignores it, and a cap through the
+  whole pool made an 8-variable solve 29 percent slower (P100).
 
 ### Reference and benchmarks
 
