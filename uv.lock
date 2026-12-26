@@ -2002,12 +2002,21 @@ amd = [
     { name = "numba", marker = "sys_platform == 'linux'" },
     { name = "numba-hip", marker = "sys_platform == 'linux'" },
 ]
+cpu = [
+    { name = "llvmlite" },
+    { name = "numba" },
+]
 cuda12 = [
     { name = "jax", version = "0.6.2", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version < '3.11'" },
     { name = "jax", version = "0.9.1", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version >= '3.11'" },
 ]
 cuda13 = [
     { name = "jax", version = "0.9.1", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "python_full_version >= '3.11'" },
+]
+hip = [
+    { name = "llvmlite", marker = "sys_platform == 'linux'" },
+    { name = "numba", marker = "sys_platform == 'linux'" },
+    { name = "numba-hip", marker = "sys_platform == 'linux'" },
 ]
 
 [package.dev-dependencies]
@@ -2053,18 +2062,21 @@ requires-dist = [
     { name = "jax", specifier = ">=0.6.2" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = ">=0.6.2" },
     { name = "jax", extras = ["cuda13"], marker = "python_full_version >= '3.11' and extra == 'cuda13'", specifier = ">=0.9.1" },
-    { name = "llvmlite", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.44,<0.45" },
+    { name = "llvmlite", marker = "sys_platform == 'linux' and extra == 'hip'", specifier = ">=0.44,<0.45" },
+    { name = "llvmlite", marker = "extra == 'cpu'", specifier = ">=0.44,<0.45" },
+    { name = "modax-solvers", extras = ["hip"], marker = "extra == 'amd'" },
     { name = "networkx", specifier = ">=3.4" },
     { name = "numba", specifier = ">=0.61" },
-    { name = "numba", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.61,<0.62" },
+    { name = "numba", marker = "sys_platform == 'linux' and extra == 'hip'", specifier = ">=0.61,<0.62" },
+    { name = "numba", marker = "extra == 'cpu'", specifier = ">=0.61,<0.62" },
     { name = "numba-cuda-mlir", extras = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
     { name = "numba-cuda-mlir", extras = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
     { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.4.0" },
-    { name = "numba-hip", marker = "sys_platform == 'linux' and extra == 'amd'", specifier = ">=0.2.1" },
+    { name = "numba-hip", marker = "sys_platform == 'linux' and extra == 'hip'", specifier = ">=0.2.1" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "scipy", specifier = ">=1.15.3" },
 ]
-provides-extras = ["sparse", "cuda12", "cuda13", "amd"]
+provides-extras = ["sparse", "cuda12", "cuda13", "cpu", "hip", "amd"]
 
 [package.metadata.requires-dev]
 dev = [

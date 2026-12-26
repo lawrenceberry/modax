@@ -92,20 +92,29 @@ cuda12 = [
 cuda13 = [
     "jax[cuda13]>=0.9.1; python_version >= '3.11'",
 ]
+# The CPU target (modax/_target.py), chosen with MODAX_TARGET=cpu. Enzyme's
+# LLVM 15 tools read the IR of numba 0.61 / llvmlite 0.44 only. JAX's own CPU
+# build is in the dependencies, and so is the CUDA stack on Linux, which an
+# extra cannot leave out.
+cpu = [
+    "numba>=0.61,<0.62",
+    "llvmlite>=0.44,<0.45",
+]
 # AMD GPUs: numba.hip, the Numba backend of ROCm's hip-python (the HIP target
 # of modax/_target.py). Its ROCm bindings follow a ROCm release, which must be
 # the one installed: from the system, or from AMD's index with
 # `pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ rocm`.
-# Enzyme's LLVM 15 tools read the IR of numba 0.61 / llvmlite 0.44 only, and
-# numba-hip itself stops at numba 0.63.
+# numba and llvmlite are capped for Enzyme, as in `cpu`.
 # hip-python-interop installs the module cuda.bindings, as NVIDIA's
 # cuda-bindings does, so the two cannot share an environment: sync with
 # `--no-install-package cuda-bindings`.
-amd = [
+hip = [
     "numba-hip>=0.2.1; sys_platform == 'linux'",
     "numba>=0.61,<0.62; sys_platform == 'linux'",
     "llvmlite>=0.44,<0.45; sys_platform == 'linux'",
 ]
+# Another name for `hip`, as MODAX_TARGET takes both.
+amd = ["modax-solvers[hip]"]
 
 [dependency-groups]
 # The docs build (Sphinx, MyST and autodoc) imports the package, so its

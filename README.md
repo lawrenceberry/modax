@@ -152,7 +152,7 @@ ROCm's [hip-python](https://github.com/ROCm/hip-python) (the `hip` target):
 
 ```bash
 pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,device-gfx1100]==10.0.*"
-pip install "modax-solvers[amd]"
+pip install "modax-solvers[hip]"
 pip uninstall cuda-bindings
 pip install --force-reinstall --no-deps hip-python-interop
 MODAX_TARGET=hip python my_solve.py

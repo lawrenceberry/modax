@@ -23,14 +23,14 @@ The ROCm release must match the bindings of `numba-hip`: those for 10.0 fail
 with ROCm 10.2. Then install modax:
 
 ```bash
-pip install "modax-solvers[amd]"
+pip install "modax-solvers[hip]"
 pip uninstall cuda-bindings
 pip install --force-reinstall --no-deps hip-python-interop
 ```
 
 NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves AMD or NVIDIA GPUs but not
-both. With uv, run `uv sync --extra amd --no-install-package cuda-bindings`.
+both. With uv, run `uv sync --extra hip --no-install-package cuda-bindings`.
 
 Until a release after 0.4.0, `numba-enzyme-cuda` must come from its
 [`cpu-amd` branch](https://github.com/lawrenceberry/numba-enzyme/tree/cpu-amd).

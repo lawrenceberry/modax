@@ -6,7 +6,7 @@ runs on one core, and a launch uses every core. Sam Hewson wrote this target.
 ## Installing
 
 ```bash
-pip install modax-solvers "numba==0.61.2" "llvmlite==0.44.0" "numpy<2.3"
+pip install "modax-solvers[cpu]"
 ```
 
 Tsit5 without sensitivities needs nothing else. Stiff methods, derivatives and

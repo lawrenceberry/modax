@@ -16,7 +16,7 @@ quantification, and integrating physically uncoupled systems.
 # Install dependencies (uses uv)
 uv sync                 # CPU
 uv sync --extra cuda13  # or --extra cuda12, for GPU
-uv sync --extra amd     # AMD GPUs (numba.hip; ROCm itself comes separately)
+uv sync --extra hip     # AMD GPUs (numba.hip; ROCm itself comes separately)
 
 # Run tests
 uv run pytest
@@ -1074,8 +1074,8 @@ page.
   the sweeps differentiate in double behind `_sensitivity._widening`.
 - **One vendor an environment.** `hip-python-interop` and NVIDIA's
   `cuda-bindings` both install the module `cuda.bindings`. After `uv sync
-  --extra amd` numba.hip fails to import (`cuda.bindings.runtime has no
-  attribute CUjitInputType`). `uv sync --extra amd --no-install-package
+  --extra hip` numba.hip fails to import (`cuda.bindings.runtime has no
+  attribute CUjitInputType`). `uv sync --extra hip --no-install-package
   cuda-bindings`, or uninstall `cuda-bindings` and reinstall
   `hip-python-interop`. `_hip_unavailable` says so.
 - **Not done.** A kernel cache. A zero-copy launch from a ROCm build of
