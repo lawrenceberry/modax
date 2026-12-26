@@ -297,50 +297,69 @@ def _wrap_rhs(plan: _Plan) -> MLIRDispatcher:
 # --- shared device functions ------------------------------------------------------
 
 
-def _wait_for_nodes(progress, table, row, t, seen):
-    """Wait until row ``row``'s published nodes reach past ``t``, and return their count.
+def _can_sleep() -> bool:
+    """Whether the compile target has PTX's ``nanosleep``, which came with sm_70."""
+    if TARGET != "cuda":
+        return True  # a stand-in that does nothing (modax._target)
+    from modax._jax_numba_custom_call import compile_target
 
-    ``seen`` is the count this lane saw last: while its last node lies past
-    ``t`` no atomic is needed. The writer fences its nodes before it raises
-    the count, and the fence here orders the loads of the nodes after the
-    read of the count. The tail lies far past every time, so a finished row
-    always covers ``t``.
+    return compile_target() >= (7, 0)
+
+
+@functools.cache
+def _waits(sleeps: bool) -> tuple[MLIRDispatcher, MLIRDispatcher]:
+    """A reader's waits for its upstreams' nodes: ``(wait_for_one, wait_for_nodes)``.
+
+    Between two reads of a row's count a lane sleeps 500 ns. Below sm_70
+    (Pascal) PTX has no ``nanosleep`` and the kernel would not link, so
+    without ``sleeps`` the lane reads the count again at once.
     """
-    i64 = np.int64
-    if seen >= 2:
-        last = cuda.ldcg(table, (i64(row), i64(seen - 1), i64(0)))  # ty: ignore[unresolved-attribute]
-        if last >= t:
-            return seen
-    c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
-    while c < 2:
-        cuda.nanosleep(500)
+    SLEEPS = sleeps
+
+    def wait(progress, table, row, t, seen):
+        """Wait until row ``row``'s published nodes reach past ``t``, and return their count.
+
+        ``seen`` is the count this lane saw last: while its last node lies past
+        ``t`` no atomic is needed. The writer fences its nodes before it raises
+        the count, and the fence here orders the loads of the nodes after the
+        read of the count. The tail lies far past every time, so a finished row
+        always covers ``t``.
+        """
+        i64 = np.int64
+        if seen >= 2:
+            last = cuda.ldcg(table, (i64(row), i64(seen - 1), i64(0)))  # ty: ignore[unresolved-attribute]
+            if last >= t:
+                return seen
         c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
-    cuda.threadfence()  # ty: ignore[unresolved-attribute]
-    last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
-    while last < t:
-        cuda.nanosleep(500)
-        c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
+        while c < 2:
+            if SLEEPS:
+                cuda.nanosleep(500)
+            c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
         cuda.threadfence()  # ty: ignore[unresolved-attribute]
         last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
-    return c
+        while last < t:
+            if SLEEPS:
+                cuda.nanosleep(500)
+            c = cuda.atomic.add(progress, row, 0)  # ty: ignore[unresolved-attribute]
+            cuda.threadfence()  # ty: ignore[unresolved-attribute]
+            last = cuda.ldcg(table, (i64(row), i64(c - 1), i64(0)))  # ty: ignore[unresolved-attribute]
+        return c
 
+    wait_one = cuda.jit(device=True)(wait)
 
-_wait_one = cuda.jit(device=True)(_wait_for_nodes)
+    def wait_all(progress, table, rows_i, t, seen):
+        """``wait`` for each upstream row of a lane, ``seen`` per row."""
+        for u in range(rows_i.shape[0]):
+            seen[u] = wait_one(progress, table, rows_i[u], t, seen[u])
 
-# A lane that reads one upstream waits with this, out of line like the next.
-wait_for_one = cuda.jit(device=True, inline="never")(_wait_for_nodes)
-
-
-def _wait_all(progress, table, rows_i, t, seen):
-    """:func:`_wait_for_nodes` for each upstream row of a lane, ``seen`` per row."""
-    for u in range(rows_i.shape[0]):
-        seen[u] = _wait_one(progress, table, rows_i[u], t, seen[u])
-
-
-# Out of line, so the kernel's own loop keeps its shape: a large reader sits at
-# the register cap, and the waits written into its loop cost it half its speed
-# whether or not they ever ran.
-wait_for_nodes = cuda.jit(device=True, inline="never")(_wait_all)
+    # Out of line, so the kernel's own loop keeps its shape: a large reader sits
+    # at the register cap, and the waits written into its loop cost it half its
+    # speed whether or not they ever ran. A lane that reads one upstream waits
+    # with the first, and one that reads several with the second.
+    return (
+        cuda.jit(device=True, inline="never")(wait),
+        cuda.jit(device=True, inline="never")(wait_all),
+    )
 
 
 @functools.cache
@@ -1923,7 +1942,7 @@ def _make_run(
 
     With ``writes`` the lane raises its count of published nodes as it writes
     each, for readers in the same launch, and with ``waits`` it waits for the
-    nodes it reads (:func:`wait_for_nodes`), so one launch can integrate a
+    nodes it reads (:func:`_waits`), so one launch can integrate a
     system and its reader side by side.
 
     One closure serves every system. Each feature is a constant flag, and the
@@ -1952,6 +1971,7 @@ def _make_run(
     LU_SIZE, IPIV_SIZE = fn["lu_size"], fn["ipiv"]
     # a function the system lacks is ``None``, and its call sits in a pruned branch
     absent: Any = None
+    wait_for_one, wait_for_nodes = _waits(_can_sleep()) if waits else (absent, absent)
     step, write = fn.get("step", absent), fn["write"]
     tstep, terr = fn.get("tstep", absent), fn.get("terr", absent)
     teig, tdense = fn.get("teig", absent), fn.get("tdense", absent)

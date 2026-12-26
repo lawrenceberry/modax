@@ -795,7 +795,12 @@ stiff sensitivity system; this is what to know before touching the code.
   after each node (`membar.gl`, then `atomic.exch`); a reader waits once
   per step until each upstream row's last published node lies past the
   step's end (`wait_for_one`, `wait_for_nodes` for several: an atomic
-  read, `nanosleep`, then a fence). `cuda.threadfence` has no lowering in
+  read, `nanosleep`, then a fence). PTX has `nanosleep` from sm_70, and a
+  kernel that names it does not link for Pascal, so `_waits(sleeps)`
+  builds the pair with or without it and `_can_sleep` asks the compile
+  target. `tests/test_pascal.py` links both for a pretended sm_60
+  device, which takes a CUDA 12 toolkit: CUDA 13's nvJitLink accepts
+  sm_75 and later. `cuda.threadfence` has no lowering in
   numba-cuda-mlir, and LLVM 7 rejects `llvm.fence`, so `_cuda_extras.py`
   lowers it to inline PTX. A counter read with `ldcv` in a loop is hoisted
   out of it (its asm has no side effects): use an atomic. DISCO-EB's
