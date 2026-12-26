@@ -123,10 +123,10 @@ uv pip install -q --python "$venv/bin/python" \
     "pytest==9.1.1" "pytest-benchmark==5.2.3" "pytest-cov==7.1.0" \
     "pytest-regressions==2.11.0" "pytest-datadir==1.8.0" "coverage==7.17.2" \
     "mpmath" "ipython"
-# modax's sweeps on the CPU are numba-enzyme's own, in releases after 0.4.0.
+# modax's sweeps on the CPU are numba-enzyme's own, from 0.5.0 on.
 # NUMBA_ENZYME_SPEC names another version, or the path of a source checkout.
 NUMBA_ENZYME_VENDOR_FROM_PYPI=0 uv pip install -q --python "$venv/bin/python" \
-    --no-binary numba-enzyme-cuda "${NUMBA_ENZYME_SPEC:-numba-enzyme-cuda==0.3.1}"
+    --no-binary numba-enzyme-cuda "${NUMBA_ENZYME_SPEC:-numba-enzyme-cuda==0.5.0}"
 
 cat >"$prefix/env.sh" <<EOF
 # source this: Enzyme on modax's CPU target from this toolchain

@@ -58,7 +58,8 @@ dependencies = [
     # O3 prepasses that let a callback loop over its state, and Blackwell.
     # 0.4.0 fixes the parameter list of a third nested sweep, which the
     # second-order columns take: with 0.3.0 tests/test_second_order.py fails.
-    "numba-enzyme-cuda>=0.4.0; sys_platform != 'darwin'",
+    # 0.5.0 has the sweeps the CPU and HIP targets call.
+    "numba-enzyme-cuda>=0.5.0; sys_platform != 'darwin'",
     # Colours the Jacobian's column-intersection graph, so a sparsity pattern
     # turns into the few compressed Enzyme sweeps that recover it.
     "networkx>=3.4",

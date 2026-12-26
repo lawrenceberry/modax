@@ -329,7 +329,7 @@ def _host_lowered_sweep(
         return _refusing(
             order,
             "a stiff method or a derivative of a solve needs numba-enzyme-cuda "
-            f"with its sweeps for compiled callers (after 0.4.0): {exc}",
+            f"with its sweeps for compiled callers (0.5.0 or later): {exc}",
         )
     single = _precision.is_single()
     array = types.Array(types.float64, 1, "C")

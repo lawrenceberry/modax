@@ -131,8 +131,7 @@ numba-enzyme's sweeps for plain-Numba code. Enzyme on the CPU needs:
 
 - numba 0.61 and llvmlite 0.44, which numba-enzyme's lowering is written
   for (`uv.lock` has them)
-- `numba-enzyme-cuda`, from its `cpu-amd` branch until a release after
-  0.4.0 carries those sweeps
+- `numba-enzyme-cuda` 0.5.0 or later
 - LLVM 15's `opt`, `llvm-link` and `llvm-extract` with the Enzyme plugin.
   On Linux the `numba-enzyme-cuda` wheel brings them. On macOS
   `cpu_harness/build_enzyme_toolchain.sh` builds them and an environment

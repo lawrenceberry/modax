@@ -2071,7 +2071,7 @@ requires-dist = [
     { name = "numba", marker = "extra == 'cpu'", specifier = ">=0.61,<0.62" },
     { name = "numba-cuda-mlir", extras = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
     { name = "numba-cuda-mlir", extras = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
-    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.4.0" },
+    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.5.0" },
     { name = "numba-hip", marker = "sys_platform == 'linux' and extra == 'hip'", specifier = ">=0.2.1" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "scipy", specifier = ">=1.15.3" },
@@ -2291,15 +2291,15 @@ cu13 = [
 
 [[package]]
 name = "numba-enzyme-cuda"
-version = "0.4.0"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "llvmlite" },
     { name = "numba" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/af/4e/e8499020c80392f6aabc64e834e06df5dbf1eccc07a0ea98e7ea60d78a7a/numba_enzyme_cuda-0.4.0.tar.gz", hash = "sha256:1757f32214263aa79c64f7bc374348c597782479e4f412de12c55133ac929a0d", size = 160793, upload-time = "2026-12-21T18:18:33.27Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/eb/c8351158e23adfd38b83bc18a8265d42a377b66106c5b5f21bcec9a007a7/numba_enzyme_cuda-0.5.0.tar.gz", hash = "sha256:9400eba65557381ad7bc29c0de63ab1c068063f464ed3020071a8ce59519524b", size = 190685, upload-time = "2026-12-26T12:38:07.244Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/e9/639c04ba003921bd1f64d420ec0e7fc5b2dc667325a6faab4459ee40b95e/numba_enzyme_cuda-0.4.0-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:0a0a7e6444ac78064e63390887b117f314fc51d615ead3a3aeda425fd67ff38f", size = 56079618, upload-time = "2026-12-21T18:18:30.797Z" },
+    { url = "https://files.pythonhosted.org/packages/29/f7/65bf1b23d1168a41ade422a09d9576c7bde1f93c408bcdb6162c910d6734/numba_enzyme_cuda-0.5.0-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:5ebb543307e660381b5e2d0bc2afb32e3658f382eb3ca0598b0e2277eccf7ced", size = 56105986, upload-time = "2026-12-26T12:38:04.605Z" },
 ]
 
 [[package]]

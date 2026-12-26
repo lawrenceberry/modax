@@ -952,8 +952,7 @@ weights of issue 2 and the CPU target's own tests.
   numba cannot see as a constant falls back to `np.zeros`, and a
   derivative reaching one (or any `np.zeros`) refuses to build. Needs
   numba 0.61 / llvmlite 0.44 (the LLVM 15 tools read typed-pointer IR),
-  numba-enzyme-cuda with those backends (its `cpu-amd` branch until a
-  release after 0.4.0 carries them), and LLVM 15 tools with the Enzyme
+  numba-enzyme-cuda 0.5.0 or later, and LLVM 15 tools with the Enzyme
   plugin: the wheel's own on Linux, `NUMBA_ENZYME_TOOLS` on macOS
   (`cpu_harness/build_enzyme_toolchain.sh`). `NUMBA_ENZYME_KEEP=dir` keeps
   every build's IR files. Not done: an on-disk cache and several

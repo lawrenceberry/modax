@@ -32,9 +32,6 @@ NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves AMD or NVIDIA GPUs but not
 both. With uv, run `uv sync --extra hip --no-install-package cuda-bindings`.
 
-Until a release after 0.4.0, `numba-enzyme-cuda` must come from its
-[`cpu-amd` branch](https://github.com/lawrenceberry/numba-enzyme/tree/cpu-amd).
-
 ## Choosing the target
 
 modax picks AMD at import when `numba.hip` imports and NVIDIA's driver library
