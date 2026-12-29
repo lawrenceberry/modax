@@ -5,6 +5,27 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.10.0 (2026-12-29)
+
+### Bug Fixes
+
+- Link block kernels for Pascal GPUs
+  ([`928989f`](https://github.com/lawrenceberry/modax/commit/928989ff9da0e8ccbeb3c804be99ab11894bb7f1))
+
+- Skip the L2 occupancy cap on Pascal
+  ([`c6e1507`](https://github.com/lawrenceberry/modax/commit/c6e15074778ccedfbcae55a9d29fa7fe04cf40b6))
+
+### Documentation
+
+- Say what Pascal and Volta need
+  ([`8012465`](https://github.com/lawrenceberry/modax/commit/801246587ea9a9c89c28c6e6bfa4bd2b549600e5))
+
+### Features
+
+- Scale derivative errors by their own size
+  ([`b0124bc`](https://github.com/lawrenceberry/modax/commit/b0124bc69fb8c8733557d0d1f126b60957a5937e))
+
+
 ## v0.9.0 (2026-12-26)
 
 ### Bug Fixes
