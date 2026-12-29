@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -77,6 +77,18 @@ if TARGET == "cuda":
 
 Tangent = Callable[..., None]
 """An Enzyme forward sweep: ``(out, *args, *directions)``, writing ``out``."""
+
+
+SensErrorControl = bool | Literal["scaled"]
+"""How a joint solve's steps answer to the sensitivities: not, with ``atol`` as given, or relative to their size."""
+
+
+def check_error_control(value: SensErrorControl) -> None:
+    """Raise ``ValueError`` unless ``value`` is ``True``, ``False`` or ``"scaled"``."""
+    if value is not True and value is not False and value != "scaled":
+        raise ValueError(
+            f'sens_error_control must be True, False or "scaled", got {value!r}'
+        )
 
 
 @dataclass(frozen=True)
@@ -104,7 +116,7 @@ class SensitivitySpec:
     n_vars: int
     n_params: int
     n_dirs: int
-    error_control: bool = True
+    error_control: SensErrorControl = True
     pairs: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
@@ -142,9 +154,10 @@ class SensitivitySpec:
 
         With the sensitivities out of step-size control their weights are zero, so
         dividing by ``n_vars`` rather than ``n_aug`` reproduces the plain solve's
-        error norm, and its step sequence, bit for bit.
+        error norm, and its step sequence, bit for bit. ``"scaled"`` divides
+        the state's error and each column's by ``n_vars`` and takes the largest.
         """
-        return self.n_aug if self.error_control else self.n_vars
+        return self.n_aug if self.error_control is True else self.n_vars
 
 
 def own_params(n_params: int, spec: SensitivitySpec | None) -> int:
@@ -454,9 +467,10 @@ def augmented_error_weights(
     steps exactly, and a ``jax.jvp`` returns the plain call's value bit for
     bit. It is not the default: nothing then ties the sensitivities'
     accuracy to ``rtol``, and a stiff solver taking large steps on an easy state
-    can get them badly wrong.
+    can get them badly wrong. ``"scaled"`` has the kernel weigh the columns
+    itself, so their weights here are zero too.
     """
-    tail = np.ones if spec.error_control else np.zeros
+    tail = np.ones if spec.error_control is True else np.zeros
     return np.concatenate(
         [
             weights_arr,

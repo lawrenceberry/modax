@@ -570,8 +570,8 @@ stiff sensitivity system; this is what to know before touching the code.
   read the same. The sweep for column `b` seeds the parameters with the row
   window `p_row[direction_offset(b):][:n_params]`. `own_params` is the
   kernel's way back from the row width to `n_params`. The kernel's `seed`
-  copies `dp_b` from `p_local` into `pbuf`, beside a reader's Hermite
-  seeds, and every block carries every direction. `SensitivitySpec`
+  copies `dp_b` from `p_local` into `pbuf`, beside the seeds of
+  a reader's inputs, and every block carries every direction. `SensitivitySpec`
   describes directions only.
 - **Reverse mode transposes the forward Jacobian.** A directional
   launch takes the tangents as data, so JAX cannot transpose it, and
@@ -610,7 +610,7 @@ stiff sensitivity system; this is what to know before touching the code.
   f[d]`. Third order needs numba-enzyme's fix of the nested levels'
   parameter list (a level takes a direction per argument of the level
   below, 8 groups at depth 3; it built 6). A reader's seed for `h` is the
-  Hermite block of its inputs' second-order tangents, which the upstream
+  block of its inputs' second-order tangents, which the upstream
   publishes with slopes from one third-order sweep. `second(n_in,
   n_out)` is a `custom_vmap`: a `vmap` over the inner directions alone or
   the outer directions alone folds into more columns (`fold_pairs`,
@@ -708,6 +708,14 @@ stiff sensitivity system; this is what to know before touching the code.
   `n_error` keeps the norm dividing by `n_vars`, so the joint solve takes the
   plain solve's steps and returns its value — Tsit5 bit for bit, Rodas5P to
   round-off.
+- **`"scaled"` measures each column against its own size** (`column_error_fn`).
+  With `True` a sensitivity much smaller than `atol` counts as resolved
+  whatever its error: DISCO-EB's `dP/dz_re` was 53 percent off at the worst
+  wave number, and 0.1 with `"scaled"`. A fixed weight did not replace it: 1000
+  resolved `z_re`, and 100 stopped `Omega_m`, whose column is large, in single
+  precision. A stiff block in single precision may not resolve its
+  smallest columns either (DISCO-EB's recombination block did not), so
+  `Block(sens_error_control=)` sets it block by block.
 - **The writers are where the augmentation lives** (`write`, `sens_dt`,
   `stage_solve`), not a generated augmented callback: the kernel is
   parameterised on a `SensitivitySpec` and otherwise integrates the larger
@@ -721,7 +729,7 @@ stiff sensitivity system; this is what to know before touching the code.
   graph of systems in one launch (below). The lane's solve is a closure,
   `_make_run`'s `run`, in which every feature is a constant flag the
   compiler prunes. The parts that need literals unroll with `consteval`
-  (`_codegen`). The plan (`_Plan`) is one system, with its inputs' Hermite
+  (`_codegen`). The plan (`_Plan`) is one system, with its inputs'
   block when it reads an upstream.
 - **Reading** (the reader block). The callbacks become `(y, t, p, u)`.
   The table is `(R, capacity, (1 + n_dirs) (1 + 2 m))`, a node per upstream
@@ -729,20 +737,24 @@ stiff sensitivity system; this is what to know before touching the code.
   so the lane's search stops without a count. Before a step the lane finds the table's piece around `t + h` (a
   forward scan from the piece the step starts in: a fixed number of probes
   with the step capped to match cost DISCO-EB 16 ms of 70, and holding the
-  piece's nodes in thread-local memory 6 ms), evaluates its cubic Hermite
-  for value and slope (`table_eval_fn`), and writes the cubic through those
-  at both ends of the step into the local parameter row
-  (`_hermite_writer`, `hermite_slot`). A quintic through value, slope and
-  curvature was 3 ms slower on DISCO-EB (67 against 70 ms) and no more
-  accurate. The generated `rhs` wrapper (`_wrap`) evaluates the cubic, so
-  the step sees one polynomial in `t` and the `t`-seeded sweep returns
-  `df/du du/dt`. At a save the lane reads the table's own piece, since
-  inside a long step the step's polynomial is not the table. A NaN input
+  piece's nodes in thread-local memory 6 ms) and evaluates its cubic Hermite
+  for value and slope there (`table_eval_fn`), and for the value at the
+  method's stage times inside the step (`stage_times`, `stage_reader`). The
+  local parameter row holds one time's inputs, value and slope
+  (`_block_writer`). Each stage swaps its own in (`_turner`), and a system
+  with sensitivities swaps the start's back before the stage's solve, whose
+  coupling is the Jacobian there. The generated wrapper (`_wrap`) reads
+  `value + (t - t_block) slope`, so the `t`-seeded sweep at the step's start
+  returns `df/du du/dt`. The row cannot hold every stage's inputs with an
+  index picked at run time: Enzyme refuses the bounds check.
+  Until 2026-12-28 a step read its inputs as one cubic through its two ends,
+  which its error estimate could not see miss a sudden change.
+  A NaN input
   stops the lane and fills its remaining saves with NaN.
 - **Sensitivities.** The table holds every direction's tangents beside the
   values (`(1 + n_dirs)` blocks of `1 + 2 m` a node), which the upstream
   publishes. The lane's seed for a direction is its window of
-  the parameter row plus the Hermite coefficients of the inputs' tangents
+  the parameter row plus the values and slopes of the inputs' tangents
   (`hseed`, `seed`), so one sweep returns `J S + J_p dp + df/du du/dtheta`.
   Reverse mode through the chain works, but on DISCO-EB it was 12 percent
   off `jacfwd` in `T_cmb` and `N_eff` at `rtol=1e-4` in single precision,

@@ -48,7 +48,9 @@ from modax._params import Params, param_leaves, param_width
 from modax._rodas5P import dense_lu_solver
 from modax._sensitivity import (
     DirectionalSolver,
+    SensErrorControl,
     SensitivitySpec,
+    check_error_control,
     make_sensitivity_solver,
     quantity_count,
 )
@@ -75,7 +77,7 @@ def solve(
     error_weights: ArrayLike | None = None,
     return_stats: bool = False,
     sparsity: Sparsity | None = None,
-    sens_error_control: bool = True,
+    sens_error_control: SensErrorControl = True,
     max_directions_per_thread: int | None = None,
     save_hook: SaveHook | None = None,
     save_history: bool = True,
@@ -157,7 +159,12 @@ def solve(
             Jacobian and ignores it.
         sens_error_control: Hold the sensitivities to the tolerance too, when
             differentiated. ``False`` takes them out of step-size control, so
-            the joint solve takes the plain solve's steps.
+            the joint solve takes the plain solve's steps. ``True`` applies
+            ``atol`` to a sensitivity as it stands, in the units of the
+            state over the parameter's, which leaves one much smaller than
+            the state unresolved. ``"scaled"`` applies it relative to
+            the size of each direction's own sensitivities, and needs no
+            weight per parameter.
         max_directions_per_thread: The most directions one thread
             integrates when the solve is differentiated. ``None`` puts every
             direction in its trajectory's thread. An integer splits the
@@ -227,6 +234,7 @@ def solve(
                 cache=cache,
             ),
         )
+    check_error_control(sens_error_control)
     method = Rodas5P() if method is None else method
     if not isinstance(method, (Rodas5P, Tsit5, Auto)):
         raise TypeError(f"method must be Rodas5P, Tsit5 or Auto, got {method!r}")

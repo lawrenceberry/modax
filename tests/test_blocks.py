@@ -1,5 +1,7 @@
 """Systems in one solve: ``modax.solve([Block(...), ...], ...)``, each reading the blocks it names."""
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -102,7 +104,7 @@ def test_the_reader_reads_the_upstream_between_its_steps():
     atol = 1e-7 if modax.target == "cuda" else 2e-7
     np.testing.assert_allclose(up[:, :, 0], jnp.exp(-A * T_SPAN), atol=atol)
     np.testing.assert_allclose(kept[..., 1], up[..., 0] ** 2, rtol=1e-12)
-    # the cubic through the upstream's own steps, with exact slopes, is the reader's input
+    # the cubics between the upstream's steps, with exact slopes, are the reader's input
     np.testing.assert_allclose(rd, exact(), atol=5e-6)
 
 
@@ -148,6 +150,101 @@ def test_node_times_densify_what_the_reader_reads():
     _, dense = solve(blocks_=coarse_upstream(np.linspace(0.0, 2.0, 81)), **COARSE)
     alone, dense = np.max(np.abs(alone - exact())), np.max(np.abs(dense - exact()))
     assert dense < alone / 10, (alone, dense)
+
+
+SWITCH_AT, SWITCH_WIDTH = 1.3, 0.02
+
+
+def switch(y, t, p):
+    """A step from 0 to 1 around ``SWITCH_AT``, and a value nothing smooth can follow."""
+    s = 1.0 / (1.0 + math.exp((SWITCH_AT - t) / SWITCH_WIDTH))
+    return (s, math.sin(400.0 * t))
+
+
+def switch_at(y, t, p):
+    """The switch's own integral, so that the upstream's steps resolve it."""
+    return (1.0 / (1.0 + math.exp((SWITCH_AT - t) / SWITCH_WIDTH)),)
+
+
+def switched(several=False, **options):
+    """``z' = s`` with its own steps, and how many it took."""
+    up = Block(upstream, save_hook=switch, node_times=np.linspace(0.0, 2.0, 801))
+    system = [up, Block(upstream)] if several else [up]
+    rd = Block(lambda y, t, p, u: (u[0],), reads=tuple(system), **options)
+    y0 = (*[jnp.ones((1, 1))] * len(system), jnp.zeros((1,)))
+    out = solve(a=A[:1], k=K[:1], blocks_=[*system, rd], y0=y0, return_stats=True)
+    z, stats = out[-1]
+    return np.ravel(z), int(np.ravel(stats["accepted_steps"])[0])
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_a_reader_does_not_step_over_what_its_upstream_does(several):
+    """The stages read the table where they are, so the step's error estimate sees the switch."""
+    z, steps = switched(several)
+    expected = SWITCH_WIDTH * np.logaddexp(0.0, (T_SPAN - SWITCH_AT) / SWITCH_WIDTH)
+    np.testing.assert_allclose(z, expected, atol=1e-4)
+    # the second output, which the reader does not read, costs it no steps
+    assert steps < 150, steps
+
+
+def test_scaled_error_control_resolves_a_derivative_far_smaller_than_the_state():
+    """A switch that adds 7e-5 to a state of order one moves it by less than ``atol``, so ``atol`` cannot see its derivative either."""
+    up = Block(switch_at, save_hook=switch)
+    rd = Block(lambda y, t, p, u: (1.0 + p[1] * u[0], -y[1] + 1.0), reads=up)
+
+    def end(eps, control):
+        out = modax.solve(
+            [up, rd],
+            (jnp.zeros((1, 1)), jnp.zeros((2,))),
+            jnp.array([0.0, 2.0]),
+            jnp.stack((jnp.array(1.0), eps * jnp.array(1e-4))),
+            rtol=1e-4,
+            atol=1e-4,
+            sens_error_control=control,
+        )
+        return out[-1].reshape(-1)[-2]
+
+    expected = 1e-4 * SWITCH_WIDTH * np.logaddexp(0.0, (2.0 - SWITCH_AT) / SWITCH_WIDTH)
+    got = {
+        c: float(jax.jvp(lambda e: end(e, c), (jnp.array(1.0),), (jnp.array(1.0),))[1])
+        for c in (True, "scaled")
+    }
+    assert abs(got["scaled"] / expected - 1.0) < 1e-2, got
+    assert abs(got["scaled"] - expected) < abs(got[True] - expected), got
+
+
+@pytest.mark.parametrize("where", ["solve", "block"])
+def test_error_control_takes_three_values(where):
+    options = {"sens_error_control": "relative"}
+    with pytest.raises(ValueError, match="sens_error_control"):
+        if where == "solve":
+            solve(**options)
+        else:
+            solve(blocks_=blocks(**options))
+
+
+def test_a_middle_block_publishes_its_inputs_at_its_nodes():
+    """A block that reads and is read, and saves inside its steps, publishes what it reads at each node's time."""
+    times = jnp.linspace(0.0, 2.0, 41)
+    up = Block(upstream)
+    # its state hardly changes, so its steps are long and hold several saves
+    middle = Block(
+        lambda y, t, p, u: (1e-3 * u[0],),
+        reads=up,
+        save_hook=lambda y, t, p, u: (u[0], y[0]),
+        node_times=np.linspace(0.0, 2.0, 81),
+    )
+    last = Block(lambda y, t, p, u: (u[0],), reads=middle)
+    a = A[:1]
+    out = modax.solve(
+        [up, middle, last],
+        (jnp.ones((1, 1)), jnp.zeros((1,)), jnp.zeros((1,))),
+        times,
+        {"a": a, "k": K[:1], "c": C},
+        **TOL,
+    )
+    expected = (1.0 - jnp.exp(-a.reshape(()) * times)) / a.reshape(())
+    np.testing.assert_allclose(np.ravel(out[-1]), expected, atol=2e-5)
 
 
 def test_save_ends_keeps_the_first_and_last_saves():

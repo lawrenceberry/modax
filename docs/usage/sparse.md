@@ -185,4 +185,12 @@ sol = modax.solve(blocks, (y0_bg, y0_th, y0_main), t_span, params,
 All the blocks run in one kernel launch, and a reader waits only for the
 upstream steps its next step needs. Between two of a block's steps its
 readers see the cubic Hermite polynomial through its outputs and their exact
-slopes, so the block's own step control sets their accuracy.
+slopes, so the block's own step control sets their accuracy. A reader
+evaluates that polynomial at every time its method evaluates the right-hand
+side, so a change upstream inside a long step reaches its error estimate.
+
+That estimate watches the reader's state. A sharp change upstream that hardly
+moves the state, but matters to its derivative in a parameter, can still pass
+within a step or two. `sens_error_control="scaled"` holds each derivative to
+the tolerance relative to its own size, so that the steps resolve it
+([gradients](gradients.md)). `Block(..., sens_error_control=...)` overrides it for one block.

@@ -57,9 +57,11 @@ from modax._numba_common import OdeFn, SaveHook, SolveSettings
 from modax._options import DEFAULT_TRAJECTORIES_PER_BLOCK, KernelOptions
 from modax._params import Params, param_leaves
 from modax._sensitivity import (
+    SensErrorControl,
     SensitivitySpec,
     _reverse_mode,
     _zero_tangent,
+    check_error_control,
     quantity_count,
 )
 from modax._sparsity import normalize_sparsity
@@ -104,6 +106,8 @@ class Block:
             some. A Rodas5P block with ``save_history=False`` and no
             sensitivities then evaluates only these at a save, and the hook
             sees NaN in the others. ``None`` evaluates every state.
+        sens_error_control: The solve's ``sens_error_control`` for this block.
+            ``None`` takes the solve's.
     """
 
     rhs: OdeFn
@@ -116,6 +120,7 @@ class Block:
     node_times: ArrayLike | None = None
     save_ends: bool = False
     save_states: Sequence[int] | None = None
+    sens_error_control: SensErrorControl | None = None
 
     @property
     def upstreams(self) -> tuple[Block, ...]:
@@ -205,6 +210,7 @@ class _Node:
     # every ancestor's row per trajectory, the node's own included
     lineage: dict[int, np.ndarray] = field(default_factory=dict)
     node_times: np.ndarray | None = None  # where it publishes inside its steps
+    error_control: SensErrorControl = True  # its joint solve's steps
     save_ends: bool = False  # it saves at the solve's first and last times alone
 
     @property
@@ -228,7 +234,6 @@ class _Graph:
     widths: tuple[int, ...]  # every parameter leaf's columns
     capacity: int
     return_stats: bool
-    error_control: bool
     max_directions_per_thread: int | None
 
     @property
@@ -587,7 +592,7 @@ def _along_one(graph: _Graph, n_dirs: int, primals, directions):
     specs, arrays = [], []
     for node, (y0, t, p), (dy0, dp) in zip(graph.nodes, primals, directions):
         specs.append(
-            SensitivitySpec(node.n_vars, graph.row_width, n_dirs, graph.error_control)
+            SensitivitySpec(node.n_vars, graph.row_width, n_dirs, node.error_control)
         )
         arrays.append((_joint(y0, dy0, node.n), t, _joint(p, dp, node.n)))
     raw = _launch(graph, specs, arrays)
@@ -713,7 +718,7 @@ def _second_along_one(
                 node.n_vars,
                 graph.row_width,
                 n_in + n_out,
-                graph.error_control,
+                node.error_control,
                 pairs,
             )
         )
@@ -1113,7 +1118,7 @@ def solve_blocks(
     max_steps: int,
     error_weights: Sequence[ArrayLike | None] | None,
     return_stats: bool,
-    sens_error_control: bool,
+    sens_error_control: SensErrorControl,
     max_directions_per_thread: int | None,
     trajectories_per_block: int | None,
     max_registers: int | None,
@@ -1218,6 +1223,9 @@ def solve_blocks(
                 raise ValueError("save_states needs a save_hook and at least one state")
             if picked[0] < 0 or picked[-1] >= n:
                 raise ValueError(f"save_states must lie in [0, {n}), got {picked}")
+        control = block.sens_error_control
+        control = sens_error_control if control is None else control
+        check_error_control(control)
         system = _system(
             block.rhs,
             n,
@@ -1254,6 +1262,7 @@ def solve_blocks(
                 node_times=None
                 if not dense
                 else np.asarray(block.node_times, _precision.REAL_NP),
+                error_control=control,
                 save_ends=bool(block.save_ends),
             )
         )
@@ -1269,7 +1278,6 @@ def solve_blocks(
         widths=widths,
         capacity=1 + max([blocks[i].max_nodes for i in read] + [1]),
         return_stats=return_stats,
-        error_control=sens_error_control,
         max_directions_per_thread=max_directions_per_thread,
     )
     raw = _make_graph_fn(graph)(

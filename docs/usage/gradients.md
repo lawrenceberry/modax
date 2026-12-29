@@ -86,6 +86,22 @@ Because the value and the sensitivity are produced by the same integration,
 one solve returns both, rather than one for the value and another for the
 derivative.
 
+### Error control
+
+By default the step size controls the sensitivities' error as it does the
+state's, each component against $\text{atol} + \text{rtol}\,|S_i|$. A
+sensitivity has the units of the state over the parameter's, so a fixed `atol`
+treats parameters unequally, and one much smaller than `atol` is never
+resolved. `sens_error_control="scaled"` holds the column $S$ of each direction to
+
+$$\text{atol}\,\sigma + \text{rtol}\,|S_i|, \qquad \sigma = \max\left(10^{-3},\ \max_j \frac{|S_j|}{\text{atol}/\text{rtol} + |y_j|}\right),$$
+
+so that `atol` counts relative to the column's own size. The step answers to
+the largest error among the state and the columns. A stiff system in single
+precision may not resolve a column this small, and then takes no steps at all:
+`Block(sens_error_control=...)` sets the choice block by block. `False` takes
+the plain solve's steps.
+
 ### Contracting with the tangent
 
 Integrated as written, $S$ contains a column for every parameter being differentiated. With

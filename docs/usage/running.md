@@ -26,7 +26,7 @@ y = modax.solve(
     max_steps=100_000,
     return_stats=False,                  # also return per-trajectory step counters
     error_weights=None,                  # optional per-component weights (0 = ignore)
-    sens_error_control=True,             # error-control the sensitivities too
+    sens_error_control=True,             # error-control the sensitivities too; "scaled": relative to their own size
     sparsity=None,                       # Jacobian pattern; see "Exploiting sparsity"
 )
 # y has shape (N, n_save, n_vars)

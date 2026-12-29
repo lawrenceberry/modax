@@ -7,19 +7,16 @@ Every :func:`modax.solve` runs on one of the two.
 * **Auto.** The warp, not the lane, picks each step's method: Rodas5P when
   any lane about to step wants it, on a stiffness estimate.
 * **Inputs.** A system that reads others takes their outputs from a table
-  of the nodes they publish at their steps. Before a step over
-  ``[t, t + h]`` a lane evaluates the table's piecewise cubic at ``t + h``:
-  the value and the slope of every input. With the same two numbers at
-  ``t`` it writes four Hermite coefficients per input into its local
-  parameter row, and its generated right-hand side evaluates the cubic
-  through them. The step sees each input as one polynomial in ``t``,
-  whatever the number of table nodes it spans, and the Enzyme sweeps
-  differentiate it with the rest. A save reads the table's own piece, since
-  inside a long step that polynomial is not the table.
+  of the nodes they publish at their steps, whose piecewise cubic a lane
+  evaluates at every time the step evaluates the right-hand side
+  (:func:`stage_times`). So the step sees what the upstream does inside it,
+  however long it is, and so does its error estimate. The lane's local
+  parameter row holds each input's value and slope at one time, and each
+  stage swaps its own in.
 
 Forward sensitivities. The lane carries a column per direction. Each
 direction's parameter seed is its window of the parameter row plus the
-Hermite coefficients of the inputs' tangents, which the table holds beside
+values and slopes of the inputs' tangents, which the table holds beside
 the values, so ``df/du du/dtheta`` comes out of the same forward sweep as
 ``J S + J_p``.
 """
@@ -122,7 +119,7 @@ class System:
 
 @dataclass(frozen=True)
 class _Plan:
-    """The layout of one system's kernel: its directions and, with inputs, their Hermite block."""
+    """The layout of one system's kernel: its directions and, with inputs, their block."""
 
     system: System
     n_params: int
@@ -131,6 +128,7 @@ class _Plan:
     dir_param_col: tuple[int, ...]  # where each column's window starts in the row
     n_dp: int  # the parameters a direction moves, 0 without directions
     pairs: tuple[tuple[int, int], ...] = ()  # each second-order column's directions
+    times: tuple[float, ...] = (1.0,)  # where a step reads its inputs, after its start
 
     @property
     def n(self) -> int:
@@ -165,7 +163,7 @@ class _Plan:
 
     @property
     def hslot(self) -> int:
-        """Where the inputs' Hermite block starts in the local parameter row."""
+        """Where the inputs' block starts in the local parameter row."""
         return self.n_params
 
     @property
@@ -224,23 +222,54 @@ def resolve_method(plan: _Plan, options) -> _Method:
     )
 
 
+# The times after a step's start at which each method evaluates the right-hand side, as
+# fractions of the step, its end last.
+_RODAS_TIMES = tuple(sorted({float(c) for c in (R.C2, R.C3, R.C4, R.C5)})) + (1.0,)
+_TSIT_TIMES = tuple(sorted({float(c) for c in (T.C2, T.C3, T.C4, T.C5)} - {1.0})) + (
+    1.0,
+)
+
+
+def stage_times(method) -> tuple[float, ...]:
+    """Where a step of ``method`` reads its inputs, increasing, after its start."""
+    rodas, tsit = method_parts(method)
+    times: set[float] = set()
+    if rodas is not None:
+        times |= set(_RODAS_TIMES)
+    if tsit is not None:
+        times |= set(_TSIT_TIMES)
+    return tuple(sorted(times))
+
+
+SENS_FLOOR = 1e-3
+"""The size, relative to the state, below which ``sens_error_control="scaled"`` stops scaling.
+
+A derivative starts at zero, and one that is still far smaller than it will be
+is not worth resolving to its own size. Without a floor DISCO-EB's ``P(k)``
+took 15 times as long to differentiate in the helium fraction, and single
+precision could not resolve the smallest. From 1e-2 to 1e-4 its derivatives
+in five parameters came out within 0.4 percent of the converged ones
+(2026-12-28)."""
+
+
 def _table(seq) -> np.ndarray:
     """``seq`` as an int32 index table, ``(-1,)`` when empty."""
     return np.asarray(seq or (-1,), dtype=np.int32)
 
 
-def hermite_slot(hslot: int, j: int) -> int:
-    """First of the four Hermite coefficients of quantity ``j`` in the Hermite block at ``hslot``."""
-    return hslot + 2 + 4 * j
+def _layer(plan, c) -> int:
+    """The layer of the inputs at fraction ``c`` of a step: 0 for its start."""
+    return 0 if c == 0.0 else plan.times.index(float(c)) + 1
 
 
-def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> _Plan:
-    """Lay the system out: its directions and, with inputs, their Hermite slots.
+def plan_system(
+    system: System, n_params: int, spec: SensitivitySpec | None, times=(1.0,)
+) -> _Plan:
+    """Lay the system out: its directions and, with inputs, their block.
 
     The local parameter row is the launch's row followed by the inputs'
-    Hermite block: the step's start, its length and four coefficients per
-    input. Every direction moves the whole initial state, the parameters and
-    the inputs.
+    block: a time, then the value and the slope of every input there. Every
+    direction moves the whole initial state, the parameters and the inputs.
     """
     n_sens = spec.n_sens if spec is not None else 0
     if spec is not None:
@@ -249,34 +278,25 @@ def plan_system(system: System, n_params: int, spec: SensitivitySpec | None) -> 
         tuple(spec.direction_offset(k) for k in range(n_sens)) if spec else ()
     )
     n_dp = spec.n_params if spec is not None else 0
-    p_local = n_params + (2 + 4 * system.n_inputs if system.n_inputs else 0)
+    p_local = n_params + (1 + 2 * system.n_inputs if system.n_inputs else 0)
     pairs = spec.pairs if spec is not None else ()
-    return _Plan(system, n_params, p_local, n_sens, dir_param_col, n_dp, pairs)
+    return _Plan(system, n_params, p_local, n_sens, dir_param_col, n_dp, pairs, times)
 
 
 # --- generated wrappers: the upstream quantities as polynomials of t ------------------
 
 
 def _wrap(plan: _Plan, fn, width: int) -> MLIRDispatcher:
-    """``(y, t, p) -> fn(y, t, p, q)``: ``fn`` with the inputs read from their Hermite block in ``p``."""
-    hslot = plan.hslot
-    slots = tuple(hermite_slot(hslot, j) for j in range(plan.m))
+    """``(y, t, p) -> fn(y, t, p, q)``: ``fn`` with the inputs read from their block in ``p``."""
+    hslot, m = plan.hslot, plan.m
     callback = as_cuda_device(fn)
 
     def wrapped(y, t, p):
-        hh = p[hslot + 1]
-        s = (t - p[hslot]) / hh
-        s2 = s * s
-        s3 = s2 * s
-        b0 = 1.0 - 3.0 * s2 + 2.0 * s3
-        b1 = s - 2.0 * s2 + s3
-        b2 = 3.0 * s2 - 2.0 * s3
-        b3 = s3 - s2
+        # zero but in the derivative in t: the block is written for the time it is read at
+        lag = t - p[hslot]
         q = ()
-        for c in consteval(slots):
-            q = q + (
-                b0 * p[c] + hh * b1 * p[c + 1] + b2 * p[c + 2] + hh * b3 * p[c + 3],
-            )
+        for j in consteval(range(m)):
+            q = q + (p[hslot + 1 + j] + lag * p[hslot + 1 + m + j],)
         return callback(y, t, p, q)
 
     # numba-cuda-mlir cannot return a one-tuple from a called device function
@@ -460,6 +480,116 @@ def table_eval_fn(widths: tuple[int, ...], ns: int) -> MLIRDispatcher:
     return piece_eval
 
 
+@functools.cache
+def column_error_fn(n: int, columns: int) -> MLIRDispatcher:
+    """``column_error(y, new, err, weights, atol, rtol)``: the largest squared error of a sensitivity column.
+
+    ``y`` and ``new`` are the joint state at the step's ends, ``err`` its
+    error estimate and ``weights`` the state's. Each column is held to
+    ``rtol``, and to ``atol`` in units of its own size: its largest component,
+    each relative to its state's own ``atol / rtol + |y|``. Scaling a
+    parameter scales its column and its tolerance alike, so the steps do not
+    depend on a parameter's units until the size falls to :data:`SENS_FLOOR`. Taking the largest
+    column rather than the mean keeps one derivative's error from hiding
+    behind the others'.
+    """
+
+    @cuda.jit(device=True)
+    def column_error(y, new, err, weights, atol, rtol):
+        largest = 0.0
+        for c in range(1, columns):
+            size = SENS_FLOOR
+            for j in range(n):
+                if weights[j] > 0.0:
+                    r = c * n + j
+                    state = max(math.fabs(y[j]), math.fabs(new[j]))
+                    s = max(math.fabs(y[r]), math.fabs(new[r]))
+                    size = max(size, rtol * s / (atol + rtol * state))
+            total = 0.0
+            for j in range(n):
+                r = c * n + j
+                s = max(math.fabs(y[r]), math.fabs(new[r]))
+                e = weights[j] * err[r] / (atol * size + rtol * s)
+                total += e * e
+            largest = max(largest, total)
+        return largest
+
+    return column_error
+
+
+def stage_reader(plan: _Plan) -> MLIRDispatcher:
+    """``read_stages`` of every upstream: :func:`_upstream_stage_reader`, one call each."""
+    widths = plan.system.upstreams
+    readers = tuple(
+        (
+            u,
+            _upstream_stage_reader(widths, u, plan.ns, plan.times),
+        )
+        for u in range(len(widths))
+    )
+    if len(readers) == 1:
+        return readers[0][1]
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def read_every(table, rows_i, jqs, t, h, hseed):
+        for u, read in consteval(readers):
+            read(table, rows_i[u], jqs[u], t, h, hseed)
+
+    return read_every
+
+
+@functools.cache
+def _upstream_stage_reader(
+    widths: tuple[int, ...], u: int, ns: int, times: tuple[float, ...]
+) -> MLIRDispatcher:
+    """Write upstream ``u``'s values at the step's inner stage times into ``hseed``.
+
+    ``read_stages(table, row, j, t, h, hseed)`` searches forward from node
+    ``j``. Each value is the table's own, whatever the length of the step,
+    so what the upstream does inside a step reaches its error estimate.
+    """
+    m, mu, start = sum(widths), widths[u], sum(widths[:u])
+    block = 1 + 2 * mu
+    inputs = tuple(range(start, start + mu))
+    inner = tuple((c, (3 + k) * m) for k, c in enumerate(times[:-1]))
+
+    @cuda.jit(device=True, experimental_ast_transforms=True)
+    def read_stages(table, row, j, t, h, hseed):
+        for c, layer in consteval(inner):
+            at = t + c * h
+            while table[row, j + 1, 0] < at:
+                j += 1
+            t0 = table[row, j, 0]
+            w = table[row, j + 1, 0] - t0
+            s = (at - t0) / w
+            s2 = s * s
+            s3 = s2 * s
+            v0 = 1.0 - 3.0 * s2 + 2.0 * s3
+            v1 = w * (s - 2.0 * s2 + s3)
+            v2 = 3.0 * s2 - 2.0 * s3
+            v3 = w * (s3 - s2)
+            for i in consteval(inputs):
+                k = 1 + i - start
+                hseed[ns, layer + i] = (
+                    v0 * table[row, j, k]
+                    + v1 * table[row, j, k + mu]
+                    + v2 * table[row, j + 1, k]
+                    + v3 * table[row, j + 1, k + mu]
+                )
+            for d in range(ns):
+                off = (d + 1) * block
+                for i in consteval(inputs):
+                    k = off + 1 + i - start
+                    hseed[d, layer + i] = (
+                        v0 * table[row, j, k]
+                        + v1 * table[row, j, k + mu]
+                        + v2 * table[row, j + 1, k]
+                        + v3 * table[row, j + 1, k + mu]
+                    )
+
+    return read_stages
+
+
 def _make_hook(plan: _Plan, seed) -> MLIRDispatcher | None:
     """The kernel's save hook: the system's quantities at a save, then their tangents.
 
@@ -593,7 +723,7 @@ def _make_publisher(
     n, ns, m, P_LOCAL = plan.n, plan.ns, int(system.n_outputs), plan.p_local
 
     # a system that reads inputs publishes what it computes of them too: the
-    # outputs read the step's Hermite block, so the time sweep takes in du/dt
+    # outputs read the inputs' block, so the time sweep takes in du/dt
     fn = _wrap(plan, system.outputs, m) if plan.m else as_cuda_device(system.outputs)
     tangent_of = make_tangent(fn, m, n, P_LOCAL)
     put = tuple_store(m)
@@ -926,7 +1056,7 @@ def _jacobian_inf_norm(plan: _Plan, structure) -> MLIRDispatcher:
     return jacobian_inf_norm
 
 
-def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
+def _explicit_functions(plan: _Plan, write, turn) -> dict[str, Any]:
     """The device functions of the Tsit5 steps (the directions ride along as extra rows).
 
     ``k`` is ``(7, n)``. Row 0 holds ``f(t, y)`` on entry (first same as last:
@@ -962,17 +1092,21 @@ def _explicit_functions(plan: _Plan, write) -> dict[str, Any]:
 
     # Unrolled like the Rodas5P stages, and inlined into the kernel: each stage's
     # combination, its time and whether it is the sixth, whose state is kept
-    steps = tuple((make_combine(s), float(c_t[s - 1]), s, s == 5) for s in range(1, 7))
+    steps = tuple(
+        (make_combine(s), float(c_t[s - 1]), s, s == 5, _layer(plan, c_t[s - 1]))
+        for s in range(1, 7)
+    )
 
     @cuda.jit(device=True, experimental_ast_transforms=True)
     def tstep(y, u, g6, k, fbuf, p_local, t, h, pbuf, hseed, zero):
         """One Tsit5 step from ``(t, y)`` with ``k[0] = f(t, y)``: the candidate in ``u``, its rate in ``k[6]``."""
-        for combine, c, s, sixth in consteval(steps):
+        for combine, c, s, sixth, layer in consteval(steps):
             combine(u, y, k, h)
             if consteval(sixth):
                 # the sixth stage's state, at t + h like the candidate
                 for j in range(n):
                     g6[j] = u[j]
+            turn(layer, t + c * h, p_local, hseed)
             write(u, t + c * h, p_local, k[s], pbuf, hseed, zero)
 
     E = (T.E1, T.E2, T.E3, T.E4, T.E5, T.E6, T.E7)
@@ -1082,13 +1216,13 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # None without directions; the device code calls it only in branches it
     # compiles for a system with some, which ty cannot see.
     second: Any = make_second_tangent(rhs, n, n, P_LOCAL) if ns > 0 else None
-    # -- seeds: the direction's dp plus the Hermite coefficients of the inputs' tangents
+    # -- seeds: the direction's dp plus the values and slopes of the inputs' tangents
     N_DP = plan.n_dp
     dpc_t = _table(plan.dir_param_col)
-    N_HERMITE = 4 * plan.m
-    HERMITE = hermite_slot(plan.hslot, 0)
+    N_BLOCK = 2 * plan.m
+    BLOCK = plan.hslot + 1
 
-    if N_HERMITE:
+    if N_BLOCK:
 
         @cuda.jit(device=True)
         def seed(kk, p_local, pbuf, hseed):
@@ -1097,8 +1231,8 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
             col = cuda.const.array_like(dpc_t)[kk]
             for c in range(N_DP):
                 pbuf[c] = p_local[col + c]
-            for c in range(N_HERMITE):
-                pbuf[HERMITE + c] = hseed[kk, c]
+            for c in range(N_BLOCK):
+                pbuf[BLOCK + c] = hseed[kk, c]
 
     else:
 
@@ -1166,7 +1300,8 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         def sens_dt(z, t, p_local, dT, pbuf, hseed, zero):
             pass
 
-    explicit = _explicit_functions(plan, write) if meth.explicit else {}
+    turn = _turner(plan)
+    explicit = _explicit_functions(plan, write, turn) if meth.explicit else {}
     if meth.kind == "tsit5":
         return {
             "write": write,
@@ -1418,7 +1553,10 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # and a short right-hand side ran twice as fast as in a loop.
     stages = [make_stage(s) for s in range(8)]
     # each stage but the last, the advance after it and the time it advances to
-    followed = tuple(zip(stages[:7], advances, (float(c) for c in T_AFTER)))
+    followed = tuple(
+        (g, a, float(c), _layer(plan, c))
+        for g, a, c in zip(stages[:7], advances, T_AFTER)
+    )
     last_stage = stages[7]
 
     @cuda.jit(device=True, experimental_ast_transforms=True)
@@ -1439,7 +1577,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         hseed,
         zero,
     ):
-        for stage, advance_to, after in consteval(followed):
+        for stage, advance_to, after, layer in consteval(followed):
             stage(
                 lu,
                 ipiv,
@@ -1457,7 +1595,10 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
                 zero,
             )
             advance_to(u, y, k_stages)
+            turn(layer, t + after * dt_use, p_local, hseed)
             write(u, t + after * dt_use, p_local, work, pbuf, hseed, zero)
+            # the solve's coupling is the Jacobian at the step's start
+            turn(0, t, p_local, hseed)
         last_stage(
             lu,
             ipiv,
@@ -1504,7 +1645,7 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     # each fused stage, the time it runs at, and the advance after it (the last's
     # stands in for the eighth stage, which has none, and is pruned)
     fused_steps = tuple(
-        (g, float(c), advances[min(s, 6)], s < 7)
+        (g, float(c), advances[min(s, 6)], s < 7, _layer(plan, c), s < 6)
         for s, (g, c) in enumerate(zip(fused_stages, (0.0,) + T_AFTER))
     )
 
@@ -1526,7 +1667,11 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         hseed,
         zero,
     ):
-        for stage, at, advance_to, advances_after in consteval(fused_steps):
+        for stage, at, advance_to, advances_after, layer, moves in consteval(
+            fused_steps
+        ):
+            if consteval(moves):
+                turn(layer, t + at * dt_use, p_local, hseed)
             stage(u, t + at * dt_use, p_local, k_stages, dT, dt_use, inv_dt, lu, ipiv)
             if consteval(advances_after):
                 advance_to(u, y, k_stages)
@@ -1543,6 +1688,9 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
     UNROLL = not LOOP and not FUSED
     stage_time = np.asarray((0.0,) + T_AFTER, _precision.REAL_NP)
     one_stage = _select_stage(stages)
+    stage_layer = np.asarray(
+        [_layer(plan, c) for c in (0.0,) + T_AFTER], dtype=np.int32
+    )
 
     @cuda.jit(device=True)
     def loop_stages(
@@ -1563,12 +1711,15 @@ def _step_functions(plan: _Plan, meth: _Method) -> dict[str, Any]:
         zero,
     ):
         c_stage = cuda.const.array_like(stage_time)
+        layers = cuda.const.array_like(stage_layer)
         for j in range(size):
             u[j] = y[j]
         for s in range(8):
             if s > 0:
                 advance(s - 1, u, y, k_stages)
+            turn(layers[s], t + c_stage[s] * dt_use, p_local, hseed)
             write(u, t + c_stage[s] * dt_use, p_local, work, pbuf, hseed, zero)
+            turn(0, t, p_local, hseed)
             one_stage(
                 s,
                 lu,
@@ -1900,30 +2051,61 @@ def _stage_solve_with_pairs(plan: _Plan, second, third, seed, solve_local, lu_dt
     return stage_solve
 
 
-def _hermite_writer(plan: _Plan) -> MLIRDispatcher:
-    """Write the inputs' Hermite block for a step into ``p_local``, and their tangents' into ``hseed``."""
-    m, hslot, ns = plan.m, plan.hslot, plan.ns
+def _block_writer(plan: _Plan) -> MLIRDispatcher:
+    """Write the inputs' block for the start of a step, and keep its two ends in ``hseed`` for :func:`_turner`.
+
+    ``hseed`` has a row per direction and one for the values: first the
+    block (values, then slopes; the directions' alone), then a layer of
+    values at the step's start and one at each of ``plan.times``.
+    """
+    m, hslot, ns, last = plan.m, plan.hslot, plan.ns, len(plan.times)
 
     @cuda.jit(device=True)
-    def hermite(p_local, hseed, t, h, qa, qa1, qb, qb1):
+    def ends(p_local, hseed, t, qa, qa1, qb):
         p_local[hslot] = t
-        p_local[hslot + 1] = h
         for j in range(m):
-            c = hslot + 2 + 4 * j
-            p_local[c] = qa[j]
-            p_local[c + 1] = qa1[j]
-            p_local[c + 2] = qb[j]
-            p_local[c + 3] = qb1[j]
+            p_local[hslot + 1 + j] = qa[j]
+            p_local[hslot + 1 + m + j] = qa1[j]
+            hseed[ns, 2 * m + j] = qa[j]
+            hseed[ns, (2 + last) * m + j] = qb[j]
         for kk in range(ns):
             for j in range(m):
-                c = 4 * j
                 base = m + kk * m + j
-                hseed[kk, c] = qa[base]
-                hseed[kk, c + 1] = qa1[base]
-                hseed[kk, c + 2] = qb[base]
-                hseed[kk, c + 3] = qb1[base]
+                hseed[kk, j] = qa[base]
+                hseed[kk, m + j] = qa1[base]
+                hseed[kk, 2 * m + j] = qa[base]
+                hseed[kk, (2 + last) * m + j] = qb[base]
 
-    return hermite
+    return ends
+
+
+def _turner(plan: _Plan) -> MLIRDispatcher:
+    """``turn(layer, at, p_local, hseed)``: put the inputs at stage time ``at`` in their block.
+
+    Layer 0 is the step's start and layer ``k`` the ``k``-th of
+    ``plan.times``. The slopes stay the start's: only the derivatives in
+    time, taken there, read them.
+    """
+    m, hslot, ns = plan.m, plan.hslot, plan.ns
+    if not m:
+
+        @cuda.jit(device=True)
+        def stay(layer, at, p_local, hseed):
+            pass
+
+        return stay
+
+    @cuda.jit(device=True)
+    def turn(layer, at, p_local, hseed):
+        p_local[hslot] = at
+        base = (2 + layer) * m
+        for j in range(m):
+            p_local[hslot + 1 + j] = hseed[ns, base + j]
+        for kk in range(ns):
+            for j in range(m):
+                hseed[kk, j] = hseed[kk, base + j]
+
+    return turn
 
 
 # --- the kernel ----------------------------------------------------------------------
@@ -1954,7 +2136,11 @@ def _make_run(
     descriptors that the LLVM 7 translation rejects.
     """
     n, size, P, N_PARAMS = plan.n, plan.size, plan.p_local, plan.n_params
-    MQ, NS1, HCOLS = max(1, plan.mq), max(1, plan.ns), max(1, 4 * plan.m)
+    MQ, HCOLS = (
+        max(1, plan.mq),
+        max(1, (len(plan.times) + 3) * plan.m),
+    )
+    ROWS = plan.ns + 1
     real = _precision.REAL_NP
     WRITES, WAITS = writes, waits
     READS = plan.m > 0  # the system reads inputs from a table
@@ -1964,9 +2150,14 @@ def _make_run(
     HISTORY = bool(options.save_history)
     NO_HISTORY = not HISTORY
     HOOK_READS = HAS_HOOK and READS
+    PUBLISH_READS = plan.system.outputs is not None and READS
+    READS_AT = HOOK_READS or PUBLISH_READS  # reads the table at times of its own
     IMPLICIT, EXPLICIT, AUTO = meth.implicit, meth.explicit, meth.kind == "auto"
     ZERO, Y_SAVE = max(P, size), size if HAS_HOOK else 1
     N_ERROR = size if options.spec is None else options.spec.n_error
+    # each sensitivity column held to its own size, beside the state's error
+    SCALED = options.spec is not None and options.spec.error_control == "scaled"
+    column_error = column_error_fn(n, size // n)
     lu_t = types.float32 if meth.lu_fp32 else _precision.REAL_T
     LU_SIZE, IPIV_SIZE = fn["lu_size"], fn["ipiv"]
     # a function the system lacks is ``None``, and its call sits in a pruned branch
@@ -1976,8 +2167,9 @@ def _make_run(
     tstep, terr = fn.get("tstep", absent), fn.get("terr", absent)
     teig, tdense = fn.get("teig", absent), fn.get("tdense", absent)
     save_hook = fn.get("save_hook", absent)
-    table_eval, hermite = fn.get("table_eval", absent), fn.get("hermite", absent)
+    table_eval, put_block = fn.get("table_eval", absent), fn.get("block", absent)
     pieces_eval = fn.get("pieces_eval", absent)
+    read_stages = fn.get("read_stages", absent)
     publish, tail = fn.get("publish", absent), fn.get("tail", absent)
     publish_at = fn.get("publish_at", absent)
     PUBLISH = plan.system.outputs is not None
@@ -2067,8 +2259,8 @@ def _make_run(
             p_local[c] = 0.0
         for c in range(N_PARAMS):
             p_local[c] = params[i, c]
-        hseed = cuda.local.array((NS1, HCOLS), real)
-        for kk in range(NS1):
+        hseed = cuda.local.array((ROWS, HCOLS), real)
+        for kk in range(ROWS):
             for c in range(HCOLS):
                 hseed[kk, c] = 0.0
         if EXPLICIT:
@@ -2138,9 +2330,8 @@ def _make_run(
                 if WAITS:
                     wait_for_nodes(progress, table, rows_i, t, seens)
                 pieces_eval(table, rows_i, jqs, jqs, t, qa, qa1)
-            hermite(p_local, hseed, t, 1.0, qa, qa1, qa, qa1)
-        if HOOK_READS:
-            # the pieces the last save lay in
+            put_block(p_local, hseed, t, qa, qa1, qa)
+        if READS_AT:
             if ONE:
                 js = 0
             if SEVERAL:
@@ -2203,14 +2394,13 @@ def _make_run(
                 dt_use = tf - t
                 clamped = True
             if READS:
-                # the inputs where the step ends, from the table's piece around that time,
-                # and with those where it starts the step's Hermite block
+                # the inputs where the step ends and at its stages, from the table's pieces there.
                 # A failed row (its last node is not a number) stops the lane, and
                 # everything it has yet to save shows the failure.
                 if ONE:
-                    je = jq
                     if WAITS:
                         seen = wait_for_one(progress, table, row, t_end, seen)
+                    je = jq
                     while table[row, je + 1, 0] < t_end:
                         je += 1
                     table_eval(table, row, je, t_end, qb, qb1)
@@ -2218,6 +2408,7 @@ def _make_run(
                         for jj in range(size):
                             y[jj] = qb[0]
                         n_steps = max_steps
+                    read_stages(table, row, jq, t, dt_use, hseed)
                 if SEVERAL:
                     if WAITS:
                         wait_for_nodes(progress, table, rows_i, t_end, seens)
@@ -2225,7 +2416,8 @@ def _make_run(
                         for jj in range(size):
                             y[jj] = math.nan
                         n_steps = max_steps
-                hermite(p_local, hseed, t, dt_use, qa, qa1, qb, qb1)
+                    read_stages(table, rows_i, jqs, t, dt_use, hseed)
+                put_block(p_local, hseed, t, qa, qa1, qb)
 
             # which method steps: the system's own, or under Auto the warp's
             rodas = IMPLICIT
@@ -2256,6 +2448,14 @@ def _make_run(
                         scale = atol + rtol * max(math.fabs(y[r]), math.fabs(y_new))
                         e = wl[r] * k[7, r] / scale
                         err_local += e * e
+                    if SCALED:
+                        # work and dT are free until the next step
+                        for r in range(size):
+                            work[r] = u[r] + k[7, r]
+                            dT[r] = k[7, r]
+                        err_local = max(
+                            err_local, column_error(y, work, dT, wl, atol, rtol)
+                        )
                     err_norm = math.sqrt(err_local / N_ERROR)
                     accept = err_norm <= 1.0 and not math.isnan(err_norm)
                     if math.isnan(err_norm) or err_norm > 1e18:
@@ -2290,6 +2490,10 @@ def _make_run(
                         scale = atol + rtol * max(math.fabs(y[r]), math.fabs(y_new))
                         e = wl[r] * te[r] / scale
                         err_local += e * e
+                    if SCALED:
+                        err_local = max(
+                            err_local, column_error(y, u, te, wl, atol, rtol)
+                        )
                     err_norm = math.sqrt(err_local / N_ERROR)
                     accept = err_norm <= 1.0 and not math.isnan(err_norm)
                     if math.isnan(err_norm) or err_norm > 1e18:
@@ -2388,7 +2592,7 @@ def _make_run(
                             pieces_eval(
                                 table, rows_i, jss, jss, times[save_idx], qs, qs1
                             )
-                        hermite(p_local, hseed, times[save_idx], 1.0, qs, qs1, qs, qs1)
+                        put_block(p_local, hseed, times[save_idx], qs, qs1, qs)
                     if HAS_HOOK:
                         save_hook(
                             save_idx,
@@ -2412,6 +2616,16 @@ def _make_run(
                     ):
                         theta = (grid[gi] - t_old) / dt_use
                         theta1 = 1.0 - theta
+                        if PUBLISH_READS:
+                            # what it publishes inside the step reads the table there
+                            if ONE:
+                                js = jq
+                                while table[row, js + 1, 0] < grid[gi]:
+                                    js += 1
+                                table_eval(table, row, js, grid[gi], qs, qs1)
+                            if SEVERAL:
+                                pieces_eval(table, rows_i, jqs, jss, grid[gi], qs, qs1)
+                            put_block(p_local, hseed, grid[gi], qs, qs1, qs)
                         if IMPLICIT:
                             if rodas:
                                 for jj in range(size):
@@ -2465,6 +2679,9 @@ def _make_run(
                             tk[0, jj] = tk[6, jj]  # first same as last
                 t = t_end
                 accepted += 1
+                if PUBLISH_READS:
+                    # the saves and inner nodes left the block at times of their own
+                    put_block(p_local, hseed, t, qb, qb1, qb)
                 if PUBLISH:
                     if nc + 2 < nodes.shape[1]:
                         nc += 1
@@ -2589,7 +2806,7 @@ def _make_kernel(plan: _Plan, options, meth: _Method, fn: dict[str, Any], tpb: i
 
 def _build(system: System, n_params: int, options):
     """The plan, the method and the device functions of one system's kernel."""
-    plan = plan_system(system, n_params, options.spec)
+    plan = plan_system(system, n_params, options.spec, stage_times(options.method))
     # numba's SSA pass recurses once per basic block, and this kernel has many.
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
     meth = resolve_method(plan, options)
@@ -2604,7 +2821,8 @@ def _build(system: System, n_params: int, options):
             fn["pieces_eval"] = table_eval_fn(plan.system.upstreams, plan.ns)
         else:
             fn["table_eval"] = one_table_eval_fn(plan.m, plan.ns)
-        fn["hermite"] = _hermite_writer(plan)
+        fn["block"] = _block_writer(plan)
+        fn["read_stages"] = stage_reader(plan)
     return plan, meth, fn
 
 
