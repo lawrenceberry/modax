@@ -188,7 +188,7 @@ output times are requested.
 An implicit solver needs the Jacobian, and Numba compiles to LLVM and NVVM
 device code that JAX cannot see, so the derivatives are computed using Enzyme, which
 differentiates the compiled LLVM code itself. The CUDA-capable fork
-[numba-enzyme-cuda](https://pypi.org/project/numba-enzyme-cuda/) differentiates
+[numzyme](https://pypi.org/project/numzyme/) differentiates
 CUDA device functions with primitives such as `jvp`, emits the derivative as
 NVVM link-time-optimisation IR that the CUDA linker inlines into the solver
 kernel before its final optimisation pass, and composes with itself to produce
@@ -312,7 +312,7 @@ usable inside `lax.scan` and `vmap`; `examples/bbn_estimation` calls one from
 a BlackJAX nested-sampling likelihood.
 
 Kernel construction is cached with `functools.cache` on the callback and its
-options, and numba-enzyme keys its derivative cache on the primal's lowered
+options, and numzyme keys its derivative cache on the primal's lowered
 IR. Because the five-argument derivative call is inlined, the kernel's PTX is
 byte-identical across processes and the CUDA JIT cache is reused between
 them.

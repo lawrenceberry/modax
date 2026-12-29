@@ -27,7 +27,7 @@ if TARGET != "cuda":
     )
 
 from numba_cuda_mlir import cuda, tools  # noqa: E402
-from numba_enzyme.cuda import CUDAEnzymeError  # noqa: E402
+from numzyme.cuda import CUDAEnzymeError  # noqa: E402
 
 from modax import _jax_numba_custom_call as bridge  # noqa: E402
 from modax import _sensitivity  # noqa: E402
@@ -42,7 +42,7 @@ BLACKWELL = [(10, 0), (10, 3), (12, 0)]
 def device(monkeypatch):
     """Pretend the GPU has a given compute capability, without querying it."""
 
-    monkeypatch.delenv("NUMBA_ENZYME_CUDA_CC", raising=False)
+    monkeypatch.delenv("NUMZYME_CUDA_CC", raising=False)
     query = Mock(return_value=(12, 0))
     monkeypatch.setattr(tools, "get_gpu_compute_capability", query)
     bridge.compile_target.cache_clear()
@@ -78,14 +78,14 @@ def test_the_target_is_resolved_once(device):
 
 
 def test_an_explicit_target_overrides_the_device(device, monkeypatch):
-    monkeypatch.setenv("NUMBA_ENZYME_CUDA_CC", "8.6")
+    monkeypatch.setenv("NUMZYME_CUDA_CC", "8.6")
     assert bridge.compile_target() == (8, 6)
     assert bridge.target_kernel(_kernel()).targetoptions["chip"] == "sm_86"
 
 
-def test_an_explicit_target_is_validated_as_numba_enzyme_does(device, monkeypatch):
-    # numba-enzyme 0.4.0 takes 6.x, where 0.3 began at 7.0
-    monkeypatch.setenv("NUMBA_ENZYME_CUDA_CC", "5.0")
+def test_an_explicit_target_is_validated_as_numzyme_does(device, monkeypatch):
+    # numzyme takes 6.0 and later
+    monkeypatch.setenv("NUMZYME_CUDA_CC", "5.0")
     with pytest.raises(CUDAEnzymeError, match=r"6\.0\+"):
         bridge.compile_target()
 
@@ -133,7 +133,7 @@ def pretend_blackwell(monkeypatch):
     linked cubin is never loaded: the GPU it was built for is not there.
     """
 
-    monkeypatch.delenv("NUMBA_ENZYME_CUDA_CC", raising=False)
+    monkeypatch.delenv("NUMZYME_CUDA_CC", raising=False)
     tools.get_gpu_compute_capability(tuple)  # cache the real one first
     monkeypatch.setattr(tools, "_cached_cc", (12, 0))
     bridge.compile_target.cache_clear()

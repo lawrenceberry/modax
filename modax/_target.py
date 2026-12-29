@@ -8,7 +8,7 @@ names mean something there. This module decides the target once, at import,
 and exports the names every other module uses:
 
 ``TARGET``
-    ``"cuda"`` when ``numba_cuda_mlir`` and ``numba_enzyme`` are both
+    ``"cuda"`` when ``numba_cuda_mlir`` and ``numzyme`` are both
     installed, ``"cpu"`` otherwise. ``MODAX_TARGET=cpu`` forces the CPU target
     where both are possible; ``MODAX_TARGET=cuda`` insists on CUDA and fails
     without it. The choice looks at what is installed, not at the machine: an
@@ -19,7 +19,7 @@ and exports the names every other module uses:
     ``MODAX_TARGET=hip``, or chosen where ``numba.hip`` imports and NVIDIA's
     driver library does not load. Its names are numba.hip's own, with the
     CPU's meanings for what numba.hip lacks (:func:`_hip_namespace`), its
-    derivatives are numba-enzyme's sweeps for ``numba.hip``.
+    derivatives are numzyme's sweeps for ``numba.hip``.
 
 ``cuda``, ``types``, ``DeviceFunction``, ``Type``, ``Signature``, ``consteval``
     On CUDA, numba-cuda-mlir's own: the CUDA path differs from one that
@@ -61,13 +61,13 @@ and nothing else (Apache-2.0, its licence beside it): :func:`_unroll`.
 
 The derivatives are Enzyme's on every target: the kernels take the same
 Jacobian writer (``_make_literal_seed_jacobian`` in ``modax/_rodas5P.py``,
-one direction a sweep) and forward sweeps, which are ``numba_enzyme.jvp``
+one direction a sweep) and forward sweeps, which are ``numzyme.jvp``
 whatever the target (``modax/_sensitivity.py``). The CPU target has no other
-engine. Where Enzyme cannot run (numba 0.61, ``numba-enzyme-cuda`` and the
+engine. Where Enzyme cannot run (numba 0.61, ``numzyme`` and the
 LLVM 15 tools with the Enzyme plugin), the package still imports and Tsit5
 without sensitivities still solves. A kernel that needs a derivative, for a
 stiff method, a sensitivity or a block's published slopes, raises
-``numba_enzyme.inkernel.EnzymeUnavailable`` when it compiles.
+``numzyme.inkernel.EnzymeUnavailable`` when it compiles.
 
 In single precision (``modax.set_precision("single")``) the CPU target makes
 the same changes to numba's typing as the device target makes to
@@ -110,11 +110,11 @@ def _missing_cuda_packages() -> list[str]:
         if getattr(numba_cuda_mlir, "__cpu_shim__", False):
             missing.append("numba_cuda_mlir")
     try:
-        found = importlib.util.find_spec("numba_enzyme") is not None
+        found = importlib.util.find_spec("numzyme") is not None
     except (ImportError, ValueError):
         found = False
     if not found:
-        missing.append("numba_enzyme")
+        missing.append("numzyme")
     return missing
 
 
@@ -261,9 +261,9 @@ def _cpu_namespace() -> tuple[Any, Any, Any, Any, Any]:
     # finding a read of a local array before it is written.
     poison = bool(os.environ.get(_POISON_ENV_VAR))
     try:
-        from numba_enzyme.njit import make_stack_array
+        from numzyme.njit import make_stack_array
     except ImportError:
-        # Without numba-enzyme no derivative is built, and a heap array
+        # Without numzyme no derivative is built, and a heap array
         # serves what is left: explicit solves.
         if poison:
 

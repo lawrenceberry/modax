@@ -382,12 +382,12 @@ Things to know when touching this:
 - **`ode_fn` is always the tuple form.** There is no `jac_fn` any more; the
   Jacobian and `df/dt` both come from Enzyme, and the tuple form is what Enzyme
   reads.
-- **Loops over the state are fine since numba-enzyme runs `O3` before Enzyme.**
+- **Loops over the state are fine since numzyme runs `O3` before Enzyme.**
   As lowered by numba, a runtime index into the tuple (or into a thread-local
   array) carries a bounds check whose failure path is a `cmpxchg` Enzyme
   refuses ("cannot handle unknown instruction"), and numba's `range` loops have
-  a data-dependent step SCEV cannot unroll. numba-enzyme's pre-Enzyme pipeline
-  (`NUMBA_ENZYME_CUDA_PREPASSES`, default `default<O3>,function(sroa,instcombine)`)
+  a data-dependent step SCEV cannot unroll. numzyme's pre-Enzyme pipeline
+  (`NUMZYME_CUDA_PREPASSES`, default `default<O3>,function(sroa,instcombine)`)
   canonicalises and fully unrolls the loops, folds the checks and promotes the
   local arrays, so Enzyme sees the hand-unrolled callback. Before that pipeline
   existed callbacks had to index with constants only, which is why the
@@ -441,7 +441,7 @@ module goes through `build_fn`, whose `.device` member is a
 ### Derived Jacobians
 
 Rodas5P takes no `jac_fn`. `_generated.make_generated_kernel` forward-differentiates `ode_fn`
-with [numba-enzyme][ne], as it stands and with no adapter around it: a
+with [numzyme][ne], as it stands and with no adapter around it: a
 callback of the documented shape already reaches Enzyme as a function of flat
 scalars returning a struct, because numba-cuda-mlir flattens a tuple argument
 into one scalar parameter per element and lowers a tuple return to a struct
@@ -451,7 +451,7 @@ sparsity pattern says which output component belongs to which column (see
 "Sparsity, colouring, and the sparse direct solver"). Seeding the time argument
 instead of the state gives the whole `df/dt`, so
 `n_colours + 1` sweeps supply both matrices the kernel needs — `n_vars + 1` when
-there is no pattern to exploit. numba-enzyme also exposes `jacfwd`, which fills
+there is no pattern to exploit. numzyme also exposes `jacfwd`, which fills
 the whole matrix; that would put `n_vars ** 2` doubles in per-thread local
 memory, where one group at a time keeps the working set at `O(n_vars)` and folds
 straight into the LU buffer.
@@ -463,7 +463,7 @@ arithmetic and a colour sweep collapses to its own group's columns. The same
 seed read through a loop variable arrives in registers and cannot fold, and
 that version of this kernel sat at the 168-register cap with a 13 KB spill
 frame and cost 114 ms of DISCO-EB's 128 ms regression against a hand-written
-Jacobian (see numba-enzyme's
+Jacobian (see numzyme's
 `test_a_compile_time_jvp_direction_folds_and_is_faster`).
 `_make_literal_seed_jacobian` therefore generates the writer with the colour
 loop unrolled: one `jvp` call per `SEED_BATCH` colours, each seed row a
@@ -497,14 +497,14 @@ Things to know when touching this:
   tuple argument supplied as a contiguous array. So the kernel passes the same
   `y` and `p` rows it already passes to `ode_fn`, and the call's arity does
   not grow with `n_vars`: the output, the three primal arguments and three
-  directions per sweep. numba-enzyme's entry point loads the scalars out of
+  directions per sweep. numzyme's entry point loads the scalars out of
   those rows before handing them to Enzyme. The derivative itself is a
   signature and one `jvp` call (`_sensitivity.make_tangent`).
 - The column index runs over the primal's **flattened** arguments, which is why
   `df/dt` is free: `t` is the argument after the state. It is a run-time
   argument and the unit seed is built inside the derivative, so this is one
   Enzyme build at any `n_vars`, and nothing materialises a tangent vector.
-- numba-enzyme keys its derivative cache on the primal's lowered IR and gives
+- numzyme keys its derivative cache on the primal's lowered IR and gives
   the primal internal linkage, so two ODEs that differ only in what they close
   over cannot share a derivative. Both are local changes to that package —
   check `wheels/README.md` before upgrading it.
@@ -524,11 +524,12 @@ Things to know when touching this:
   an `id()` that changes every process — that cost 13.0 s a warm compile
   against 10.1 s here.
 
-The dependency is `numba-enzyme-cuda`, the fork published under its own name
-because upstream's PyPI release has no CUDA backend — see `wheels/README.md`,
-which lists every local change made to numba-enzyme and how a new one is cut.
+The dependency is `numzyme`, a fork of numba-enzyme, whose own release has no
+CUDA or HIP backend. It was `numba-enzyme-cuda` up to modax 0.10. See
+`wheels/README.md`, which lists the changes to numba-enzyme and how a release
+is cut.
 
-[ne]: https://github.com/Qruise-ai/numba-enzyme
+[ne]: https://github.com/lawrenceberry/numzyme
 
 `lu_precision` (`"fp32"`/`"fp64"`) selects the LU precision for implicit
 solvers. Rodas5P is not a full W-method: with an inexact iteration matrix it
@@ -565,7 +566,7 @@ stiff sensitivity system; this is what to know before touching the code.
   A launch's parameter row is `(p, dp_0, ..., dp_{d-1})` and its `y0`
   `[y, dy0_0, ...]` (`SensitivitySpec(n_vars, n_params, n_dirs)`,
   `row_width`, `direction_offset`). The callbacks are handed the whole row
-  unwrapped and read the `p` at its front; numba-enzyme reads a tuple
+  unwrapped and read the `p` at its front; numzyme reads a tuple
   argument by its declared width, so the derivatives built for `n_params`
   read the same. The sweep for column `b` seeds the parameters with the row
   window `p_row[direction_offset(b):][:n_params]`. `own_params` is the
@@ -607,7 +608,7 @@ stiff sensitivity system; this is what to know before touching the code.
   increments of the state and of the two columns, and its `dF/dt`, are
   `make_third_tangent`, `jvp(jvp(jvp(f)))`, called `(out, x, u, v, w, a,
   b, c, d)` for `D3 f[u, v, a] + D2 f[b, v] + D2 f[u, c] + D2 f[w, a] + D
-  f[d]`. Third order needs numba-enzyme's fix of the nested levels'
+  f[d]`. Third order needs numzyme's fix of the nested levels'
   parameter list (a level takes a direction per argument of the level
   below, 8 groups at depth 3; it built 6). A reader's seed for `h` is the
   block of its inputs' second-order tangents, which the upstream
@@ -628,7 +629,7 @@ stiff sensitivity system; this is what to know before touching the code.
   tried because DISCO-EB's float32 Hessian was NaN throughout: Enzyme's
   quotient rule `(da b - a db) / (b b)` nested three times divides by
   `b^8`, zero in float32 for `1 / a` at the start scale factor 2e-7, so
-  the sweep was NaN even along zero directions. numba-enzyme now spells
+  the sweep was NaN even along zero directions. numzyme now spells
   every division by a value as a product with `pow(b, -1)` before a
   third-level Enzyme pass (`_divisions_as_powers`), whose rule forms
   `pow(b, -4)` at most, and turns the powers back into reciprocals after
@@ -684,7 +685,7 @@ stiff sensitivity system; this is what to know before touching the code.
   the whole tangent map, so the call carries a fourth direction for the inner
   one's own variation; the solver passes zero for it, which leaves the plain
   bilinear form. Both the tuple-shaped `jvp` and its composability are
-  modax-driven additions to the numba-enzyme fork, where every endpoint now
+  modax-driven additions to the numzyme fork, where every endpoint now
   composes over a `jvp`; see `wheels/README.md`.
 - **The zero directions are windows into one thread-local array**, `zero`,
   `max(p_local, size)` zeros (`_make_run`). The Jacobian's colour seeds are
@@ -867,7 +868,7 @@ stiff sensitivity system; this is what to know before touching the code.
   side: an `exp` that overflows to `inf` makes the sweep's derivative
   `inf/inf = NaN`, and a NaN error norm rejects the step forever. Single
   precision overflows at `e^88`.
-- numba-enzyme cannot differentiate a function that calls one of its own
+- numzyme cannot differentiate a function that calls one of its own
   derivative products (a hook that calls `jvp(f)`), and it does not follow
   a plain Python function called from generated code two levels down: pass
   device functions.
@@ -884,7 +885,7 @@ stiff sensitivity system; this is what to know before touching the code.
 
 ### The CPU target (`modax/_target.py`, `modax/_vendor/`)
 
-Without `numba_cuda_mlir` and `numba_enzyme` (macOS has neither), or with
+Without `numba_cuda_mlir` and `numzyme` (macOS has neither), or with
 `MODAX_TARGET=cpu`, the kernels compile with plain numba. `_target.py` decides
 at import and exports `cuda`, `types`, `consteval` and the dispatcher class
 every other module imports from it. On CUDA they are numba-cuda-mlir's own.
@@ -953,34 +954,34 @@ weights of issue 2 and the CPU target's own tests.
   IEEE's, the device's link options having no counterpart. A package that
   wants single precision on a GPU only reads `modax.target` first.
 - **`cache=True` keeps nothing**: the on-disk cache is numba-cuda-mlir's.
-- **The derivatives are numba-enzyme's on every target.**
+- **The derivatives are numzyme's on every target.**
   `_sensitivity.make_tangent` and its two higher orders are
-  `numba_enzyme.jvp`, composed with itself. On CUDA it takes a device
+  `numzyme.jvp`, composed with itself. On CUDA it takes a device
   function and a signature of tuples. On the CPU and HIP targets
   (`_host_lowered_sweep`) it takes a signature of float64 arrays and
   returns a function that compiled code calls as `(out, y, t, p, dy, dt,
-  dp)`, built when numba types its first call. Those are numba-enzyme's
+  dp)`, built when numba types its first call. Those are numzyme's
   `njit` and `hip` backends, and its README and module docstrings say how
   they work. The kernel takes CUDA's own Jacobian writer
   (`_make_literal_seed_jacobian` with `SEED_BATCH = 1`, one direction a
   sweep), so the derivatives are CUDA's to rounding. `cuda.local.array` is
-  numba-enzyme's stack array (`numba_enzyme.njit.make_stack_array`), a
+  numzyme's stack array (`numzyme.njit.make_stack_array`), a
   zeroed `alloca`, since Enzyme cannot see through NRT allocation. A size
   numba cannot see as a constant falls back to `np.zeros`, and a
   derivative reaching one (or any `np.zeros`) refuses to build. Needs
   numba 0.61 / llvmlite 0.44 (the LLVM 15 tools read typed-pointer IR),
-  numba-enzyme-cuda 0.5.0 or later, and LLVM 15 tools with the Enzyme
-  plugin: the wheel's own on Linux, `NUMBA_ENZYME_TOOLS` on macOS
-  (`cpu_harness/build_enzyme_toolchain.sh`). `NUMBA_ENZYME_KEEP=dir` keeps
+  numzyme 0.5.0 or later, and LLVM 15 tools with the Enzyme
+  plugin: the wheel's own on Linux, `NUMZYME_TOOLS` on macOS
+  (`cpu_harness/build_enzyme_toolchain.sh`). `NUMZYME_KEEP=dir` keeps
   every build's IR files. Not done: an on-disk cache and several
   directions a sweep.
 - **Without Enzyme the package imports and Tsit5 solves.** A kernel that
   needs no derivative never types a sweep, since `run` prunes those calls
   on constant flags. The first sweep a kernel builds checks
-  `numba_enzyme.inkernel.unavailable()` once a process and raises
+  `numzyme.inkernel.unavailable()` once a process and raises
   `EnzymeUnavailable` with what is missing, so a stiff method, a
   sensitivity or a publishing block fails when its kernel compiles. The
-  error reaches the caller inside JAX's callback error. Where numba-enzyme
+  error reaches the caller inside JAX's callback error. Where numzyme
   does not import at all (macOS before the toolchain script has run),
   `_sensitivity._refusing` raises at the same point and `cuda.local.array`
   is a heap array.
@@ -989,9 +990,9 @@ weights of issue 2 and the CPU target's own tests.
   starts every local array as NaN.
 - `tests/test_cpu_target.py` checks the launch loop, a graph of two
   blocks, the choice of target and, in a subprocess with an empty
-  `NUMBA_ENZYME_TOOLS`, what runs without Enzyme.
+  `NUMZYME_TOOLS`, what runs without Enzyme.
   `tests/test_enzyme_cpu.py` checks the sweeps as modax calls them, to
-  rounding, and skips without Enzyme. numba-enzyme's own tests cover the
+  rounding, and skips without Enzyme. numzyme's own tests cover the
   backends. The rest of the suite runs on either target
   (`MODAX_TARGET=cpu JAX_PLATFORMS=cpu uv run pytest tests`), except what
   drives numba-CUDA itself (`test_blackwell.py`, `test_kernel_cache.py`,
@@ -1004,7 +1005,7 @@ weights of issue 2 and the CPU target's own tests.
   `sh2099/modax`.
 - **Second order** (v0.8.0's columns for pairs of directions) needs the
   third-order sweep, which is `jvp` composed three times on every target:
-  numba-enzyme runs Enzyme once more over the order below.
+  numzyme runs Enzyme once more over the order below.
   `tests/test_second_order.py` passes on the CPU target.
 
 ### The HIP target (`modax/_target.py`)
@@ -1037,8 +1038,8 @@ page.
   `jax.pure_callback`, as the CPU target: `hip.to_device` the host arrays,
   launch, copy the outputs back. A zero-size array goes as one element a
   dimension. No XLA custom call, so JAX may be a CPU build.
-- **Derivatives** are numba-enzyme's `hip` backend, reached through
-  `numba_enzyme.jvp` as on the CPU. numba.hip lowers with llvmlite before
+- **Derivatives** are numzyme's `hip` backend, reached through
+  `numzyme.jvp` as on the CPU. numba.hip lowers with llvmlite before
   ROCm's LLVM sees anything, so that backend differentiates the device's
   own IR with the LLVM 15 tools and hands the sweep back as bitcode, which
   the calling device function links. Its module docstring has the steps.
@@ -1049,11 +1050,11 @@ page.
   differentiated function stores a null there even when it returns
   `None`, and a store to address zero is unreachable code to the device's
   compiler. A check that only compiles cannot see this. The driver now gives
-  the slot storage (numba-enzyme's `hip._first_driver`).
+  the slot storage (numzyme's `hip._first_driver`).
 - **Single precision on the device** (the same node, 2026-12-24). Small
   systems were right at once. A 50-state stiff system's second derivatives
   were not numbers, and one third-order sweep failed to build in Enzyme's
-  type analysis. Both fixes are numba-enzyme's: its `hip` backend spells
+  type analysis. Both fixes are numzyme's: its `hip` backend spells
   float32 divisions as powers before Enzyme from the second order and
   every division from the third (`hip.POWER_KINDS`), as its CUDA backend
   does from the third, and it runs `sroa` after each Enzyme pass. The
@@ -1069,7 +1070,7 @@ page.
   (`NUMBA_HIP__ZL3sind.1`, undefined at load). Enzyme's dead loads of
   `@enzyme_dup` reach the device linker as undefined symbols without
   `function(dce),globaldce` after the `enzyme` pass.
-- **`O3` before Enzyme** (`numba_enzyme.hip.PREPASSES`, numba-enzyme's own
+- **`O3` before Enzyme** (`numzyme.hip.PREPASSES`, numzyme's own
   pipeline on CUDA). As numba lowers it, a function keeps tuples in memory
   and Enzyme's type analysis loses the integers that index them: one
   callback failed with "cannot handle unknown binary operator" on an
@@ -1106,10 +1107,10 @@ page.
   drawn afresh in every process, so that key never matched twice.
   `content_digest` hashes what the code is built from instead -- bytecode,
   constants, closure cells, the globals a function reads, arrays,
-  dispatchers' `py_func`s, numba-enzyme placeholders' primal attributes,
+  dispatchers' `py_func`s, numzyme placeholders' primal attributes,
   package versions -- and `ContentKeyedCache` puts the digest in the key. A
   55-state DISCO-EB kernel then loads in about 5 s where the build takes
-  150 s. numba-enzyme has a cache of its own (keyed on the lowered IR), but
+  150 s. numzyme has a cache of its own (keyed on the lowered IR), but
   on a kernel-cache hit nothing is lowered at all.
 
 ### Kernel design

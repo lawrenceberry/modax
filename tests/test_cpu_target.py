@@ -110,7 +110,7 @@ def test_a_division_by_zero_does_not_cost_the_other_trajectories():
 
 @pytest.mark.parametrize(
     "missing",
-    [["numba_cuda_mlir"], ["numba_enzyme"], ["numba_cuda_mlir", "numba_enzyme"]],
+    [["numba_cuda_mlir"], ["numzyme"], ["numba_cuda_mlir", "numzyme"]],
 )
 def test_an_incomplete_cuda_stack_is_the_cpu_target(monkeypatch, missing):
     """numba-CUDA without Enzyme imports, and then fails inside the first implicit solve."""
@@ -157,7 +157,7 @@ jax.config.update("jax_enable_x64", True)
 
 import modax
 from modax import _target
-from numba_enzyme import inkernel
+from numzyme import inkernel
 
 
 def decay(y, t, p):
@@ -185,7 +185,7 @@ def test_without_enzyme_an_explicit_solve_runs_and_a_stiff_one_says_why(tmp_path
     env = dict(
         os.environ,
         MODAX_TARGET="cpu",
-        NUMBA_ENZYME_TOOLS=str(tmp_path),
+        NUMZYME_TOOLS=str(tmp_path),
         JAX_PLATFORMS="cpu",
     )
     done = subprocess.run(

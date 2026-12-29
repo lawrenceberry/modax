@@ -12,13 +12,11 @@ pip install "modax-solvers[cuda13]"   # or [cuda12]; Python 3.10 needs cuda12
 ```
 
 You need an NVIDIA driver and a GPU of compute capability 6.0 or later. The
-wheels bring the rest of the CUDA stack, Enzyme included. Do not install
-upstream `numba-enzyme` beside `numba-enzyme-cuda`, since both provide the
-`numba_enzyme` module.
+wheels bring the rest of the CUDA stack, Enzyme included.
 
 ## Choosing the target
 
-modax picks CUDA at import when `numba-cuda-mlir` and `numba-enzyme-cuda` are
+modax picks CUDA at import when `numba-cuda-mlir` and `numzyme` are
 installed, unless it finds a working [AMD](amd.md) stack and no NVIDIA driver.
 It does not check for a GPU, so a machine without one needs
 [`MODAX_TARGET=cpu`](cpu.md). To require CUDA, and get an error when a package is
@@ -68,4 +66,4 @@ once. The results are the same.
 
 On compute capability 10.0 and later, modax compiles for `sm_90`, the newest
 target Enzyme's LLVM 15 tools can read, and links for the GPU itself.
-`NUMBA_ENZYME_CUDA_CC` overrides the target.
+`NUMZYME_CUDA_CC` overrides the target.

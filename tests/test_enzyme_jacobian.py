@@ -24,7 +24,7 @@ from modax._target import TARGET
 
 if TARGET != "cuda":
     pytest.skip(
-        "numba-enzyme-cuda's derivatives; the CPU target's are in test_enzyme_cpu.py",
+        "numzyme's derivatives; the CPU target's are in test_enzyme_cpu.py",
         allow_module_level=True,
     )
 
@@ -150,7 +150,7 @@ def test_enzyme_jacobian_of_a_looped_right_hand_side():
     """A hierarchy written as loops differentiates like its unrolled form.
 
     numba lowers every runtime index into the tuple and into a thread-local
-    array with a bounds check Enzyme cannot differentiate; numba-enzyme's
+    array with a bounds check Enzyme cannot differentiate; numzyme's
     pre-Enzyme ``O3`` pipeline unrolls the loops and folds the checks, so the
     callback need not be hand-unrolled.
     """

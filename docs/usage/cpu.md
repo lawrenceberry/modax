@@ -13,17 +13,17 @@ Tsit5 without sensitivities needs nothing else. Stiff methods, derivatives and
 blocks that other blocks read also need Enzyme. Without it they raise an error
 that names what is missing.
 
-On Linux the `numba-enzyme-cuda` wheel brings Enzyme and its LLVM 15
+On Linux the `numzyme` wheel brings Enzyme and its LLVM 15
 tools. On macOS, build them with `cpu_harness/build_enzyme_toolchain.sh` and
-point `NUMBA_ENZYME_TOOLS` at their directory.
+point `NUMZYME_TOOLS` at their directory.
 
 ```bash
-python -c "from numba_enzyme import inkernel; print(inkernel.unavailable())"  # None when Enzyme can run
+python -c "from numzyme import inkernel; print(inkernel.unavailable())"  # None when Enzyme can run
 ```
 
 ## Choosing the target
 
-modax picks the CPU at import when `numba-cuda-mlir` or `numba-enzyme-cuda` is
+modax picks the CPU at import when `numba-cuda-mlir` or `numzyme` is
 missing, as on macOS. With both installed, ask for it, even on a machine
 without a GPU:
 

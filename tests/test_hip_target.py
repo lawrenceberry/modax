@@ -4,7 +4,7 @@ Three kinds of check. The choice of target is plain Python and runs
 anywhere. The compilation checks need ROCm's compiler and no device: a child
 process names an architecture with ``MODAX_HIP_ARCH`` and takes real solves'
 kernels to code objects, in double and in single precision. The last checks
-run solves, and need an AMD GPU. numba-enzyme's own tests cover the sweeps'
+run solves, and need an AMD GPU. numzyme's own tests cover the sweeps'
 renaming rules.
 """
 
@@ -101,7 +101,7 @@ import modax
 if os.environ.get("MODAX_TEST_PRECISION") == "single":
     modax.set_precision("single")
 
-from numba_enzyme import inkernel
+from numzyme import inkernel
 
 from modax import Block
 from modax import _jax_numba_custom_call as launches
@@ -212,7 +212,7 @@ def _child(source: str, **environment: str) -> subprocess.CompletedProcess:
 def compiler():
     """Skip where ``numba.hip`` or Enzyme's tools cannot compile for the HIP target."""
     probe = _child(
-        "import modax; from numba_enzyme import inkernel; "
+        "import modax; from numzyme import inkernel; "
         "print('REASON', inkernel.unavailable())"
     )
     if probe.returncode != 0:

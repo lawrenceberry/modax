@@ -402,7 +402,7 @@ def register_target() -> ctypes.CDLL:
 _LOADED_MODULES: list[ctypes.c_void_p] = []
 
 
-_ENZYME_CC_ENV_VAR = "NUMBA_ENZYME_CUDA_CC"
+_ENZYME_CC_ENV_VAR = "NUMZYME_CUDA_CC"
 _NEWEST_LLVM7_TARGET = (9, 0)
 
 
@@ -416,7 +416,7 @@ def compile_target() -> tuple[int, int]:
     LLVM 7 dialect it uses below 10.0. Compiling both for 9.0 keeps them on
     that dialect, and numba-cuda-mlir still links the result for the device.
 
-    ``NUMBA_ENZYME_CUDA_CC``, the variable numba-enzyme reads for its own
+    ``NUMZYME_CUDA_CC``, the variable numzyme reads for its own
     target, overrides it for both. The first compile reads it once.
 
     Returns:
@@ -425,8 +425,8 @@ def compile_target() -> tuple[int, int]:
     from numba_cuda_mlir import tools
 
     if os.environ.get(_ENZYME_CC_ENV_VAR):
-        # Parsed and validated exactly as numba-enzyme takes it.
-        from numba_enzyme.cuda import _compute_capability
+        # Parsed and validated exactly as numzyme takes it.
+        from numzyme.cuda import _compute_capability
 
         return _compute_capability(None, tools)
     # Its overloads both match `tuple`, so ty picks the `str` one.

@@ -10,24 +10,24 @@
 #   PREFIX/llvm15/bin/{opt,llvm-link,llvm-extract}   LLVM 15.0.7's own release binaries
 #   PREFIX/enzyme/LLVMEnzyme-15.dylib                Enzyme v0.0.289 built against them
 #   PREFIX/venv/                                     Python 3.12, numba 0.61.2, llvmlite 0.44.0,
-#                                                    numba-enzyme-cuda 0.3.1 and what modax
+#                                                    numzyme 0.5.0 and what modax
 #                                                    and its tests import
-#   PREFIX/env.sh                                    NUMBA_ENZYME_TOOLS for a shell
+#   PREFIX/env.sh                                    NUMZYME_TOOLS for a shell
 #
-# NUMBA_ENZYME_TOOLS=PREFIX is what numba-enzyme reads for modax's sweeps, and
+# NUMZYME_TOOLS=PREFIX is what numzyme reads for modax's sweeps, and
 # PREFIX/env.sh exports it.
 #
 # Why each piece:
-# - numba-enzyme-cuda has Linux wheels only, which vendor Linux LLVM 15 tools
+# - numzyme has Linux wheels only, which vendor Linux LLVM 15 tools
 #   and the Enzyme plugin. On macOS it is built from its sdist with
-#   NUMBA_ENZYME_VENDOR_FROM_PYPI=0, which makes a pure-Python wheel (its
+#   NUMZYME_VENDOR_FROM_PYPI=0, which makes a pure-Python wheel (its
 #   default build hook would download the Linux binaries), and the tools come
 #   from here instead.
-# - numba-enzyme lowers through numba 0.61's typed-pointer IR, which the LLVM
+# - numzyme lowers through numba 0.61's typed-pointer IR, which the LLVM
 #   15 tools read; numba 0.62 and later emit opaque pointers and fail. So the
 #   environment pins numba 0.61.2 / llvmlite 0.44.0 (and numpy 2.2, the newest
 #   numba 0.61 supports).
-# - Enzyme v0.0.289 is the tag numba-enzyme-cuda 0.3.1 pins for its own plugin.
+# - Enzyme v0.0.289 is the tag numzyme 0.5.0 pins for its own plugin.
 #   It builds against LLVM 15.0.7's release tree (headers and CMake files) in
 #   well under a minute; only the three tools and the plugin are kept.
 #
@@ -52,7 +52,7 @@ ENZYME_URL="https://github.com/EnzymeAD/Enzyme/archive/refs/tags/v$ENZYME_VERSIO
 PYTHON=3.12
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || {
-    echo "build_enzyme_toolchain: this is for Apple Silicon macOS; on Linux the numba-enzyme-cuda wheel brings its own tools" >&2
+    echo "build_enzyme_toolchain: this is for Apple Silicon macOS; on Linux the numzyme wheel brings its own tools" >&2
     exit 2
 }
 for tool in curl tar cmake make uv xcrun; do
@@ -123,18 +123,18 @@ uv pip install -q --python "$venv/bin/python" \
     "pytest==9.1.1" "pytest-benchmark==5.2.3" "pytest-cov==7.1.0" \
     "pytest-regressions==2.11.0" "pytest-datadir==1.8.0" "coverage==7.17.2" \
     "mpmath" "ipython"
-# modax's sweeps on the CPU are numba-enzyme's own, from 0.5.0 on.
-# NUMBA_ENZYME_SPEC names another version, or the path of a source checkout.
-NUMBA_ENZYME_VENDOR_FROM_PYPI=0 uv pip install -q --python "$venv/bin/python" \
-    --no-binary numba-enzyme-cuda "${NUMBA_ENZYME_SPEC:-numba-enzyme-cuda==0.5.0}"
+# modax's sweeps on the CPU are numzyme's own, from 0.5.0 on.
+# NUMZYME_SPEC names another version, or the path of a source checkout.
+NUMZYME_VENDOR_FROM_PYPI=0 uv pip install -q --python "$venv/bin/python" \
+    --no-binary numzyme "${NUMZYME_SPEC:-numzyme==0.5.0}"
 
 cat >"$prefix/env.sh" <<EOF
 # source this: Enzyme on modax's CPU target from this toolchain
-export NUMBA_ENZYME_TOOLS="$prefix"
+export NUMZYME_TOOLS="$prefix"
 EOF
 
-NUMBA_ENZYME_TOOLS="$prefix" "$venv/bin/python" - <<'EOF'
-import numba, llvmlite, numba_enzyme
-print(f"[toolchain] numba {numba.__version__}, llvmlite {llvmlite.__version__}, numba-enzyme-cuda {numba_enzyme.__version__}")
+NUMZYME_TOOLS="$prefix" "$venv/bin/python" - <<'EOF'
+import numba, llvmlite, numzyme
+print(f"[toolchain] numba {numba.__version__}, llvmlite {llvmlite.__version__}, numzyme {numzyme.__version__}")
 EOF
-say "done: $prefix (NUMBA_ENZYME_TOOLS=$prefix, python $venv/bin/python)"
+say "done: $prefix (NUMZYME_TOOLS=$prefix, python $venv/bin/python)"

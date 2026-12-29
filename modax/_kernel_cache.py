@@ -7,10 +7,10 @@ the kernel, minutes of numba inlining for a 50-state system.
 
 :func:`content_digest` hashes what determines the code instead: bytecode,
 constants, closure cells, the globals a function reads, the arrays and
-dispatchers it reaches, and the primal behind a lazy numba-enzyme derivative.
+dispatchers it reaches, and the primal behind a lazy numzyme derivative.
 :class:`ContentKeyedCache` puts that digest in the key. Editing a right-hand
 side, changing a pattern or option, or upgrading numba-cuda-mlir or
-numba-enzyme changes the digest. The same build in a new process loads in a
+numzyme changes the digest. The same build in a new process loads in a
 second.
 """
 
@@ -45,7 +45,7 @@ def content_digest(root) -> str:
 
     hasher = hashlib.sha256()
     seen: set[int] = set()
-    for name in ("numba-cuda-mlir", "numba-enzyme-cuda", "cuda-bindings"):
+    for name in ("numba-cuda-mlir", "numzyme", "cuda-bindings"):
         hasher.update(f"{name}={_package_version(name)};".encode())
     hasher.update(f"link={_precision.link_options()};".encode())
 
@@ -99,7 +99,7 @@ def content_digest(root) -> str:
                 if name in g:
                     feed("global", name)
                     walk(g[name])
-            # a numba-enzyme placeholder keeps its primal as an attribute
+            # a numzyme placeholder keeps its primal as an attribute
             for name, value in sorted(vars(obj).items()):
                 if not name.startswith("__"):
                     feed("attr", name)

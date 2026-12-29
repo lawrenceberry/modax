@@ -56,10 +56,9 @@ the AMD ordering included. A solve runs on an NVIDIA GPU, an AMD
 GPU or the CPU, and the
 [documentation](https://lawrenceberry.github.io/modax/) has a page on each.
 The Enzyme-derived Jacobians come from
-[numba-enzyme-cuda](https://pypi.org/project/numba-enzyme-cuda/), the
-CUDA-enabled fork of numba-enzyme, which carries its own LLVM 15 and Enzyme
-binaries and provides the `numba_enzyme` import package, so upstream
-`numba-enzyme` must not be installed alongside it. See
+[numzyme](https://pypi.org/project/numzyme/), a fork of
+[numba-enzyme](https://github.com/EnzymeAD/numba-enzyme) for CPUs, NVIDIA GPUs
+and AMD GPUs, which carries its own LLVM 15 and Enzyme binaries. See
 [wheels/README.md](https://github.com/lawrenceberry/modax/blob/main/wheels/README.md) for what is in the wheel and why.
 
 Any GPU of compute capability 6.0 or later runs it. CUDA 13 compiles for
@@ -67,7 +66,7 @@ Any GPU of compute capability 6.0 or later runs it. CUDA 13 compiles for
 Python 3.10 installs. On Blackwell (10.0 and
 up) the kernels and their Enzyme derivatives are compiled for `sm_90`, the
 newest target whose LLVM dialect Enzyme's LLVM 15 toolchain reads, and linked
-for the GPU itself; `NUMBA_ENZYME_CUDA_CC` overrides that target.
+for the GPU itself; `NUMZYME_CUDA_CC` overrides that target.
 
 <!-- end:install -->
 
@@ -118,7 +117,7 @@ uv run pre-commit install   # the checks above, and a commit-message check
 
 Without the CUDA packages the kernels compile for the CPU with plain numba
 (`modax/_target.py`). macOS gets that from `uv sync`, since neither package
-has a macOS build. On Linux they are dependencies, and `numba-enzyme-cuda`
+has a macOS build. On Linux they are dependencies, and `numzyme`
 needs glibc 2.34. To leave numba-CUDA out, on a machine without a usable GPU
 or with an older glibc:
 
@@ -129,15 +128,15 @@ uv sync --no-install-package numba-cuda-mlir
 With the CUDA stack installed, `MODAX_TARGET=cpu` selects the CPU target.
 
 The CPU target differentiates with Enzyme, as CUDA does, through
-numba-enzyme's sweeps for plain-Numba code. Enzyme on the CPU needs:
+numzyme's sweeps for plain-Numba code. Enzyme on the CPU needs:
 
-- numba 0.61 and llvmlite 0.44, which numba-enzyme's lowering is written
+- numba 0.61 and llvmlite 0.44, which numzyme's lowering is written
   for (`uv.lock` has them)
-- `numba-enzyme-cuda` 0.5.0 or later
+- `numzyme` 0.5.0 or later
 - LLVM 15's `opt`, `llvm-link` and `llvm-extract` with the Enzyme plugin.
-  On Linux the `numba-enzyme-cuda` wheel brings them. On macOS
+  On Linux the `numzyme` wheel brings them. On macOS
   `cpu_harness/build_enzyme_toolchain.sh` builds them and an environment
-  with the pins, and `NUMBA_ENZYME_TOOLS` points numba-enzyme at them.
+  with the pins, and `NUMZYME_TOOLS` points numzyme at them.
 
 Without them the package still imports and Tsit5 solves. A stiff method or
 a derivative of a solve raises an error that names what is missing.
@@ -163,7 +162,7 @@ NVIDIA's `cuda-bindings` and `hip-python-interop` install the same
 `cuda.bindings` module, so an environment serves one vendor's GPUs.
 
 The ROCm release must match `numba-hip`'s bindings. The target
-differentiates with Enzyme as the others do, through numba-enzyme's sweeps
+differentiates with Enzyme as the others do, through numzyme's sweeps
 for `numba.hip`, and launches through the host. The test suite passes on an
 MI300X (`docs/usage/amd.md`).
 

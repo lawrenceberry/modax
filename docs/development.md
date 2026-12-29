@@ -9,7 +9,7 @@ If you wish to contribute to modax, please follow these instructions.
 :end-before: <!-- end:development -->
 ```
 
-## The numba-enzyme-cuda wheel
+## The numzyme wheel
 
 ```{include} ../wheels/README.md
 :start-after: <!-- start:wheel -->

@@ -16,7 +16,7 @@ CPU target, so one source serves both:
         ...
 
 ``target`` is ``"cuda"``, ``"hip"`` or ``"cpu"``, decided when modax is
-imported: ``"cpu"`` where numba-cuda-mlir or numba-enzyme is not installed,
+imported: ``"cpu"`` where numba-cuda-mlir or numzyme is not installed,
 or with ``MODAX_TARGET=cpu``, and ``"hip"`` (AMD GPUs, where the names are
 ``numba.hip``'s) with ``MODAX_TARGET=hip``. :func:`available` says whether a solve can run here,
 and :func:`real_type` gives the numba type of a real in the precision in

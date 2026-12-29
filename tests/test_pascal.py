@@ -37,7 +37,7 @@ LATER = [(7, 0), (7, 5), (8, 9), (9, 0), (12, 0)]
 def device(monkeypatch):
     """Pretend the GPU has a given compute capability, without querying it."""
 
-    monkeypatch.delenv("NUMBA_ENZYME_CUDA_CC", raising=False)
+    monkeypatch.delenv("NUMZYME_CUDA_CC", raising=False)
     query = Mock(return_value=(6, 0))
     monkeypatch.setattr(tools, "get_gpu_compute_capability", query)
     bridge.compile_target.cache_clear()
@@ -60,7 +60,7 @@ def test_later_gpus_sleep(device, capability):
 
 def test_an_explicit_pascal_target_cannot_sleep(device, monkeypatch):
     device.return_value = (8, 9)
-    monkeypatch.setenv("NUMBA_ENZYME_CUDA_CC", "6.0")
+    monkeypatch.setenv("NUMZYME_CUDA_CC", "6.0")
     assert not generated._can_sleep()
 
 
@@ -92,7 +92,7 @@ def pretend_pascal(monkeypatch):
     linked cubin is never loaded: a newer GPU would refuse it.
     """
 
-    monkeypatch.delenv("NUMBA_ENZYME_CUDA_CC", raising=False)
+    monkeypatch.delenv("NUMZYME_CUDA_CC", raising=False)
     tools.get_gpu_compute_capability(tuple)  # cache the real one first
     monkeypatch.setattr(tools, "_cached_cc", (6, 0))
     bridge.compile_target.cache_clear()

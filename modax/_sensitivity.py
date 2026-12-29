@@ -43,7 +43,7 @@ and the parameter row the state's ``n_params`` parameters followed by one
     row[c]                       = p[c]
     row[n_params + b * n_params + c] = dp_b[c]
 
-``J_y s_b + J_p dp_b`` comes from ``numba_enzyme.jvp`` of the user's
+``J_y s_b + J_p dp_b`` comes from ``numzyme.jvp`` of the user's
 ``ode_fn``, seeded over the callback's *flattened* argument list ``(y_0 ...
 y_n-1, t, p_0 ... p_m-1)`` with ``(s_b, 0, dp_b)``: the whole right-hand side
 in one sweep. Seeding the time argument returns ``df/dt``. No Jacobian is
@@ -73,7 +73,7 @@ from modax._params import combine_params
 from modax._target import TARGET, Signature, cuda, device_return_type, types
 
 if TARGET == "cuda":
-    from numba_enzyme import jvp
+    from numzyme import jvp
 
 Tangent = Callable[..., None]
 """An Enzyme forward sweep: ``(out, *args, *directions)``, writing ``out``."""
@@ -316,9 +316,9 @@ def _widening(
 def _host_lowered_sweep(
     fn: OdeFn, order: int, n_outputs: int, n_vars: int, n_params: int
 ) -> Tangent:
-    """The sweep of ``fn`` of one order on the CPU and HIP targets: ``numba_enzyme.jvp``, composed.
+    """The sweep of ``fn`` of one order on the CPU and HIP targets: ``numzyme.jvp``, composed.
 
-    Both targets lower with llvmlite, and numba-enzyme differentiates that IR
+    Both targets lower with llvmlite, and numzyme differentiates that IR
     for float64 scalars and 1-D float64 arrays: ``jvp(fn, signature=...)`` is
     called ``(out, y, t, p, dy, dt, dp)`` from compiled code, and
     ``jvp(jvp(...))`` takes the next order's groups after those. Nothing is
@@ -333,15 +333,15 @@ def _host_lowered_sweep(
     stiff system's time derivative, about 1e-17 at its start, is NaN when
     numba's IR is differentiated in float32.
 
-    Where numba-enzyme does not import, the sweep raises when a kernel that
+    Where numzyme does not import, the sweep raises when a kernel that
     calls it compiles (:func:`_refusing`).
     """
     try:
-        from numba_enzyme import inkernel, jvp  # noqa: F401
+        from numzyme import inkernel, jvp  # noqa: F401
     except ImportError as exc:
         return _refusing(
             order,
-            "a stiff method or a derivative of a solve needs numba-enzyme-cuda "
+            "a stiff method or a derivative of a solve needs numzyme "
             f"with its sweeps for compiled callers (0.5.0 or later): {exc}",
         )
     single = _precision.is_single()
@@ -393,7 +393,7 @@ def make_second_tangent(
     The joint system's off-diagonal Jacobian block holds second derivatives of
     the right-hand side. Seeding ``u = (s_b, 0, dp_b)`` and ``v = (w, 0, 0)``
     applies that block to ``w`` without forming it, and ``v = (0, 1, 0)``
-    gives the sensitivity block's ``dF/dt``. numba-enzyme composes ``jvp``
+    gives the sensitivity block's ``dF/dt``. numzyme composes ``jvp``
     with itself, so this is the forward sweep of the forward sweep. The extra
     direction ``w`` is the inner direction's own variation. A caller passing
     zero for it gets the plain bilinear form.
@@ -451,7 +451,7 @@ def clear_caches() -> None:
     quantity_count.cache_clear()
     if TARGET != "cuda":
         try:
-            from numba_enzyme import hip, njit
+            from numzyme import hip, njit
         except ImportError:
             return
         (hip if TARGET == "hip" else njit).clear_caches()

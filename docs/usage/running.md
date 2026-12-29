@@ -111,7 +111,7 @@ with `cuda.jit(device=True)` is used as it is. It has to follow these rules.
   `@cuda.jit(device=True)`.
 - *Loops are allowed.* The body may loop over the tuple with a runtime index
   or over a `cuda.local.array`, as a hierarchy of multipoles naturally is.
-  numba-enzyme optimises the callback with LLVM's `O3` pipeline before Enzyme
+  numzyme optimises the callback with LLVM's `O3` pipeline before Enzyme
   differentiates it for Rodas5P, which unrolls the loops and folds away the
   bounds checks whose failure path (a `cmpxchg`) Enzyme would otherwise refuse.
   Loops therefore need a trip count LLVM can see: a `range` over bounds fixed

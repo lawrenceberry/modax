@@ -1,7 +1,7 @@
 """Enzyme on the CPU target: its sweeps, its Jacobian and its stack arrays.
 
 What is checked here is what only the CPU target's Enzyme path does: the
-forward sweeps numba-enzyme builds for modax against JAX autodiff, to rounding,
+forward sweeps numzyme builds for modax against JAX autodiff, to rounding,
 the CUDA branch's Jacobian writer fed with them, the conditions a function
 must meet and the error when it does not, and that a derivative is built
 once per function object. Everything here skips without Enzyme.
@@ -25,7 +25,7 @@ jax.config.update("jax_enable_x64", True)
 
 if _target.TARGET == "cpu":
     try:
-        from numba_enzyme import inkernel
+        from numzyme import inkernel
     except ImportError:
         ENZYME = False
     else:
@@ -167,7 +167,7 @@ def bare_value(y, t, p):
 
 @pytest.mark.parametrize("fn", [one_value, bare_value])
 def test_a_quantity_of_one_value(fn):
-    """numba-enzyme lowers no one-tuple; the sweep differentiates its element."""
+    """numzyme lowers no one-tuple; the sweep differentiates its element."""
     y, p = np.array([0.3]), np.array([2.0, 0.0, 0.0, 0.0])
     dy, dp = np.array([1.5]), np.array([0.25])
     exact = math.cos(0.6) * (1.5 * 2.0 + 0.3 * 0.25) * 0.7 + math.sin(0.6) * 0.5
@@ -190,7 +190,7 @@ def _scaled(factor):
 
 
 def test_two_closures_of_the_same_source_get_their_own_derivatives():
-    """numba-enzyme's own CPU cache is keyed on source text, and would give both the first's."""
+    """numzyme's own CPU cache is keyed on source text, and would give both the first's."""
     y, p = np.array([3.0]), np.array([1.0])
     one, zero = np.ones(1), np.zeros(1)
     results = []

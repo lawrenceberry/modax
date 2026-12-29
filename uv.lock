@@ -1990,8 +1990,8 @@ dependencies = [
     { name = "numba-cuda-mlir", marker = "sys_platform != 'darwin'" },
     { name = "numba-cuda-mlir", extra = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'" },
     { name = "numba-cuda-mlir", extra = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'" },
-    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'" },
     { name = "numpy" },
+    { name = "numzyme", marker = "sys_platform != 'darwin'" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -2071,9 +2071,9 @@ requires-dist = [
     { name = "numba", marker = "extra == 'cpu'", specifier = ">=0.61,<0.62" },
     { name = "numba-cuda-mlir", extras = ["cu12"], marker = "python_full_version < '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
     { name = "numba-cuda-mlir", extras = ["cu13"], marker = "python_full_version >= '3.11' and sys_platform != 'darwin'", specifier = ">=0.5.1,<0.5.3" },
-    { name = "numba-enzyme-cuda", marker = "sys_platform != 'darwin'", specifier = ">=0.5.0" },
     { name = "numba-hip", marker = "sys_platform == 'linux' and extra == 'hip'", specifier = ">=0.2.1" },
     { name = "numpy", specifier = ">=2.2.6" },
+    { name = "numzyme", marker = "sys_platform != 'darwin'", specifier = ">=0.5.0" },
     { name = "scipy", specifier = ">=1.15.3" },
 ]
 provides-extras = ["sparse", "cuda12", "cuda13", "cpu", "hip", "amd"]
@@ -2290,19 +2290,6 @@ cu13 = [
 ]
 
 [[package]]
-name = "numba-enzyme-cuda"
-version = "0.5.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "llvmlite" },
-    { name = "numba" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/e8/eb/c8351158e23adfd38b83bc18a8265d42a377b66106c5b5f21bcec9a007a7/numba_enzyme_cuda-0.5.0.tar.gz", hash = "sha256:9400eba65557381ad7bc29c0de63ab1c068063f464ed3020071a8ce59519524b", size = 190685, upload-time = "2026-12-26T12:38:07.244Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/f7/65bf1b23d1168a41ade422a09d9576c7bde1f93c408bcdb6162c910d6734/numba_enzyme_cuda-0.5.0-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:5ebb543307e660381b5e2d0bc2afb32e3658f382eb3ca0598b0e2277eccf7ced", size = 56105986, upload-time = "2026-12-26T12:38:04.605Z" },
-]
-
-[[package]]
 name = "numba-hip"
 version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2376,6 +2363,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/17/f4/09b2fa1b58f0fb4f7c7963a1649c64c4d315752240377ed74d9cd878f7b5/numpy-2.2.6-pp310-pypy310_pp73-macosx_14_0_x86_64.whl", hash = "sha256:7befc596a7dc9da8a337f79802ee8adb30a552a94f792b9c9d18c840055907db", size = 6786754, upload-time = "2025-05-17T21:44:47.446Z" },
     { url = "https://files.pythonhosted.org/packages/af/30/feba75f143bdc868a1cc3f44ccfa6c4b9ec522b36458e738cd00f67b573f/numpy-2.2.6-pp310-pypy310_pp73-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:ce47521a4754c8f4593837384bd3424880629f718d87c5d44f8ed763edd63543", size = 16643476, upload-time = "2025-05-17T21:45:11.871Z" },
     { url = "https://files.pythonhosted.org/packages/37/48/ac2a9584402fb6c0cd5b5d1a91dcf176b15760130dd386bbafdbfe3640bf/numpy-2.2.6-pp310-pypy310_pp73-win_amd64.whl", hash = "sha256:d042d24c90c41b54fd506da306759e06e568864df8ec17ccc17e9e884634fd00", size = 12812666, upload-time = "2025-05-17T21:45:31.426Z" },
+]
+
+[[package]]
+name = "numzyme"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "llvmlite" },
+    { name = "numba" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d9/53/f9b2e3afdde1dc2c08a52df5e8b04b4d8b9582d778623a229c579540a811/numzyme-0.5.0.tar.gz", hash = "sha256:8a039ada236c79c389f2bf1eeef081a878a313748a69cf86a0c93a7ae084e8d1", size = 205734, upload-time = "2026-12-29T21:37:36.517Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d2/8f/9b5ae5e11f9a7900c74049a07ed6bad5260533a068c53ec331031e186ca9/numzyme-0.5.0-py3-none-manylinux_2_34_x86_64.whl", hash = "sha256:9eab2fa2ac9467006c225643c6fea4938ed980abc3eff80268e635cce0028416", size = 56106287, upload-time = "2026-12-29T21:37:33.365Z" },
 ]
 
 [[package]]

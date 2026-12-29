@@ -181,7 +181,7 @@ $$M_0\,k_y = r_y, \qquad M_0\,k_s = r_s + L\,k_y,$$
 which solves the state row first, then the direction's row against the same
 factors with its right-hand side corrected by the coupling term. $L$ is
 never formed either: $L\,k_y$ is a forward-over-forward sweep of $f$,
-`jvp(jvp(f))` in numba-enzyme, which returns the product directly.
+`jvp(jvp(f))` in numzyme, which returns the product directly.
 
 `jax.jacfwd` adds one $s_b$ per direction, each with its own coupling block
 $L_b$ below the state and $M_0$ again on its diagonal. Each direction costs
