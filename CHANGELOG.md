@@ -5,6 +5,19 @@ Releases are cut by python-semantic-release from the Conventional Commits on
 
 <!-- version list -->
 
+## v0.11.0 (2026-12-30)
+
+### Build System
+
+- **deps**: Move to numzyme
+  ([`0282a67`](https://github.com/lawrenceberry/modax/commit/0282a677821446549ce7729a86e97c3fa28a4265))
+
+### Breaking Changes
+
+- **deps**: Modax imports numzyme in place of numba_enzyme, and environment variables start with
+  NUMZYME_ in place of NUMBA_ENZYME_, so NUMBA_ENZYME_CUDA_CC becomes NUMZYME_CUDA_CC.
+
+
 ## v0.10.0 (2026-12-29)
 
 ### Bug Fixes
